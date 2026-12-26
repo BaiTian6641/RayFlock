@@ -2,6 +2,7 @@
 package tray
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,13 +69,29 @@ func DefaultScheduleGrid() protocol.ScheduleGrid {
 	return grid
 }
 
+func defaultHostMode() TrayMode {
+	if runtime.GOOS == "linux" {
+		return defaultModeForSession(worker.DetectHostSystemInfo(context.Background(), 0).SessionType)
+	}
+	return ModeIdleOnly
+}
+
+func defaultModeForSession(session string) TrayMode {
+	switch session {
+	case "headless_systemd", "docker", "headless":
+		return ModeActive
+	default:
+		return ModeIdleOnly
+	}
+}
+
 // DefaultPolicy returns the safe owner-first default TrayPolicy:
-// idle_only mode, 7x24 grid enabled, 2048 MB VRAM reserve, pause on battery enabled,
+// scheduled on headless Linux, idle_only on desktops, 7x24 grid enabled, 2048 MB VRAM reserve, pause on battery enabled,
 // 88°C thermal ceiling, and allow_autoexec strictly false.
 func DefaultPolicy() TrayPolicy {
 	return TrayPolicy{
 		SchemaVersion:      1,
-		Mode:               ModeIdleOnly,
+		Mode:               defaultHostMode(),
 		IdleThresholdSec:   DefaultIdleThresholdSec,
 		ScheduleGrid:       DefaultScheduleGrid(),
 		GPUEnabled:         map[string]bool{},
@@ -94,7 +111,7 @@ func (p *TrayPolicy) Normalize() {
 		p.SchemaVersion = 1
 	}
 	if p.Mode == "" {
-		p.Mode = ModeIdleOnly
+		p.Mode = defaultHostMode()
 	}
 	if p.IdleThresholdSec <= 0 {
 		p.IdleThresholdSec = DefaultIdleThresholdSec
@@ -220,6 +237,9 @@ func (p TrayPolicy) EffectiveLocalOverrideMode() string {
 func (p TrayPolicy) EnabledGPUUUIDList(knownGPUs []protocol.GPUDeviceInfo) []string {
 	seen := make(map[string]bool)
 	var enabled []string
+	if len(p.GPUEnabled) > 0 || len(knownGPUs) > 0 {
+		enabled = []string{}
+	}
 	for _, g := range knownGPUs {
 		if g.UUID == "" {
 			continue
@@ -257,6 +277,7 @@ func (p TrayPolicy) ToOwnerPolicyConfig(knownGPUs []protocol.GPUDeviceInfo) work
 		CPUThreadLimit:     p.CPUThreadLimit,
 		AllowAutoexec:      p.AllowAutoexec,
 		EnabledGPUUUIDs:    p.EnabledGPUUUIDList(knownGPUs),
+		EnabledGPUUUIDsSet: len(p.GPUEnabled) > 0 || len(knownGPUs) > 0,
 		SharedMounts:       cloneStringMap(p.SharedMounts),
 	}
 }

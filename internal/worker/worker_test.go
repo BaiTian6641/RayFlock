@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -537,6 +539,7 @@ func TestSubprocessBlenderExecutorWithStub(t *testing.T) {
 import json, os, socket, struct, sys
 
 argv = sys.argv[1:]
+assert argv[argv.index("--python-exit-code")+1]=="1"
 assert "--background" in argv, f"missing --background: {argv}"
 assert "--factory-startup" in argv, f"missing --factory-startup: {argv}"
 assert "PYTHONPATH" not in os.environ, "PYTHONPATH was not scrubbed!"
@@ -577,6 +580,16 @@ if base == "probe_node.py":
         json.dump(payload, f)
     sys.exit(0)
 
+if base == "render_frame.py":
+    with open(argval("--spec")) as f:
+        spec = json.load(f)
+    assert spec["task"]["kind"]=="SCOUT_FRAME"
+    out_file = os.path.join(spec["output_dir"], "scout.webp")
+    with open(out_file, "wb") as f:
+        f.write(b"SCOUT")
+    print("RAYFLOCK_RESULT:" + json.dumps({"output_path":out_file,"ok":True}))
+    sys.exit(0)
+
 if base == "render_slice.py":
     if mode == "gpu_oom":
         sys.stderr.write("CUDA error: Out of memory in cuMemAlloc\n")
@@ -613,19 +626,28 @@ if base == "replay_finalize.py":
 
 if base == "warm_session_worker.py":
     addr = argval("--frame-addr")
-    host, port = addr.rsplit(":", 1)
-    sock = socket.create_connection((host, int(port)), timeout=5)
+    if addr:
+        host, port = addr.rsplit(":", 1)
+        sock = socket.create_connection((host, int(port)), timeout=5)
+    print(json.dumps({"type":"ready"}),flush=True)
     for line in sys.stdin:
         msg = json.loads(line)
-        if msg.get("type") == "shutdown":
+        if msg["cmd"] == "shutdown":
             break
-        if msg.get("type") == "diff":
+        if msg["cmd"] == "apply_diff":
             d = msg["diff"]
             payload = b"STUB_WEBP_PAYLOAD"
             hdr = struct.pack(">4sBBBB I Q I I H H I", b"RFVF", 1, 1, 0x09, 0, int(d.get("epoch", 1)), int(d.get("rev", 1)), 16, 16, 640, 360, 25)
             frame = hdr + payload
-            sock.sendall(struct.pack(">I", len(frame)) + frame)
-    sock.close()
+            raw=struct.pack(">I",len(frame))+frame
+            if addr:
+                sock.sendall(raw)
+            else:
+                sys.stdout.buffer.write(raw)
+                sys.stdout.flush()
+    if addr:
+        sock.close()
+    print(json.dumps({"type":"closed"}),flush=True)
     sys.exit(0)
 `, pyBin)
 	if err := os.WriteFile(fakeBlender, []byte(stubCode), 0o755); err != nil {
@@ -635,11 +657,25 @@ if base == "warm_session_worker.py":
 	// Ensure PYTHONPATH is set in parent process to confirm child scrub removes it!
 	t.Setenv("PYTHONPATH", "/should/be/scrubbed")
 
+	blendPath := filepath.Join(root, "test.blend")
+	if err := os.WriteFile(blendPath, []byte("blend"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Keep TCP coverage where native listeners are available.
+	stdoutFrames := false
+	if ln, err := net.Listen("tcp", "127.0.0.1:0"); errors.Is(err, syscall.EPERM) {
+		stdoutFrames = true
+	} else if err != nil {
+		t.Fatal(err)
+	} else {
+		_ = ln.Close()
+	}
 	execImpl := NewSubprocessBlenderExecutor(SubprocessExecutorConfig{
-		WorkerID:      "wrk-subproc",
-		BlenderBinary: fakeBlender,
-		ScriptsDir:    scriptsDir,
-		GraceTimeout:  500 * time.Millisecond,
+		WorkerID:        "wrk-subproc",
+		WarmFrameStdout: stdoutFrames,
+		BlenderBinary:   fakeBlender,
+		ScriptsDir:      scriptsDir,
+		GraceTimeout:    500 * time.Millisecond,
 	})
 
 	// 1. Successful Probe.
@@ -664,6 +700,7 @@ if base == "warm_session_worker.py":
 	var gotProgress bool
 	taskOutDir := filepath.Join(root, "task_out")
 	res, err := execImpl.RunTask(context.Background(), protocol.TaskExecSpec{
+		BlendPath: blendPath,
 		Task:      protocol.Task{TaskID: "t1", Kind: protocol.TaskRenderSampleRange, FrameNum: 1, SampleStart: 0, SampleCount: 32, LeaseGeneration: 1},
 		OutputDir: taskOutDir,
 	}, func(p protocol.TaskProgress) {
@@ -681,6 +718,7 @@ if base == "warm_session_worker.py":
 	// 4. RunTask CUDA OOM stderr -> ErrClassGPUOOM.
 	t.Setenv("FAKE_BLENDER_MODE", "gpu_oom")
 	oomRes, err := execImpl.RunTask(context.Background(), protocol.TaskExecSpec{
+		BlendPath: blendPath,
 		Task:      protocol.Task{TaskID: "t2", Kind: protocol.TaskRenderSampleRange, FrameNum: 1},
 		OutputDir: filepath.Join(root, "task_oom"),
 	}, nil)
@@ -691,6 +729,7 @@ if base == "warm_session_worker.py":
 	// 5. RunFinalize 2-stage pipeline.
 	t.Setenv("FAKE_BLENDER_MODE", "ok")
 	finRes, err := execImpl.RunFinalize(context.Background(), protocol.FinalizeExecSpec{
+		BlendPath: blendPath,
 		Job:       protocol.Job{JobID: "j1", FinalizerProfile: protocol.FinalizerReplayVerified},
 		Task:      protocol.Task{TaskID: "tfin", Kind: protocol.TaskFinalizeMerge, FrameNum: 1},
 		OutputDir: filepath.Join(root, "fin_out"),
@@ -703,8 +742,15 @@ if base == "warm_session_worker.py":
 		t.Fatalf("expected REPLAY_ENGINE, got %q", finRes.FinalizerMethod)
 	}
 
-	// 6. StartWarmSession length-prefixed 36B RFVF binary frames over frame-addr.
+	scout, err := execImpl.RunTask(t.Context(), protocol.TaskExecSpec{
+		BlendPath: blendPath, Task: protocol.Task{Kind: protocol.TaskScoutFrame}, OutputDir: filepath.Join(root, "scout"),
+	}, nil)
+	if err != nil || filepath.Base(scout.OutputPath) != "scout.webp" {
+		t.Fatalf("scout routing: %v %+v", err, scout)
+	}
+	// 6. StartWarmSession length-prefixed 36B RFVF binary frames.
 	warmHandle, err := execImpl.StartWarmSession(context.Background(), protocol.WarmSessionStartSpec{
+		BlendPath:  blendPath,
 		Session:    protocol.WarmSession{SessionID: "ws-stub", Epoch: 3},
 		SandboxDir: filepath.Join(root, "warm_sandbox"),
 	})
@@ -835,8 +881,8 @@ func TestWorkerAgentLifecycleAndIdleOnlyYield(t *testing.T) {
 		}
 	})
 
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
+	srv := httptest.NewTestServer(t, mux)
+	client := srv.Client()
 
 	sendToWorker := func(t *testing.T, msg protocol.WorkerServerMsg) {
 		t.Helper()
@@ -879,6 +925,7 @@ func TestWorkerAgentLifecycleAndIdleOnlyYield(t *testing.T) {
 	agentFail, err := NewWorkerAgent(WorkerAgentConfig{
 		WorkerID:           "wrk-unverified",
 		ManagerURL:         srv.URL,
+		HTTPClient:         client,
 		BearerToken:        "rf_wrk_testsecret",
 		CacheDir:           t.TempDir(),
 		Executor:           failingExec,
@@ -919,6 +966,7 @@ func TestWorkerAgentLifecycleAndIdleOnlyYield(t *testing.T) {
 	agent, err := NewWorkerAgent(WorkerAgentConfig{
 		WorkerID:           "wrk-ready",
 		ManagerURL:         srv.URL,
+		HTTPClient:         client,
 		BearerToken:        "rf_wrk_testsecret",
 		CacheDir:           t.TempDir(),
 		Executor:           goodExec,

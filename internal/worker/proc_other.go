@@ -68,6 +68,9 @@ func detectLinuxSessionType() string {
 	if os.Getenv("INVOCATION_ID") != "" {
 		return "headless_systemd"
 	}
+	if os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
+		return "headless"
+	}
 	return "interactive"
 }
 

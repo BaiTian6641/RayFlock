@@ -3,6 +3,8 @@ package worker
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -22,18 +24,19 @@ type OwnerPolicyConfig struct {
 	CPUThreadLimit     int
 	AllowAutoexec      bool
 	EnabledGPUUUIDs    []string
+	EnabledGPUUUIDsSet bool // An explicit empty list disables every GPU.
 	SharedMounts       map[string]string
 }
 
 // PolicySnapshot captures real-time node telemetry for policy evaluation.
 type PolicySnapshot struct {
-	Now          time.Time
-	ProbedOK     bool
-	ActiveTasks  int
-	IdleSeconds  int
-	OnBattery    bool
-	UMAPressure  UMAPressure
-	GPUDevices   []protocol.GPUDeviceInfo
+	Now         time.Time
+	ProbedOK    bool
+	ActiveTasks int
+	IdleSeconds int
+	OnBattery   bool
+	UMAPressure UMAPressure
+	GPUDevices  []protocol.GPUDeviceInfo
 }
 
 // PolicyDecision is the output of LocalPolicyEngine.Evaluate.
@@ -50,12 +53,22 @@ type PolicyDecision struct {
 // Idle-Only (<500ms instant yield with ErrClassUserYield & NoStrike=true),
 // Drain mode, 7x24 half-hour ScheduleGrid, battery/thermal pause, and UMA/ECC safety.
 type LocalPolicyEngine struct {
-	mu  sync.RWMutex
-	cfg OwnerPolicyConfig
+	mu     sync.RWMutex
+	cfg    OwnerPolicyConfig
+	remote protocol.WorkerPolicy
 }
 
 // NewLocalPolicyEngine initializes a LocalPolicyEngine with safe defaults.
 func NewLocalPolicyEngine(cfg OwnerPolicyConfig) *LocalPolicyEngine {
+	e := &LocalPolicyEngine{}
+	e.SetOwnerPolicy(cfg)
+	return e
+}
+
+// SetOwnerPolicy replaces only the local settings, preserving Manager limits.
+func (e *LocalPolicyEngine) SetOwnerPolicy(cfg OwnerPolicyConfig) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if cfg.LocalOverrideMode == "" {
 		cfg.LocalOverrideMode = "none"
 	}
@@ -68,7 +81,12 @@ func NewLocalPolicyEngine(cfg OwnerPolicyConfig) *LocalPolicyEngine {
 	if cfg.SharedMounts == nil {
 		cfg.SharedMounts = map[string]string{}
 	}
-	return &LocalPolicyEngine{cfg: cfg}
+	cfg.LocalOverrideMode = strings.ToLower(cfg.LocalOverrideMode)
+	cfg.EnabledGPUUUIDsSet = cfg.EnabledGPUUUIDsSet || cfg.EnabledGPUUUIDs != nil
+	cfg.EnabledGPUUUIDs = slices.Clone(cfg.EnabledGPUUUIDs)
+	cfg.ScheduleGrid = copyGrid(cfg.ScheduleGrid)
+	cfg.SharedMounts = maps.Clone(cfg.SharedMounts)
+	e.cfg = cfg
 }
 
 // SetLocalOverrideMode updates the workstation owner's local override mode immediately.
@@ -78,7 +96,7 @@ func (e *LocalPolicyEngine) SetLocalOverrideMode(mode string) {
 	if mode == "" {
 		mode = "none"
 	}
-	e.cfg.LocalOverrideMode = mode
+	e.cfg.LocalOverrideMode = strings.ToLower(mode)
 }
 
 // SetIdleThresholdSec configures the Idle-Only user inactivity threshold.
@@ -90,67 +108,104 @@ func (e *LocalPolicyEngine) SetIdleThresholdSec(sec int) {
 	}
 }
 
-// Config returns a copy of the active OwnerPolicyConfig.
+func copyGrid(grid protocol.ScheduleGrid) protocol.ScheduleGrid {
+	dst := make(protocol.ScheduleGrid, len(grid))
+	for day, slots := range grid {
+		dst[day] = slices.Clone(slots)
+	}
+	return dst
+}
+
+func (cfg OwnerPolicyConfig) allowsGPU(id string) bool {
+	return !cfg.EnabledGPUUUIDsSet || slices.Contains(cfg.EnabledGPUUUIDs, id)
+}
+
+// Config intersects the current remote limits with the owner's immutable baseline.
 func (e *LocalPolicyEngine) Config() OwnerPolicyConfig {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	cp := e.cfg
-	if e.cfg.SharedMounts != nil {
-		cp.SharedMounts = make(map[string]string, len(e.cfg.SharedMounts))
-		for k, v := range e.cfg.SharedMounts {
-			cp.SharedMounts[k] = v
+	return e.configLocked()
+}
+
+func (e *LocalPolicyEngine) configLocked() OwnerPolicyConfig {
+	cp, p := e.cfg, e.remote
+	cp.SharedMounts = maps.Clone(cp.SharedMounts)
+	cp.ScheduleGrid = copyGrid(cp.ScheduleGrid)
+	if len(p.ScheduleGrid) > 0 {
+		if len(cp.ScheduleGrid) == 0 {
+			cp.ScheduleGrid = copyGrid(p.ScheduleGrid)
+		} else {
+			for day, slots := range cp.ScheduleGrid {
+				remote := p.ScheduleGrid[day]
+				for i := range slots {
+					slots[i] = slots[i] && i < len(remote) && remote[i]
+				}
+			}
 		}
 	}
-	if e.cfg.EnabledGPUUUIDs != nil {
-		cp.EnabledGPUUUIDs = append([]string(nil), e.cfg.EnabledGPUUUIDs...)
+	cp.EnabledGPUUUIDs = slices.Clone(cp.EnabledGPUUUIDs)
+	if p.EnabledGPUUUIDs != nil {
+		cp.EnabledGPUUUIDsSet = true
+		cp.EnabledGPUUUIDs = make([]string, 0, len(p.EnabledGPUUUIDs))
+		for _, id := range p.EnabledGPUUUIDs {
+			if e.cfg.allowsGPU(id) {
+				cp.EnabledGPUUUIDs = append(cp.EnabledGPUUUIDs, id)
+			}
+		}
+	}
+	if p.VRAMReservedUserMB != nil {
+		cp.VRAMReservedUserMB = max(cp.VRAMReservedUserMB, *p.VRAMReservedUserMB)
+	}
+	if v := p.CPUThreadLimit; v != nil && *v > 0 && (cp.CPUThreadLimit == 0 || *v < cp.CPUThreadLimit) {
+		cp.CPUThreadLimit = *v
+	}
+	if p.AllowAutoexec != nil {
+		cp.AllowAutoexec = cp.AllowAutoexec && *p.AllowAutoexec
+	}
+	switch {
+	case cp.LocalOverrideMode == "force_paused" || p.LocalOverrideMode == "force_paused":
+		cp.LocalOverrideMode = "force_paused"
+	case cp.LocalOverrideMode == "drain" || p.LocalOverrideMode == "drain":
+		cp.LocalOverrideMode = "drain"
+	case cp.LocalOverrideMode == "idle_only" || p.LocalOverrideMode == "idle_only":
+		cp.LocalOverrideMode = "idle_only"
 	}
 	return cp
 }
 
-// ApplyManagerPolicy applies policy updates pushed by Manager without letting Manager
-// override a stricter local owner override (force_paused, idle_only, drain) or grant
-// AllowAutoexec if the local owner opted out.
+// ApplyManagerPolicy accepts partial updates. A Manager cannot authorize a
+// local filesystem mount, expand the GPU list or override an owner limit.
 func (e *LocalPolicyEngine) ApplyManagerPolicy(p protocol.WorkerPolicy) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-
-	if len(p.ScheduleGrid) > 0 {
-		e.cfg.ScheduleGrid = p.ScheduleGrid
+	if p.ScheduleGrid != nil {
+		e.remote.ScheduleGrid = copyGrid(p.ScheduleGrid)
+	}
+	if p.EnabledGPUUUIDs != nil {
+		e.remote.EnabledGPUUUIDs = slices.Clone(p.EnabledGPUUUIDs)
+	}
+	if p.LocalOverrideMode != "" {
+		e.remote.LocalOverrideMode = strings.ToLower(p.LocalOverrideMode)
 	}
 	if p.VRAMReservedUserMB != nil && *p.VRAMReservedUserMB >= 0 {
-		e.cfg.VRAMReservedUserMB = *p.VRAMReservedUserMB
+		v := *p.VRAMReservedUserMB
+		e.remote.VRAMReservedUserMB = &v
 	}
 	if p.CPUThreadLimit != nil && *p.CPUThreadLimit >= 0 {
-		e.cfg.CPUThreadLimit = *p.CPUThreadLimit
+		v := *p.CPUThreadLimit
+		e.remote.CPUThreadLimit = &v
 	}
-	if len(p.EnabledGPUUUIDs) > 0 {
-		e.cfg.EnabledGPUUUIDs = append([]string(nil), p.EnabledGPUUUIDs...)
-	}
-	if len(p.SharedMounts) > 0 {
-		if e.cfg.SharedMounts == nil {
-			e.cfg.SharedMounts = make(map[string]string, len(p.SharedMounts))
-		}
-		for k, v := range p.SharedMounts {
-			e.cfg.SharedMounts[k] = v
-		}
-	}
-	// Manager can tighten (pause/drain) if local owner hasn't locked a stricter mode,
-	// but NEVER force-override local force_paused, idle_only, or drain back to active.
-	if p.LocalOverrideMode != "" {
-		if e.cfg.LocalOverrideMode == "none" {
-			e.cfg.LocalOverrideMode = p.LocalOverrideMode
-		}
-	}
-	// Autoexec requires explicit local Worker opt-in; Manager can only revoke, never enable.
-	if p.AllowAutoexec != nil && !*p.AllowAutoexec {
-		e.cfg.AllowAutoexec = false
+	if p.AllowAutoexec != nil {
+		v := *p.AllowAutoexec
+		e.remote.AllowAutoexec = &v
 	}
 }
 
 // Evaluate computes the worker's advertised status and whether active tasks must yield.
 func (e *LocalPolicyEngine) Evaluate(snap PolicySnapshot) PolicyDecision {
 	e.mu.RLock()
-	cfg := e.cfg
+	cfg := e.configLocked()
+	idleOnly := e.cfg.LocalOverrideMode == "idle_only" || e.remote.LocalOverrideMode == "idle_only"
 	e.mu.RUnlock()
 
 	if !snap.ProbedOK {
@@ -187,21 +242,6 @@ func (e *LocalPolicyEngine) Evaluate(snap PolicySnapshot) PolicyDecision {
 		}
 	}
 
-	// Thermal protection (only HwThermalSlowdown or exceeding MaxGPUTempC; 70W SwPowerCap is healthy!).
-	for _, g := range snap.GPUDevices {
-		if !g.Enabled {
-			continue
-		}
-		if g.HwThermalSlowdown || (cfg.MaxGPUTempC > 0 && g.TemperatureC >= cfg.MaxGPUTempC) {
-			return PolicyDecision{
-				Status:          protocol.WorkerIdlePaused,
-				CanAcceptTasks:  false,
-				YieldActiveTask: false, // finish current slice or pause new admission; avoid thrashing
-				Reason:          fmt.Sprintf("GPU thermal protection active on %s (temp=%.1fC, hw_thermal=%v)", g.Name, g.TemperatureC, g.HwThermalSlowdown),
-			}
-		}
-	}
-
 	// Laptop battery protection.
 	if cfg.PauseOnBattery && snap.OnBattery {
 		return PolicyDecision{
@@ -215,8 +255,8 @@ func (e *LocalPolicyEngine) Evaluate(snap PolicySnapshot) PolicyDecision {
 	}
 
 	// Local owner override modes.
-	switch strings.ToLower(cfg.LocalOverrideMode) {
-	case "force_paused":
+	switch {
+	case cfg.LocalOverrideMode == "force_paused":
 		return PolicyDecision{
 			Status:          protocol.WorkerIdlePaused,
 			CanAcceptTasks:  false,
@@ -225,20 +265,7 @@ func (e *LocalPolicyEngine) Evaluate(snap PolicySnapshot) PolicyDecision {
 			YieldNoStrike:   true,
 			Reason:          "workstation owner force_paused",
 		}
-	case "drain":
-		if snap.ActiveTasks > 0 {
-			return PolicyDecision{
-				Status:         protocol.WorkerDraining,
-				CanAcceptTasks: false,
-				Reason:         "draining active tasks before standby",
-			}
-		}
-		return PolicyDecision{
-			Status:         protocol.WorkerDrained,
-			CanAcceptTasks: false,
-			Reason:         "worker drained",
-		}
-	case "idle_only":
+	case idleOnly:
 		if snap.IdleSeconds < cfg.IdleThresholdSec {
 			return PolicyDecision{
 				Status:          protocol.WorkerIdlePaused,
@@ -249,20 +276,9 @@ func (e *LocalPolicyEngine) Evaluate(snap PolicySnapshot) PolicyDecision {
 				Reason:          fmt.Sprintf("idle_only: user active (idle=%ds < %ds)", snap.IdleSeconds, cfg.IdleThresholdSec),
 			}
 		}
-		return PolicyDecision{
-			Status:         protocol.WorkerReady,
-			CanAcceptTasks: true,
-			Reason:         "idle_only: user idle threshold satisfied",
-		}
-	case "force_active":
-		return PolicyDecision{
-			Status:         protocol.WorkerReady,
-			CanAcceptTasks: true,
-			Reason:         "owner force_active",
-		}
 	}
 
-	// Default ("none"): check 7x24 half-hour ScheduleGrid if configured.
+	// Every scheduled mode must satisfy both the owner and Manager windows.
 	now := snap.Now
 	if now.IsZero() {
 		now = time.Now()
@@ -275,6 +291,35 @@ func (e *LocalPolicyEngine) Evaluate(snap PolicySnapshot) PolicyDecision {
 			YieldErrorClass: protocol.ErrClassUserYield,
 			YieldNoStrike:   true,
 			Reason:          "outside 7x24 allowed schedule window",
+		}
+	}
+
+	if cfg.LocalOverrideMode == "drain" {
+		if snap.ActiveTasks > 0 {
+			return PolicyDecision{
+				Status:         protocol.WorkerDraining,
+				CanAcceptTasks: false,
+				Reason:         "draining active tasks before standby",
+			}
+		}
+		return PolicyDecision{
+			Status:         protocol.WorkerDrained,
+			CanAcceptTasks: false,
+			Reason:         "worker drained",
+		}
+	}
+	// Thermal protection (only HwThermalSlowdown or exceeding MaxGPUTempC; 70W SwPowerCap is healthy!).
+	for _, g := range snap.GPUDevices {
+		if !g.Enabled || !cfg.allowsGPU(g.UUID) {
+			continue
+		}
+		if g.HwThermalSlowdown || (cfg.MaxGPUTempC > 0 && g.TemperatureC >= cfg.MaxGPUTempC) {
+			return PolicyDecision{
+				Status:          protocol.WorkerIdlePaused,
+				CanAcceptTasks:  false,
+				YieldActiveTask: false, // finish current slice or pause new admission; avoid thrashing
+				Reason:          fmt.Sprintf("GPU thermal protection active on %s (temp=%.1fC, hw_thermal=%v)", g.Name, g.TemperatureC, g.HwThermalSlowdown),
+			}
 		}
 	}
 

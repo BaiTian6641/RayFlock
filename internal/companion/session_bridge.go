@@ -41,10 +41,9 @@ type SessionBridge struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	// Coalescing outbound diff buffer (capacity 1, always delivers latest diff).
-	diffMu      sync.Mutex
-	pendingDiff *protocol.SessionDiff
-	diffSignal  chan struct{}
+	// The revision fence, queue and published frame share filterMu.
+	pending    []protocol.SessionDiff
+	diffSignal chan struct{}
 
 	// Monotonic (epoch, rev, samples) filter state.
 	filterMu       sync.Mutex
@@ -75,6 +74,13 @@ func NewSessionBridge(
 	sess protocol.WarmSession,
 	frameDir string,
 ) (*SessionBridge, error) {
+	return newSessionBridge(parentCtx, wsURL, bearerToken, httpClient, sess, frameDir, 0)
+}
+
+func newSessionBridge(parentCtx context.Context, wsURL, bearerToken string, httpClient *http.Client, sess protocol.WarmSession, frameDir string, interval time.Duration) (*SessionBridge, error) {
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
 	hdr := http.Header{}
 	if bearerToken != "" {
 		hdr.Set("Authorization", "Bearer "+bearerToken)
@@ -92,7 +98,10 @@ func NewSessionBridge(
 	conn.SetReadLimit(int64(protocol.RFVFHeaderSize + protocol.MaxFramePayloadBytes))
 
 	if frameDir != "" {
-		_ = os.MkdirAll(frameDir, 0o755)
+		if err := os.MkdirAll(frameDir, 0700); err != nil {
+			_ = conn.CloseNow()
+			return nil, fmt.Errorf("create frame cache: %w", err)
+		}
 	}
 
 	bctx, cancel := context.WithCancel(parentCtx)
@@ -119,12 +128,12 @@ func NewSessionBridge(
 
 	b.wg.Add(2)
 	go b.readLoop()
-	go b.writeLoop()
+	go b.writeLoop(interval)
 	return b, nil
 }
 
 // PushDiff non-blockingly queues a declarative SessionDiff for delivery to Manager.
-// Rapid HOT diffs overwrite any unsent queued diff so Blender bpy.app.timers never blocks.
+// Adjacent HOT updates merge their absolute properties within the same epoch.
 // It also advances the monotonic (epoch, rev) high-water mark immediately so any
 // in-flight stale frames from earlier revisions are dropped on arrival.
 func (b *SessionBridge) PushDiff(diff protocol.SessionDiff) (uint64, uint64, error) {
@@ -145,22 +154,28 @@ func (b *SessionBridge) PushDiff(diff protocol.SessionDiff) (uint64, uint64, err
 			rev = b.highWaterRev + 1
 		}
 	}
-	if epoch > b.highWaterEpoch {
-		b.highWaterEpoch = epoch
-		b.highWaterRev = rev
-	} else if epoch == b.highWaterEpoch && rev > b.highWaterRev {
-		b.highWaterRev = rev
+	defer b.filterMu.Unlock()
+	if epoch < b.highWaterEpoch || (epoch == b.highWaterEpoch && rev < b.highWaterRev) {
+		return 0, 0, fmt.Errorf("%w: obsolete session revision (%d, %d)", protocol.ErrConflict, epoch, rev)
 	}
-	b.filterMu.Unlock()
-
-	diff.SessionID = b.sessionID
-	diff.Epoch = epoch
-	diff.Rev = rev
-
-	b.diffMu.Lock()
-	diffCopy := diff
-	b.pendingDiff = &diffCopy
-	b.diffMu.Unlock()
+	if epoch != b.highWaterEpoch || rev != b.highWaterRev {
+		b.highWaterEpoch, b.highWaterRev = epoch, rev
+		b.invalidateLocked()
+	}
+	diff.SessionID, diff.Epoch, diff.Rev = b.sessionID, epoch, rev
+	if diff.Class == "" {
+		diff.Class = protocol.DiffHot
+	}
+	last := len(b.pending) - 1
+	if diff.Class == protocol.DiffHot {
+		if last < 0 || b.pending[last].Class != protocol.DiffHot || b.pending[last].Epoch != epoch {
+			b.pending = append(b.pending, protocol.SessionDiff{})
+			last++
+		}
+		mergeHot(&b.pending[last], diff)
+	} else {
+		b.pending = append(b.pending, diff)
+	}
 
 	select {
 	case b.diffSignal <- struct{}{}:
@@ -172,7 +187,13 @@ func (b *SessionBridge) PushDiff(diff protocol.SessionDiff) (uint64, uint64, err
 
 // LatestFrame atomically returns the newest accepted RFVF frame (or nil if none received yet).
 func (b *SessionBridge) LatestFrame() *CachedFrame {
-	return b.latest.Load()
+	b.filterMu.Lock()
+	defer b.filterMu.Unlock()
+	f := b.latest.Load()
+	if f == nil || uint64(f.Header.Epoch) != b.highWaterEpoch || f.Header.Rev != b.highWaterRev {
+		return nil
+	}
+	return f
 }
 
 // StatusSnapshot returns monotonic counters and latest control event for non-blocking pollers.
@@ -194,42 +215,55 @@ func (b *SessionBridge) Close() error {
 		b.cancel()
 		err = b.conn.Close(websocket.StatusNormalClosure, "session closed")
 		b.wg.Wait()
-		if latest := b.latest.Load(); latest != nil && latest.PayloadFilePath != "" {
-			_ = os.Remove(latest.PayloadFilePath)
-		}
+		b.filterMu.Lock()
+		b.invalidateLocked()
+		b.filterMu.Unlock()
 	})
 	return err
 }
 
-func (b *SessionBridge) writeLoop() {
+func (b *SessionBridge) invalidateLocked() {
+	if old := b.latest.Swap(nil); old != nil && old.PayloadFilePath != "" {
+		_ = os.Remove(old.PayloadFilePath)
+	}
+}
+
+func (b *SessionBridge) writeLoop(interval time.Duration) {
 	defer b.wg.Done()
+	idle := time.NewTimer(interval)
+	defer idle.Stop()
 	for {
+		var batch []protocol.SessionDiff
 		select {
 		case <-b.ctx.Done():
 			return
+		case <-idle.C:
+			if !b.writeText([]byte("{\"type\":\"keepalive\"}")) {
+				return
+			}
 		case <-b.diffSignal:
-			for {
-				b.diffMu.Lock()
-				d := b.pendingDiff
-				b.pendingDiff = nil
-				b.diffMu.Unlock()
-				if d == nil {
-					break
-				}
+			b.filterMu.Lock()
+			batch, b.pending = b.pending, nil
+			b.filterMu.Unlock()
+			for _, d := range batch {
 				raw, err := json.Marshal(d)
-				if err != nil {
-					continue
-				}
-				wctx, cancel := context.WithTimeout(b.ctx, 10*time.Second)
-				err = b.conn.Write(wctx, websocket.MessageText, raw)
-				cancel()
-				if err != nil {
-					b.cancel()
+				if err == nil && !b.writeText(raw) {
 					return
 				}
 			}
 		}
+		idle.Reset(interval)
 	}
+}
+
+func (b *SessionBridge) writeText(raw []byte) bool {
+	ctx, cancel := context.WithTimeout(b.ctx, 10*time.Second)
+	defer cancel()
+	if err := b.conn.Write(ctx, websocket.MessageText, raw); err != nil {
+		b.cancel()
+		return false
+	}
+	return true
 }
 
 func (b *SessionBridge) readLoop() {
@@ -247,6 +281,15 @@ func (b *SessionBridge) readLoop() {
 			var ev protocol.SessionEvent
 			if json.Unmarshal(data, &ev) == nil && ev.Type != "" {
 				b.filterMu.Lock()
+				switch ev.Type {
+				case "ack_rev", "state_changed", "resync_started", "resync_done":
+					if ev.Epoch > b.highWaterEpoch || (ev.Epoch == b.highWaterEpoch && ev.Rev > b.highWaterRev) {
+						b.highWaterEpoch, b.highWaterRev = ev.Epoch, ev.Rev
+						b.invalidateLocked()
+					}
+				case "closed":
+					b.invalidateLocked()
+				}
 				if ev.State != "" {
 					b.sessionState = ev.State
 				}
@@ -265,82 +308,57 @@ func (b *SessionBridge) acceptBinaryFrame(raw []byte) bool {
 	if err != nil {
 		return false
 	}
-	frameEpoch := uint64(dec.Header.Epoch)
-	frameRev := dec.Header.Rev
-	isFinal := (dec.Header.Flags & protocol.FrameFlagFinal) != 0
-
+	h := dec.Header
 	b.filterMu.Lock()
-	// Drop strictly stale frames behind the high-water (epoch, rev).
-	if frameEpoch < b.highWaterEpoch || (frameEpoch == b.highWaterEpoch && frameRev < b.highWaterRev) {
-		b.droppedStale++
-		b.filterMu.Unlock()
+	stale := b.staleLocked(h)
+	b.filterMu.Unlock()
+	if stale {
 		return false
 	}
-	// Within the exact same (epoch, rev), reject regressive sample counts or duplicate post-final frames.
-	if frameEpoch == b.lastAccEpoch && frameRev == b.lastAccRev {
-		if dec.Header.SamplesDone < b.lastAccSamples {
-			b.droppedStale++
-			b.filterMu.Unlock()
-			return false
-		}
-		if dec.Header.SamplesDone == b.lastAccSamples && b.lastAccFinal && !isFinal {
-			b.droppedStale++
-			b.filterMu.Unlock()
-			return false
-		}
-	}
 
-	b.highWaterEpoch = frameEpoch
-	b.highWaterRev = frameRev
-	b.lastAccEpoch = frameEpoch
-	b.lastAccRev = frameRev
-	b.lastAccSamples = dec.Header.SamplesDone
-	b.lastAccFinal = isFinal
-	b.frameSeq++
-	seq := b.frameSeq
-	b.filterMu.Unlock()
-
-	rawCopy := make([]byte, len(raw))
-	copy(rawCopy, raw)
-
-	slotPath := ""
+	// Do the large copy and disk write outside the revision lock.
+	frame := &CachedFrame{Header: h, RawFrame: append([]byte(nil), raw...), Payload: dec.Payload, ReceivedAt: time.Now().UTC()}
+	tmpPath := ""
 	if b.frameDir != "" && len(dec.Payload) > 0 {
-		slotPath = b.writeAtomicFrameSlot(dec.Header.Codec, dec.Payload)
+		if tmp, err := os.CreateTemp(b.frameDir, ".rfvf-*.tmp"); err == nil {
+			defer func() { _ = os.Remove(tmp.Name()) }()
+			_, writeErr := tmp.Write(dec.Payload)
+			if closeErr := tmp.Close(); writeErr == nil && closeErr == nil {
+				tmpPath = tmp.Name()
+			}
+		}
 	}
-
-	b.latest.Store(&CachedFrame{
-		Seq:             seq,
-		Header:          dec.Header,
-		RawFrame:        rawCopy,
-		Payload:         dec.Payload,
-		PayloadFilePath: slotPath,
-		ReceivedAt:      time.Now().UTC(),
-	})
+	b.filterMu.Lock()
+	defer b.filterMu.Unlock()
+	if b.staleLocked(h) {
+		return false
+	}
+	if tmpPath != "" {
+		target := filepath.Join(b.frameDir, fmt.Sprintf("session_%s_latest.%s", sanitizeToken(b.sessionID), frameCodecExtension(h.Codec)))
+		if os.Rename(tmpPath, target) == nil {
+			frame.PayloadFilePath = target
+		}
+	}
+	if old := b.latest.Load(); old != nil && old.PayloadFilePath != "" && old.PayloadFilePath != frame.PayloadFilePath {
+		_ = os.Remove(old.PayloadFilePath)
+	}
+	b.highWaterEpoch, b.highWaterRev = uint64(h.Epoch), h.Rev
+	b.lastAccEpoch, b.lastAccRev = uint64(h.Epoch), h.Rev
+	b.lastAccSamples, b.lastAccFinal = h.SamplesDone, h.Flags&protocol.FrameFlagFinal != 0
+	b.frameSeq++
+	frame.Seq = b.frameSeq
+	b.latest.Store(frame)
 	return true
 }
 
-func (b *SessionBridge) writeAtomicFrameSlot(codec uint8, payload []byte) string {
-	ext := frameCodecExtension(codec)
-	target := filepath.Join(b.frameDir, fmt.Sprintf("session_%s_latest.%s", sanitizeToken(b.sessionID), ext))
-	tmp, err := os.CreateTemp(b.frameDir, ".rfvf-*.tmp")
-	if err != nil {
-		return ""
+func (b *SessionBridge) staleLocked(h protocol.BinaryFrameHeader) bool {
+	epoch := uint64(h.Epoch)
+	if b.sessionState == protocol.SessionClosed || epoch < b.highWaterEpoch || (epoch == b.highWaterEpoch && h.Rev < b.highWaterRev) ||
+		(epoch == b.lastAccEpoch && h.Rev == b.lastAccRev && (h.SamplesDone < b.lastAccSamples || b.lastAccFinal)) {
+		b.droppedStale++
+		return true
 	}
-	tmpPath := tmp.Name()
-	if _, err := tmp.Write(payload); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return ""
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return ""
-	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		_ = os.Remove(tmpPath)
-		return ""
-	}
-	return target
+	return false
 }
 
 func frameCodecExtension(codec uint8) string {

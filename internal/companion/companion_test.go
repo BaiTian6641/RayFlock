@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -19,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -324,8 +326,8 @@ func newMockManager(t *testing.T, expectedToken string) *mockManager {
 		}
 	})
 
-	m.server = httptest.NewServer(mux)
-	t.Cleanup(m.server.Close)
+	m.server = httptest.NewTestServer(t, mux)
+	m.server.Client() // start in-memory HTTP and WS transport
 	return m
 }
 
@@ -367,6 +369,7 @@ func TestCompanionServerLoopbackHTTPAndBearerAuth(t *testing.T) {
 
 	srv, err := NewCompanionServer(Config{
 		ManagerURL:        mgr.server.URL,
+		HTTPClient:        mgr.server.Client(),
 		ManagerToken:      "rf_cli_mgrsecret",
 		ListenAddr:        "127.0.0.1:0",
 		SecretFilePath:    secretPath,
@@ -376,28 +379,27 @@ func TestCompanionServerLoopbackHTTPAndBearerAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ep, err := srv.Start(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	ep, client := startTestIPC(t, srv)
 	defer func() { _ = srv.Close() }()
-
-	if ep.Transport != "tcp" || !strings.HasPrefix(ep.Address, "127.0.0.1:") {
-		t.Fatalf("unexpected loopback endpoint: %+v", ep)
-	}
-	secBytes, err := os.ReadFile(secretPath)
-	if err != nil || strings.TrimSpace(string(secBytes)) != ep.Token {
-		t.Fatalf("secret file mismatch: got %q want %q (err=%v)", string(secBytes), ep.Token, err)
-	}
-	if runtime.GOOS != "windows" {
-		if st, err := os.Stat(secretPath); err != nil || st.Mode().Perm() != 0o600 {
-			t.Fatalf("expected 0600 secret file mode, got %v (err=%v)", st.Mode().Perm(), err)
+	t.Run("native_endpoint_and_secret", func(t *testing.T) {
+		if ep.Transport == "" {
+			t.Skip("native TCP bind denied")
 		}
-	}
+		if ep.Transport != "tcp" || !strings.HasPrefix(ep.Address, "127.0.0.1:") {
+			t.Fatalf("unexpected loopback endpoint: %+v", ep)
+		}
+		secBytes, err := os.ReadFile(secretPath)
+		if err != nil || strings.TrimSpace(string(secBytes)) != ep.Token {
+			t.Fatalf("secret file mismatch: got %q want %q (err=%v)", string(secBytes), ep.Token, err)
+		}
+		if runtime.GOOS != "windows" {
+			if st, err := os.Stat(secretPath); err != nil || st.Mode().Perm() != 0o600 {
+				t.Fatalf("expected 0600 secret file mode, got %v (err=%v)", st.Mode().Perm(), err)
+			}
+		}
 
+	})
 	baseURL := "http://" + ep.Address
-	client := &http.Client{Timeout: 5 * time.Second}
-
 	// 1. Unauthorized call rejected with 401.
 	resp, err := client.Get(baseURL + "/ipc/v1/health")
 	if err != nil {
@@ -492,6 +494,7 @@ func TestCompanionServerUnixDomainSocket(t *testing.T) {
 
 	srv, err := NewCompanionServer(Config{
 		ManagerURL:    mgr.server.URL,
+		HTTPClient:    mgr.server.Client(),
 		ManagerToken:  "rf_cli_uds",
 		SocketPath:    sockPath,
 		FrameCacheDir: filepath.Join(sockDir, "frames"),
@@ -500,6 +503,9 @@ func TestCompanionServerUnixDomainSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	ep, err := srv.Start(context.Background())
+	if errors.Is(err, syscall.EPERM) {
+		t.Skipf("native socket bind denied: %v", err)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -531,6 +537,21 @@ func TestCompanionServerUnixDomainSocket(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("UDS health HTTP %d", resp.StatusCode)
 	}
+}
+
+func startTestIPC(t *testing.T, srv *CompanionServer) (EndpointInfo, *http.Client) {
+	t.Helper()
+	ep, err := srv.Start(t.Context())
+	if errors.Is(err, syscall.EPERM) {
+		t.Log("loopback bind denied, exercising IPC over in-memory transport")
+		ts := httptest.NewTestServer(t, srv.authMiddleware(srv.buildMux()))
+		client := ts.Client()
+		return EndpointInfo{Token: srv.ipcToken, Address: strings.TrimPrefix(ts.URL, "http://")}, client
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ep, &http.Client{Timeout: 10 * time.Second}
 }
 
 func TestCompanionUploadManifestZstdAndChunked(t *testing.T) {
@@ -570,6 +591,7 @@ func TestCompanionUploadManifestZstdAndChunked(t *testing.T) {
 
 	srv, err := NewCompanionServer(Config{
 		ManagerURL:    mgr.server.URL,
+		HTTPClient:    mgr.server.Client(),
 		ManagerToken:  "rf_cli_cas",
 		ListenAddr:    "127.0.0.1:0",
 		FrameCacheDir: filepath.Join(t.TempDir(), "frames"),
@@ -577,10 +599,7 @@ func TestCompanionUploadManifestZstdAndChunked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ep, err := srv.Start(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	ep, client := startTestIPC(t, srv)
 	defer func() { _ = srv.Close() }()
 
 	reqPayload := UploadManifestRequest{
@@ -600,7 +619,7 @@ func TestCompanionUploadManifestZstdAndChunked(t *testing.T) {
 	httpReq.Header.Set("Authorization", "Bearer "+ep.Token)
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(httpReq)
+	resp, err := client.Do(httpReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -641,6 +660,7 @@ func TestCompanionLiveSessionDiffAndMonotonicRFVF(t *testing.T) {
 
 	srv, err := NewCompanionServer(Config{
 		ManagerURL:    mgr.server.URL,
+		HTTPClient:    mgr.server.Client(),
 		ManagerToken:  "rf_cli_live",
 		ListenAddr:    "127.0.0.1:0",
 		FrameCacheDir: frameDir,
@@ -648,14 +668,10 @@ func TestCompanionLiveSessionDiffAndMonotonicRFVF(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ep, err := srv.Start(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	ep, client := startTestIPC(t, srv)
 	defer func() { _ = srv.Close() }()
 
 	baseURL := "http://" + ep.Address
-	client := &http.Client{Timeout: 5 * time.Second}
 	doReq := func(method, path string, body any) *http.Response {
 		t.Helper()
 		var rd io.Reader
