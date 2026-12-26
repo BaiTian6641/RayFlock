@@ -19,7 +19,17 @@ import (
 
 var _ contracts.Scheduler = (*Scheduler)(nil)
 
+type Config struct {
+	CAS contracts.BlobStore
+}
+
 type Option func(*Scheduler)
+
+func WithConfig(cfg Config) Option { return WithCAS(cfg.CAS) }
+
+func WithCAS(blobs contracts.BlobStore) Option {
+	return func(s *Scheduler) { s.cas = blobs }
+}
 
 func WithClock(now func() time.Time) Option             { return func(s *Scheduler) { s.now = now } }
 func WithEvents(fn func(protocol.AuditEvent)) Option    { return func(s *Scheduler) { s.events = fn } }
@@ -40,6 +50,7 @@ func WithInterval(d time.Duration) Option {
 }
 
 type Scheduler struct {
+	cas           contracts.BlobStore
 	store         contracts.Store
 	auth          contracts.Authenticator
 	now           func() time.Time
@@ -124,9 +135,22 @@ func (s *Scheduler) OnWorkerConnected(ctx context.Context, w protocol.WorkerReco
 }
 
 func (s *Scheduler) OnWorkerDisconnected(ctx context.Context, id string) {
+	s.disconnect(ctx, id, nil, false)
+}
+
+// OnWorkerDisconnectedConn ignores teardown from a superseded connection.
+func (s *Scheduler) OnWorkerDisconnectedConn(ctx context.Context, id string, push chan<- protocol.WorkerServerMsg) {
+	s.disconnect(ctx, id, push, true)
+}
+
+func (s *Scheduler) disconnect(ctx context.Context, id string, push chan<- protocol.WorkerServerMsg, fenced bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.linksMu.Lock()
+	if current, ok := s.links[id]; fenced && (!ok || current != push) {
+		s.linksMu.Unlock()
+		return
+	}
 	delete(s.links, id)
 	s.linksMu.Unlock()
 	// Preserve outstanding leases for reconnect until their actual expiry.

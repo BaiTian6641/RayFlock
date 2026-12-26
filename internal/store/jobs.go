@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -310,7 +311,13 @@ func (s *SQLiteStore) UpdateJobState(ctx context.Context, jobID string, state pr
 			toNullUnixNano(j.StartedAt), toNullUnixNano(j.FinishedAt),
 			toUnixNano(j.UpdatedAt), jobID,
 		)
-		return mapSQLiteErr(err)
+		if err != nil {
+			return mapSQLiteErr(err)
+		}
+		if isTerminalJobState(j.State) {
+			return releasePinsTx(ctx, conn, "job", jobID)
+		}
+		return nil
 	})
 }
 
@@ -391,6 +398,12 @@ func (s *SQLiteStore) ClaimNextTask(ctx context.Context, req protocol.TaskClaimR
 			LEFT JOIN job_worker_strikes st ON st.job_id = t.job_id AND st.worker_id = ?
 			LEFT JOIN tasks ho ON ho.task_id = t.hedge_of_task_id
 			WHERE t.state = 'QUEUED'
+			  AND NOT EXISTS (
+				SELECT 1 FROM tasks done
+				WHERE done.job_id = t.job_id AND done.kind = t.kind AND done.frame_num = t.frame_num
+				  AND done.sample_start = t.sample_start AND done.sample_count = t.sample_count
+				  AND done.state = 'COMPLETED'
+			  )
 			  AND (j.state IN ('QUEUED', 'RUNNING') OR (j.state = 'MERGING' AND t.kind = 'FINALIZE_MERGE'))
 			  AND COALESCE(st.quarantined, 0) = 0
 			  AND (CASE WHEN j.min_vram_mb > j.scout_peak_vram_mb THEN j.min_vram_mb ELSE j.scout_peak_vram_mb END) <= ?
@@ -534,6 +547,22 @@ func (s *SQLiteStore) ClaimNextTask(ctx context.Context, req protocol.TaskClaimR
 		expNano := toUnixNano(expiresAt)
 
 		res, err := conn.ExecContext(ctx, `
+			UPDATE workers SET active_tasks = active_tasks + 1, updated_at = ?
+			WHERE worker_id = ? AND status = 'ready'
+			  AND (active_session_id IS NULL OR active_session_id = '')`, nowNano, req.WorkerID)
+		if err != nil {
+			return mapSQLiteErr(err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			// No task has been changed if the live coordinator won the race.
+			return nil
+		}
+
+		res, err = conn.ExecContext(ctx, `
 			UPDATE tasks
 			SET state = 'DISPATCHED',
 				assigned_worker_id = ?,
@@ -556,16 +585,6 @@ func (s *SQLiteStore) ClaimNextTask(ctx context.Context, req protocol.TaskClaimR
 		}
 		if affected != 1 {
 			return fmt.Errorf("%w: task %s changed concurrently", protocol.ErrConflict, selected.TaskID)
-		}
-
-		if _, err := conn.ExecContext(ctx, `
-			UPDATE workers
-			SET active_tasks = active_tasks + 1,
-				updated_at = ?
-			WHERE worker_id = ?`,
-			nowNano, req.WorkerID,
-		); err != nil {
-			return mapSQLiteErr(err)
 		}
 
 		if selectedJobState == protocol.JobQueued {
@@ -604,31 +623,15 @@ func (s *SQLiteStore) ClaimNextTask(ctx context.Context, req protocol.TaskClaimR
 }
 
 func (s *SQLiteStore) RenewTaskLease(ctx context.Context, taskID string, leaseGen int64, leaseToken string, ttl time.Duration, checkpoint []byte) error {
-	now := s.now()
 	if ttl <= 0 {
 		ttl = 30 * time.Second
 	}
-	expNano := toUnixNano(now.Add(ttl))
-	nowNano := toUnixNano(now)
-
 	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		var (
-			stateStr   string
-			curGen     int64
-			curTokenNS sql.NullString
-		)
-		err := conn.QueryRowContext(ctx,
-			`SELECT state, lease_generation, lease_token FROM tasks WHERE task_id = ?`,
-			taskID,
-		).Scan(&stateStr, &curGen, &curTokenNS)
+		now := s.now()
+		expNano, nowNano := toUnixNano(now.Add(ttl)), toUnixNano(now)
+		_, err := leasedTaskTx(ctx, conn, taskID, leaseGen, leaseToken, now)
 		if err != nil {
-			return mapSQLiteErr(err)
-		}
-
-		state := protocol.TaskState(stateStr)
-		if (state != protocol.TaskDispatched && state != protocol.TaskRunning) ||
-			curGen != leaseGen || !leaseTokenMatches(curTokenNS, leaseToken) {
-			return protocol.ErrStaleLease
+			return err
 		}
 
 		if len(checkpoint) > 0 {
@@ -657,37 +660,33 @@ func (s *SQLiteStore) RenewTaskLease(ctx context.Context, taskID string, leaseGe
 	})
 }
 
-func (s *SQLiteStore) RecordSampleContribution(ctx context.Context, contrib protocol.SampleContribution) (bool, error) {
-	if contrib.SampleStart < 0 || contrib.SampleCount <= 0 {
-		return false, fmt.Errorf("%w: invalid sample range [%d, +%d)", protocol.ErrInvalidRequest, contrib.SampleStart, contrib.SampleCount)
-	}
-	now := s.now()
-	var allCovered bool
+func activeLease(t protocol.Task, now time.Time) bool {
+	return (t.State == protocol.TaskDispatched || t.State == protocol.TaskRunning) &&
+		(t.LeaseExpiresAt == nil || !now.After(*t.LeaseExpiresAt))
+}
 
+func leasedTaskTx(ctx context.Context, conn *sql.Conn, id string, gen int64, token string, now time.Time) (protocol.Task, error) {
+	t, err := getTaskQuery(ctx, conn, id)
+	if err != nil {
+		return t, err
+	}
+	if !activeLease(t, now) || t.LeaseGeneration != gen || !leaseTokenMatches(nullString(t.LeaseToken), token) {
+		return t, protocol.ErrStaleLease
+	}
+	return t, nil
+}
+
+func (s *SQLiteStore) RecordSampleContribution(ctx context.Context, contrib protocol.SampleContribution) (bool, error) {
+	var allCovered bool
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		var (
-			taskJobID string
-			stateStr  string
-			curGen    int64
-		)
-		err := conn.QueryRowContext(ctx,
-			`SELECT job_id, state, lease_generation FROM tasks WHERE task_id = ?`,
-			contrib.TaskID,
-		).Scan(&taskJobID, &stateStr, &curGen)
-		if err != nil {
-			return mapSQLiteErr(err)
-		}
-		if contrib.JobID == "" {
-			contrib.JobID = taskJobID
-		} else if contrib.JobID != taskJobID {
-			return fmt.Errorf("%w: contribution job_id mismatch", protocol.ErrInvalidRequest)
-		}
-		state := protocol.TaskState(stateStr)
-		if state == protocol.TaskCanceled || state == protocol.TaskFailed || curGen != contrib.LeaseGeneration {
+		t, err := getTaskQuery(ctx, conn, contrib.TaskID)
+		if errors.Is(err, protocol.ErrNotFound) {
 			return protocol.ErrStaleLease
 		}
-
-		if err := insertSampleContributionTx(ctx, conn, contrib, now); err != nil {
+		if err != nil {
+			return err
+		}
+		if err := insertSampleContributionTx(ctx, conn, t, contrib, s.now()); err != nil {
 			return err
 		}
 
@@ -708,41 +707,51 @@ func (s *SQLiteStore) RecordSampleContribution(ctx context.Context, contrib prot
 	return allCovered, nil
 }
 
-func insertSampleContributionTx(ctx context.Context, conn *sql.Conn, contrib protocol.SampleContribution, now time.Time) error {
-	if contrib.SampleStart < 0 || contrib.SampleCount <= 0 {
-		return fmt.Errorf("%w: invalid sample range", protocol.ErrInvalidRequest)
+func insertSampleContributionTx(ctx context.Context, conn *sql.Conn, t protocol.Task, contrib protocol.SampleContribution, now time.Time) error {
+	if t.TaskID != contrib.TaskID || t.AssignedWorkerID == "" || t.AssignedWorkerID != contrib.WorkerID ||
+		t.LeaseGeneration != contrib.LeaseGeneration || (t.State != protocol.TaskCompleted && !activeLease(t, now)) {
+		return protocol.ErrStaleLease
 	}
-	if contrib.ContribID == "" {
-		hexID, err := randomHex(12)
-		if err != nil {
-			return err
-		}
-		contrib.ContribID = "sc_" + hexID
+	if t.Kind != protocol.TaskRenderSampleRange || t.JobID != contrib.JobID || t.FrameNum != contrib.FrameNum ||
+		t.SampleStart != contrib.SampleStart || t.SampleCount != contrib.SampleCount ||
+		contrib.SampleStart < 0 || contrib.SampleCount <= 0 || contrib.SampleStart > math.MaxInt-contrib.SampleCount ||
+		!protocol.IsValidSHA256Hex(contrib.EXRBlobSHA256) {
+		return fmt.Errorf("%w: invalid task contribution", protocol.ErrInvalidRequest)
 	}
-	if contrib.CreatedAt.IsZero() {
-		contrib.CreatedAt = now
+	passesJSON, err := marshalJSON(contrib.Passes, "[]")
+	if err != nil {
+		return fmt.Errorf("marshal passes: %w", err)
 	}
 
-	// Check exact duplicate first (idempotent if same task + lease_generation).
-	var (
-		existingTaskID string
-		existingGen    int64
-	)
-	err := conn.QueryRowContext(ctx, `
-		SELECT task_id, lease_generation
+	// A completed lease can only replay its existing, immutable ledger row.
+	var existingTaskID, existingWorker, existingHash, existingPasses string
+	var existingGen int64
+	err = conn.QueryRowContext(ctx, `
+		SELECT task_id, lease_generation, worker_id, exr_blob_sha256, passes_json
 		FROM sample_contributions
 		WHERE job_id = ? AND frame_num = ? AND sample_start = ? AND sample_count = ?`,
 		contrib.JobID, contrib.FrameNum, contrib.SampleStart, contrib.SampleCount,
-	).Scan(&existingTaskID, &existingGen)
+	).Scan(&existingTaskID, &existingGen, &existingWorker, &existingHash, &existingPasses)
 	if err == nil {
 		if existingTaskID == contrib.TaskID && existingGen == contrib.LeaseGeneration {
+			if existingWorker != contrib.WorkerID || existingHash != contrib.EXRBlobSHA256 || existingPasses != passesJSON ||
+				(t.OutputBlobSHA256 != "" && t.OutputBlobSHA256 != existingHash) {
+				return protocol.ErrStaleLease
+			}
 			return nil
+		}
+		if t.State == protocol.TaskCompleted {
+			return protocol.ErrStaleLease
 		}
 		return fmt.Errorf("%w: sample range [%d,%d) already contributed by task %s gen %d",
 			protocol.ErrConflict, contrib.SampleStart, contrib.SampleStart+contrib.SampleCount, existingTaskID, existingGen)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return mapSQLiteErr(err)
+	}
+
+	if t.State == protocol.TaskCompleted {
+		return protocol.ErrStaleLease
 	}
 
 	// Prevent partial overlapping sample ranges for the same (job_id, frame_num).
@@ -763,9 +772,15 @@ func insertSampleContributionTx(ctx context.Context, conn *sql.Conn, contrib pro
 			protocol.ErrConflict, contrib.SampleStart, newEnd)
 	}
 
-	passesJSON, err := marshalJSON(contrib.Passes, "[]")
-	if err != nil {
-		return fmt.Errorf("marshal passes: %w", err)
+	if contrib.ContribID == "" {
+		hexID, err := randomHex(12)
+		if err != nil {
+			return err
+		}
+		contrib.ContribID = "sc_" + hexID
+	}
+	if contrib.CreatedAt.IsZero() {
+		contrib.CreatedAt = now
 	}
 
 	_, err = conn.ExecContext(ctx, `
@@ -850,35 +865,97 @@ func (s *SQLiteStore) ListSampleContributions(ctx context.Context, jobID string,
 	return list, nil
 }
 
-func (s *SQLiteStore) CompleteTask(ctx context.Context, taskID string, leaseGen int64, leaseToken string, res protocol.TaskCompletion) (bool, error) {
-	now := s.now()
-	nowNano := toUnixNano(now)
-	var readyToFinalize bool
+// The winner has already left the active states. Count every remaining
+// reservation before clearing its owner, including multiple leases per worker.
+func cancelSiblingsTx(ctx context.Context, conn *sql.Conn, t protocol.Task, now int64) error {
+	const siblings = `job_id = ? AND kind = ? AND frame_num = ? AND sample_start = ? AND sample_count = ?
+		AND state IN ('QUEUED', 'DISPATCHED', 'RUNNING')`
+	args := []any{t.JobID, string(t.Kind), t.FrameNum, t.SampleStart, t.SampleCount}
+	if _, err := conn.ExecContext(ctx, `
+		UPDATE workers SET active_tasks = MAX(0, active_tasks - losers.n), updated_at = ?
+		FROM (SELECT assigned_worker_id, COUNT(*) AS n FROM tasks
+		      WHERE `+siblings+` AND assigned_worker_id IS NOT NULL GROUP BY assigned_worker_id) losers
+		WHERE workers.worker_id = losers.assigned_worker_id`, append([]any{now}, args...)...); err != nil {
+		return mapSQLiteErr(err)
+	}
+	_, err := conn.ExecContext(ctx, `
+		UPDATE tasks SET state = 'CANCELED', error_class = 'CANCELED', assigned_worker_id = NULL,
+			lease_generation = 0, lease_token = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
+			finished_at = ?, updated_at = ?
+		WHERE `+siblings, append([]any{now, now}, args...)...)
+	return mapSQLiteErr(err)
+}
 
+func (s *SQLiteStore) CompleteTask(ctx context.Context, taskID string, leaseGen int64, leaseToken string, res protocol.TaskCompletion) (bool, error) {
+	var readyToFinalize bool
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		var (
-			jobID      string
-			kindStr    string
-			frameNum   int
-			stateStr   string
-			workerNS   sql.NullString
-			curGen     int64
-			curTokenNS sql.NullString
-		)
-		err := conn.QueryRowContext(ctx, `
-			SELECT job_id, kind, frame_num, state, assigned_worker_id, lease_generation, lease_token
-			FROM tasks
-			WHERE task_id = ?`,
-			taskID,
-		).Scan(&jobID, &kindStr, &frameNum, &stateStr, &workerNS, &curGen, &curTokenNS)
+		now := s.now()
+		nowNano := toUnixNano(now)
+		t, err := leasedTaskTx(ctx, conn, taskID, leaseGen, leaseToken, now)
 		if err != nil {
+			return err
+		}
+		jobID, kind, frameNum := t.JobID, t.Kind, t.FrameNum
+		var (
+			mode                      protocol.JobMode
+			engine                    string
+			state                     protocol.JobState
+			totalSamples, totalFrames int
+			scoutPeakVRAM             int64
+		)
+		if err := conn.QueryRowContext(ctx,
+			`SELECT mode, engine, state, total_samples, total_frames, scout_peak_vram_mb FROM jobs WHERE job_id = ?`,
+			jobID,
+		).Scan(&mode, &engine, &state, &totalSamples, &totalFrames, &scoutPeakVRAM); err != nil {
 			return mapSQLiteErr(err)
 		}
-
-		state := protocol.TaskState(stateStr)
-		if (state != protocol.TaskDispatched && state != protocol.TaskRunning) ||
-			curGen != leaseGen || !leaseTokenMatches(curTokenNS, leaseToken) {
+		if isTerminalJobState(state) {
 			return protocol.ErrStaleLease
+		}
+		if kind == protocol.TaskScoutFrame {
+			scoutPeakVRAM = max(scoutPeakVRAM, res.PeakVRAMMB)
+			res.Contributions, res.Artifacts = nil, nil
+		}
+
+		// A caller may have recorded the range separately before completing.
+		// Never retire a different contribution's owner as a losing sibling.
+		if kind == protocol.TaskRenderSampleRange && len(res.Contributions) == 0 {
+			var recorded protocol.SampleContribution
+			err := conn.QueryRowContext(ctx, `
+				SELECT task_id, lease_generation, worker_id, exr_blob_sha256 FROM sample_contributions
+				WHERE job_id = ? AND frame_num = ? AND sample_start = ? AND sample_count = ?`,
+				t.JobID, t.FrameNum, t.SampleStart, t.SampleCount,
+			).Scan(&recorded.TaskID, &recorded.LeaseGeneration, &recorded.WorkerID, &recorded.EXRBlobSHA256)
+			if err == nil {
+				if recorded.TaskID != t.TaskID || recorded.LeaseGeneration != leaseGen || recorded.WorkerID != t.AssignedWorkerID ||
+					(res.OutputBlobSHA256 != "" && res.OutputBlobSHA256 != recorded.EXRBlobSHA256) {
+					return protocol.ErrStaleLease
+				}
+				res.OutputBlobSHA256 = recorded.EXRBlobSHA256
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return mapSQLiteErr(err)
+			}
+		}
+		for _, c := range res.Contributions {
+			if c.JobID == "" {
+				c.JobID = jobID
+			}
+			if c.TaskID == "" {
+				c.TaskID = taskID
+			}
+			if c.LeaseGeneration == 0 {
+				c.LeaseGeneration = leaseGen
+			}
+			if c.WorkerID == "" {
+				c.WorkerID = t.AssignedWorkerID
+			}
+			if res.OutputBlobSHA256 != "" && c.EXRBlobSHA256 != res.OutputBlobSHA256 {
+				return protocol.ErrInvalidRequest
+			}
+			if err := insertSampleContributionTx(ctx, conn, t, c, now); err != nil {
+				return err
+			}
+			res.OutputBlobSHA256 = c.EXRBlobSHA256
 		}
 
 		if _, err := conn.ExecContext(ctx, `
@@ -900,32 +977,13 @@ func (s *SQLiteStore) CompleteTask(ctx context.Context, taskID string, leaseGen 
 			return mapSQLiteErr(err)
 		}
 
-		if workerNS.Valid && workerNS.String != "" {
-			if _, err := conn.ExecContext(ctx, `
-				UPDATE workers
-				SET active_tasks = CASE WHEN active_tasks > 0 THEN active_tasks - 1 ELSE 0 END,
-					updated_at = ?
-				WHERE worker_id = ?`,
-				nowNano, workerNS.String,
-			); err != nil {
-				return mapSQLiteErr(err)
+		if kind == protocol.TaskRenderSampleRange || kind == protocol.TaskRenderFrame {
+			if err := cancelSiblingsTx(ctx, conn, t, nowNano); err != nil {
+				return err
 			}
 		}
-
-		for _, c := range res.Contributions {
-			if c.JobID == "" {
-				c.JobID = jobID
-			}
-			if c.TaskID == "" {
-				c.TaskID = taskID
-			}
-			if c.LeaseGeneration == 0 {
-				c.LeaseGeneration = leaseGen
-			}
-			if c.WorkerID == "" && workerNS.Valid {
-				c.WorkerID = workerNS.String
-			}
-			if err := insertSampleContributionTx(ctx, conn, c, now); err != nil {
+		if t.AssignedWorkerID != "" {
+			if err := finishWorkerTaskTx(ctx, conn, t.AssignedWorkerID, engine, res.SamplesPerSec, nowNano); err != nil {
 				return err
 			}
 		}
@@ -953,39 +1011,24 @@ func (s *SQLiteStore) CompleteTask(ctx context.Context, taskID string, leaseGen 
 			}
 		}
 
-		// Recompute job progress and readiness to finalize.
-		var (
-			modeStr       string
-			totalSamples  int
-			totalFrames   int
-			scoutPeakVRAM int64
-		)
-		if err := conn.QueryRowContext(ctx,
-			`SELECT mode, total_samples, total_frames, scout_peak_vram_mb FROM jobs WHERE job_id = ?`,
-			jobID,
-		).Scan(&modeStr, &totalSamples, &totalFrames, &scoutPeakVRAM); err != nil {
-			return mapSQLiteErr(err)
-		}
-		if totalFrames <= 0 {
-			totalFrames = 1
-		}
-
-		kind := protocol.TaskKind(kindStr)
-		if kind == protocol.TaskScoutFrame && res.PeakVRAMMB > scoutPeakVRAM {
-			scoutPeakVRAM = res.PeakVRAMMB
-		}
-
 		completedSamples, completedFrames, progressPct, ready, err := computeJobProgressTx(
-			ctx, conn, jobID, protocol.JobMode(modeStr), kind, frameNum, totalSamples, totalFrames,
+			ctx, conn, jobID, mode, kind, frameNum, totalSamples, max(1, totalFrames),
 		)
 		if err != nil {
 			return err
 		}
 		readyToFinalize = ready
+		// A covered sample ledger still needs its finalizer and input pins.
+		var finishedAt sql.NullInt64
+		if kind == protocol.TaskFinalizeMerge || (kind == protocol.TaskRenderFrame && ready) {
+			state = protocol.JobCompleted
+			finishedAt = sql.NullInt64{Int64: nowNano, Valid: true}
+		}
 
 		if _, err := conn.ExecContext(ctx, `
 			UPDATE jobs
-			SET scout_peak_vram_mb = ?,
+			SET state = ?, finished_at = COALESCE(?, finished_at),
+				scout_peak_vram_mb = ?, min_vram_mb = MAX(min_vram_mb, ?),
 				completed_samples = ?,
 				completed_frames = ?,
 				progress_pct = ?,
@@ -993,10 +1036,13 @@ func (s *SQLiteStore) CompleteTask(ctx context.Context, taskID string, leaseGen 
 				final_artifact_id = COALESCE(?, final_artifact_id),
 				updated_at = ?
 			WHERE job_id = ?`,
-			scoutPeakVRAM, completedSamples, completedFrames, progressPct,
+			string(state), finishedAt, scoutPeakVRAM, scoutPeakVRAM, completedSamples, completedFrames, progressPct,
 			nullString(latestPreview), nullString(finalArtifact), nowNano, jobID,
 		); err != nil {
 			return mapSQLiteErr(err)
+		}
+		if isTerminalJobState(state) {
+			return releasePinsTx(ctx, conn, "job", jobID)
 		}
 		return nil
 	})
@@ -1593,25 +1639,25 @@ func isTerminalJobState(st protocol.JobState) bool {
 
 func scanJob(sc rowScanner) (protocol.Job, error) {
 	var (
-		j              protocol.Job
-		renderSetNS    sql.NullString
-		modeStr        string
-		engineStr      string
-		fidelityStr    string
-		finalizerStr   string
-		stateStr       string
-		specJSON       string
-		reqOSLInt      int
-		allowAutoInt   int
-		latestPrevNS   sql.NullString
-		finalArtNS     sql.NullString
-		notesJSON      string
-		errCodeNS      sql.NullString
-		errMsgNS       sql.NullString
-		createdNano    int64
-		startedNI      sql.NullInt64
-		finishedNI     sql.NullInt64
-		updatedNano    int64
+		j            protocol.Job
+		renderSetNS  sql.NullString
+		modeStr      string
+		engineStr    string
+		fidelityStr  string
+		finalizerStr string
+		stateStr     string
+		specJSON     string
+		reqOSLInt    int
+		allowAutoInt int
+		latestPrevNS sql.NullString
+		finalArtNS   sql.NullString
+		notesJSON    string
+		errCodeNS    sql.NullString
+		errMsgNS     sql.NullString
+		createdNano  int64
+		startedNI    sql.NullInt64
+		finishedNI   sql.NullInt64
+		updatedNano  int64
 	)
 	err := sc.Scan(
 		&j.JobID, &renderSetNS, &j.Name, &modeStr, &engineStr, &fidelityStr, &finalizerStr,

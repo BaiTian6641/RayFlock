@@ -752,10 +752,12 @@ func TestChunkedUpload_CorruptFullChecksumAndRecovery(t *testing.T) {
 		start := int64(i) * chunkSize
 		end := min(start+chunkSize, int64(len(payload)))
 		part := append([]byte(nil), payload[start:end]...)
+		checksum := testutil.SHA256Hex(part)
 		if i == 1 {
+			checksum = ""
 			part[0] ^= 0xff // silently corrupt chunk 1 without per-chunk SHA
 		}
-		if err := store.PutChunk(ctx, u.UploadID, i, "", protocol.CodecIdentity, bytes.NewReader(part)); err != nil {
+		if err := store.PutChunk(ctx, u.UploadID, i, checksum, protocol.CodecIdentity, bytes.NewReader(part)); err != nil {
 			t.Fatalf("PutChunk(%d): %v", i, err)
 		}
 	}
@@ -765,7 +767,11 @@ func TestChunkedUpload_CorruptFullChecksumAndRecovery(t *testing.T) {
 	}
 	assertDirEmpty(t, filepath.Join(root, "tmp"))
 
-	// Overwrite corrupted chunk 1 with valid bytes and commit successfully.
+	remaining, err := db.GetChunkedUpload(ctx, u.UploadID)
+	if err != nil || !slices.Equal(remaining.ReceivedChunks, []int{0, 2}) {
+		t.Fatalf("wrong retry set: %+v, %v", remaining, err)
+	}
+	// Replace corrupted chunk 1 with valid bytes and commit successfully.
 	validChunk1 := payload[chunkSize : chunkSize*2]
 	if err := store.PutChunk(ctx, u.UploadID, 1, testutil.SHA256Hex(validChunk1), protocol.CodecIdentity, bytes.NewReader(validChunk1)); err != nil {
 		t.Fatalf("repair PutChunk(1): %v", err)

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -92,10 +93,12 @@ func (s *SQLiteStore) UpsertWorker(ctx context.Context, w protocol.WorkerRecord)
 				local_override_mode = excluded.local_override_mode,
 				allow_autoexec = excluded.allow_autoexec,
 				shared_mounts_json = excluded.shared_mounts_json,
-				throughput_ema_json = excluded.throughput_ema_json,
+				throughput_ema_json = CASE WHEN excluded.throughput_ema_json = '{}' THEN workers.throughput_ema_json ELSE excluded.throughput_ema_json END,
 				cpu_thread_limit = excluded.cpu_thread_limit,
-				active_tasks = excluded.active_tasks,
-				active_session_id = excluded.active_session_id,
+				active_tasks = MAX(excluded.active_tasks, (SELECT COUNT(*) FROM tasks
+					WHERE assigned_worker_id = excluded.worker_id AND state IN ('DISPATCHED','RUNNING'))),
+				active_session_id = COALESCE((SELECT session_id FROM warm_sessions
+					WHERE assigned_worker_id = excluded.worker_id AND state NOT IN ('CLOSED','EXPIRED')), excluded.active_session_id),
 				last_heartbeat_at = excluded.last_heartbeat_at,
 				updated_at = excluded.updated_at`,
 			w.WorkerID, w.Hostname, w.OS, w.Arch, w.SessionType, string(w.Status),
@@ -164,8 +167,10 @@ func (s *SQLiteStore) UpdateWorkerHeartbeat(ctx context.Context, workerID string
 				admission_budget_mb = ?,
 				uma_pressure_level = ?,
 				local_override_mode = ?,
-				active_tasks = ?,
-				active_session_id = ?,
+				active_tasks = MAX(?, (SELECT COUNT(*) FROM tasks
+					WHERE assigned_worker_id = workers.worker_id AND state IN ('DISPATCHED','RUNNING'))),
+				active_session_id = COALESCE((SELECT session_id FROM warm_sessions
+					WHERE assigned_worker_id = workers.worker_id AND state NOT IN ('CLOSED','EXPIRED')), ?),
 				last_heartbeat_at = ?,
 				updated_at = ?
 			WHERE worker_id = ?`,
@@ -492,3 +497,33 @@ func versionListMatches(supported []string, want string) bool {
 
 // Ensure errors package is used if needed.
 var _ = errors.Is
+
+// finishWorkerTaskTx records only positive, finite throughput observations.
+// The first sample seeds the engine's average. Other engine estimates survive.
+func finishWorkerTaskTx(ctx context.Context, conn *sql.Conn, id, engine string, rate float64, now int64) error {
+	var emaJSON sql.NullString
+	if rate > 0 && !math.IsInf(rate, 0) {
+		var raw string
+		if err := conn.QueryRowContext(ctx, "SELECT throughput_ema_json FROM workers WHERE worker_id = ?", id).Scan(&raw); err != nil {
+			return mapSQLiteErr(err)
+		}
+		ema := make(map[string]float64)
+		if err := json.Unmarshal([]byte(raw), &ema); err != nil {
+			return err
+		}
+		if prev := ema[engine]; prev > 0 {
+			rate = 0.7*prev + 0.3*rate
+		}
+		ema[engine] = rate
+		data, err := json.Marshal(ema)
+		if err != nil {
+			return err
+		}
+		emaJSON = nullString(string(data))
+	}
+	_, err := conn.ExecContext(ctx, `
+		UPDATE workers SET active_tasks = MAX(0, active_tasks - 1),
+			throughput_ema_json = COALESCE(?, throughput_ema_json), updated_at = ?
+		WHERE worker_id = ?`, emaJSON, now, id)
+	return mapSQLiteErr(err)
+}

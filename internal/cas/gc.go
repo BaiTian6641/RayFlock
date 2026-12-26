@@ -24,6 +24,9 @@ func (s *FSStore) RunGC(ctx context.Context, now time.Time) (reclaimedBytes int6
 		now = s.now()
 	}
 
+	if err := s.SweepExpiredUploads(ctx, now); err != nil {
+		return 0, 0, fmt.Errorf("sweep expired uploads: %w", err)
+	}
 	graceCutoff := now.Add(-s.gracePeriod)
 
 	var usedBytes int64
@@ -37,7 +40,7 @@ func (s *FSStore) RunGC(ctx context.Context, now time.Time) (reclaimedBytes int6
 		}
 	}
 
-	attempted := make(map[string]struct{})
+	retained := make(map[string]struct{})
 	for {
 		if err := ctx.Err(); err != nil {
 			return reclaimedBytes, deletedCount, err
@@ -46,7 +49,10 @@ func (s *FSStore) RunGC(ctx context.Context, now time.Time) (reclaimedBytes int6
 			break
 		}
 
-		candidates, err := s.db.SelectEvictableBlobs(ctx, graceCutoff, s.cfg.GCBatchLimit)
+		// The Store API returns an LRU prefix. Deleted rows disappear, but
+		// retained rows can stay at its head. Leave room for a fresh batch.
+		limit := s.cfg.GCBatchLimit + len(retained)
+		candidates, err := s.db.SelectEvictableBlobs(ctx, graceCutoff, limit)
 		if err != nil {
 			return reclaimedBytes, deletedCount, fmt.Errorf("select evictable blobs: %w", err)
 		}
@@ -54,7 +60,7 @@ func (s *FSStore) RunGC(ctx context.Context, now time.Time) (reclaimedBytes int6
 			break
 		}
 
-		progressed := false
+		attempted := false
 		for _, cand := range candidates {
 			if err := ctx.Err(); err != nil {
 				return reclaimedBytes, deletedCount, err
@@ -62,10 +68,10 @@ func (s *FSStore) RunGC(ctx context.Context, now time.Time) (reclaimedBytes int6
 			if s.cfg.MaxDiskBytes > 0 && usedBytes <= s.cfg.MaxDiskBytes {
 				break
 			}
-			if _, seen := attempted[cand.SHA256]; seen {
+			if _, seen := retained[cand.SHA256]; seen {
 				continue
 			}
-			attempted[cand.SHA256] = struct{}{}
+			attempted = true
 
 			freed, deleted, err := s.evictCandidate(ctx, cand.SHA256, graceCutoff)
 			if err != nil {
@@ -79,11 +85,12 @@ func (s *FSStore) RunGC(ctx context.Context, now time.Time) (reclaimedBytes int6
 				} else {
 					usedBytes = 0
 				}
-				progressed = true
+			} else {
+				retained[cand.SHA256] = struct{}{}
 			}
 		}
 
-		if !progressed {
+		if !attempted || len(candidates) < limit {
 			break
 		}
 	}
@@ -134,7 +141,7 @@ func removeFileAndSize(path string) int64 {
 
 func (s *FSStore) diskUsageBytes() (int64, error) {
 	var total int64
-	for _, root := range []string{s.blobsDir, s.cacheDir} {
+	for _, root := range []string{s.blobsDir, s.cacheDir, s.uploadsDir, s.tmpDir} {
 		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				if errors.Is(walkErr, os.ErrNotExist) {

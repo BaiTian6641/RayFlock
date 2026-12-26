@@ -556,7 +556,7 @@ func TestFencingTokenStaleLeaseAndSampleContributions(t *testing.T) {
 		t.Fatalf("CompleteTask t-s1: ready=%v err=%v", ready, err)
 	}
 
-	// Worker B claims t-s2, attempts overlapping [32,96) -> ErrConflict, then completes [64,128) -> readyToFinalize=true!
+	// Worker B claims t-s2, attempts out-of-lease [32,96) -> ErrInvalidRequest, then completes [64,128) -> readyToFinalize=true!
 	tB2, err := st.ClaimNextTask(ctx, claimReq("w-b"))
 	if err != nil || tB2 == nil || tB2.TaskID != "t-s2" {
 		t.Fatalf("claim t-s2: %+v err=%v", tB2, err)
@@ -564,8 +564,8 @@ func TestFencingTokenStaleLeaseAndSampleContributions(t *testing.T) {
 	if _, err := st.RecordSampleContribution(ctx, protocol.SampleContribution{
 		JobID: job.JobID, FrameNum: 1, SampleStart: 32, SampleCount: 64,
 		TaskID: tB2.TaskID, LeaseGeneration: tB2.LeaseGeneration, WorkerID: "w-b", EXRBlobSHA256: exr2, Passes: []string{"Combined"},
-	}); !errors.Is(err, protocol.ErrConflict) {
-		t.Fatalf("overlapping range expected ErrConflict, got %v", err)
+	}); !errors.Is(err, protocol.ErrInvalidRequest) {
+		t.Fatalf("out-of-lease range expected ErrInvalidRequest, got %v", err)
 	}
 
 	ready, err = st.CompleteTask(ctx, tB2.TaskID, tB2.LeaseGeneration, tB2.LeaseToken, protocol.TaskCompletion{

@@ -51,7 +51,7 @@ func (s *Scheduler) message(ctx context.Context, id string, m protocol.WorkerCli
 		return "", err
 	}
 	if !active(t) || t.AssignedWorkerID != id || t.LeaseGeneration != m.LeaseGen || t.LeaseToken != m.LeaseToken ||
-		(t.LeaseExpiresAt != nil && !s.now().Before(*t.LeaseExpiresAt)) {
+		(t.LeaseExpiresAt != nil && s.now().After(*t.LeaseExpiresAt)) {
 		return "", protocol.ErrStaleLease
 	}
 	j, err := s.store.GetJob(ctx, t.JobID)
@@ -184,12 +184,16 @@ func (s *Scheduler) complete(ctx context.Context, j protocol.Job, t protocol.Tas
 		return err
 	}
 	for _, other := range tasks {
-		if other.State == protocol.TaskCompleted && root(other) == root(t) {
+		if other.State == protocol.TaskCompleted && unit(other) == unit(t) {
 			return protocol.ErrStaleLease
 		}
 	}
 	v := jobView{job: j}
-	if t.Kind == protocol.TaskRenderSampleRange {
+	if t.Kind == protocol.TaskScoutFrame {
+		// A scout can return a normal PNG frame. Only its measurements
+		// matter for admission, never its slices or delivery artifacts.
+		r.Contributions, r.Artifacts = nil, nil
+	} else if t.Kind == protocol.TaskRenderSampleRange {
 		c, err := s.contribution(t, r)
 		if err != nil {
 			return err
@@ -202,7 +206,7 @@ func (s *Scheduler) complete(ctx context.Context, j protocol.Job, t protocol.Tas
 	}
 
 	finalID := ""
-	r.Artifacts = append([]protocol.Artifact(nil), r.Artifacts...)
+	r.Artifacts = slices.Clone(r.Artifacts)
 	if (t.Kind == protocol.TaskFinalizeMerge || t.Kind == protocol.TaskRenderFrame) && r.OutputBlobSHA256 != "" &&
 		!slices.ContainsFunc(r.Artifacts, isOutput) {
 		kind := protocol.ArtifactFinalOutput
@@ -239,12 +243,10 @@ func (s *Scheduler) complete(ctx context.Context, j protocol.Job, t protocol.Tas
 		return err
 	}
 	for _, other := range tasks {
-		if other.TaskID != t.TaskID && root(other) == root(t) && active(other) {
-			// Store may already have atomically retired the other lease.
+		if other.TaskID != t.TaskID && unit(other) == unit(t) && active(other) {
+			// CompleteTask retired the lease. Use its pre-commit owner to
+			// stop the losing render without requeueing the logical unit.
 			err = errors.Join(err, s.cancel(other))
-			if e := s.release(ctx, other); e != nil && !errors.Is(e, protocol.ErrStaleLease) {
-				err = errors.Join(err, e)
-			}
 		}
 	}
 	if e := s.persistArtifacts(ctx, t, r); e != nil {

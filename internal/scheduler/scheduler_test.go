@@ -126,7 +126,7 @@ func TestPreflight(t *testing.T) {
 		}
 		end += task.SampleCount
 	}
-	if end != 77 || j.Spec.SamplingPattern != "SOBOL_BURLEY" {
+	if end != 77 || j.Spec.SamplingPattern != "TABULATED_SOBOL" {
 		t.Fatal(j)
 	}
 	r.Spec.Samples = -1
@@ -170,6 +170,9 @@ func TestAutoexecOSLAndAffinity(t *testing.T) {
 	c.AllowAutoexec = true
 	enabled := connect(t, s, c)
 	j := submit(t, s, r)
+	if j.Spec.Tags["_autoexec_signer_id"] != "admin" || r.Spec.Tags != nil {
+		t.Fatal("signer missing or caller tags mutated", j.Spec.Tags)
+	}
 	must(t, s.Tick(ctx))
 	if len(metal) != 0 || len(disabled) != 0 || len(m.jobs) != 1 || j.AffinityFingerprint != "certified" || !recv(t, enabled, "assign_task").Job.AllowAutoexec {
 		t.Fatal("grant or worker gate bypassed")
@@ -216,7 +219,11 @@ func TestScoutBarrier(t *testing.T) {
 	}
 	d := done(scout.Task)
 	d.Completion.PeakVRAMMB = 12000
+	d.Completion.Artifacts = []p.Artifact{{Kind: p.ArtifactFrameOutput, Name: "scout.png", ContentType: "image/png", BlobSHA256: d.Completion.OutputBlobSHA256}}
 	must(t, s.OnWorkerMessage(ctx, "a", d))
+	if m.jobs[j.JobID].MinVRAMMB != 12000 || len(m.artifacts[j.JobID]) != 0 || m.jobs[j.JobID].FinalArtifactID != "" {
+		t.Fatal("scout admitted as delivery or minimum not raised", m.jobs[j.JobID])
+	}
 	must(t, s.Tick(ctx))
 	if m.jobs[j.JobID].ScoutPeakVRAMMB != 12000 || len(b) > 0 || recv(t, a, "assign_task").Task.Kind != p.TaskRenderSampleRange {
 		t.Fatal("peak not applied")
@@ -405,6 +412,17 @@ func TestConcurrentFrameWinners(t *testing.T) {
 			wins++
 		} else if !errors.Is(err, p.ErrStaleLease) {
 			t.Fatal(err)
+		}
+	}
+	if len(a)+len(b) != 1 || len(m.failures) != 0 {
+		t.Fatalf("expected one cancel and no requeue: a=%d b=%d failures=%v", len(a), len(b), m.failures)
+	}
+	for _, peer := range []struct {
+		ch   chan p.WorkerServerMsg
+		task *p.Task
+	}{{a, original}, {b, hedge}} {
+		if len(peer.ch) > 0 && recv(t, peer.ch, "cancel_task").CancelTaskID != peer.task.TaskID {
+			t.Fatal("wrong cancellation target")
 		}
 	}
 	if wins != 1 || len(m.artifacts[j.JobID]) != 1 || m.jobs[j.JobID].CompletedFrames != 1 {

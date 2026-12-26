@@ -256,6 +256,12 @@ func (m *memoryStore) CompleteTask(_ context.Context, id string, g int64, token 
 	t.DurationMS = r.DurationMS
 	t.OutputBlobSHA256 = r.OutputBlobSHA256
 	m.tasks[id] = t
+	for key, other := range m.tasks {
+		if key != id && unit(t) == unit(other) && (active(other) || other.State == p.TaskQueued) {
+			other.State, other.AssignedWorkerID = p.TaskCanceled, ""
+			m.tasks[key] = other
+		}
+	}
 	return false, nil
 }
 func (m *memoryStore) RecordSampleContribution(_ context.Context, c p.SampleContribution) (bool, error) {

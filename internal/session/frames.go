@@ -18,6 +18,7 @@ type frameHub struct {
 }
 
 type stream struct {
+	workerID   string
 	epoch, rev uint64
 	expiry     time.Time
 	subs       map[*subscription]struct{}
@@ -55,7 +56,7 @@ func (h *frameHub) track(s protocol.WarmSession) {
 		st = &stream{subs: make(map[*subscription]struct{})}
 		h.streams[s.SessionID] = st
 	}
-	if st.epoch != s.Epoch || st.rev != s.LatestRev {
+	if st.workerID != s.AssignedWorkerID || st.epoch != s.Epoch || st.rev != s.LatestRev {
 		for sub := range st.subs {
 			select {
 			case <-sub.frames:
@@ -63,6 +64,7 @@ func (h *frameHub) track(s protocol.WarmSession) {
 			}
 		}
 	}
+	st.workerID = s.AssignedWorkerID
 	st.epoch, st.rev, st.expiry = s.Epoch, s.LatestRev, s.LeaseExpiresAt
 }
 
@@ -124,10 +126,20 @@ func (c *Coordinator) SubscribeFrames(ctx context.Context, id string) (<-chan []
 }
 
 func (c *Coordinator) HandleWorkerFrame(id string, raw []byte) {
+	c.handleFrame("", id, raw)
+}
+
+// HandleWorkerFrameFrom binds a network frame to its authenticated sender.
+// HandleWorkerFrame remains available to trusted, already-routed callers.
+func (c *Coordinator) HandleWorkerFrameFrom(workerID, sessionID string, rawFrame []byte) bool {
+	return workerID != "" && c.handleFrame(workerID, sessionID, rawFrame)
+}
+
+func (c *Coordinator) handleFrame(workerID, id string, raw []byte) bool {
 	epoch, rev, err := protocol.PeekFrameRevision(raw)
 	if err != nil || len(raw) > protocol.RFVFHeaderSize+protocol.MaxFramePayloadBytes ||
 		raw[5] < protocol.FrameCodecWebPSDR8 || raw[5] > protocol.FrameCodecPNGSDR8 {
-		return
+		return false
 	}
 	h := &c.hub
 	h.mu.Lock()
@@ -135,11 +147,12 @@ func (c *Coordinator) HandleWorkerFrame(id string, raw []byte) {
 	st := h.streams[id]
 	// Reject unsolicited future revisions as well as stale ones. Only a
 	// committed diff or snapshot can move the viewport forward.
-	if st == nil || uint64(epoch) != st.epoch || rev != st.rev || !c.now().Before(st.expiry) || len(st.subs) == 0 {
-		return
+	if st == nil || (workerID != "" && st.workerID != workerID) || uint64(epoch) != st.epoch || rev != st.rev || !c.now().Before(st.expiry) || len(st.subs) == 0 {
+		return false
 	}
 	buf := bytes.Clone(raw)
 	for sub := range st.subs {
 		offer(sub.frames, buf)
 	}
+	return true
 }

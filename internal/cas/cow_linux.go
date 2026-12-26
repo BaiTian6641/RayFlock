@@ -10,16 +10,20 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// cloneOrLinkFile performs a zero-copy Linux FICLONE ioctl (XFS/Btrfs), falling back
-// to hardlink and byte copy when unsupported or across filesystems.
-func cloneOrLinkFile(src, dst string) (CopyMethod, error) {
+// cloneOrCopyFile performs a zero-copy Linux FICLONE ioctl (XFS/Btrfs), falling back
+// to an independent copy when unsupported or across filesystems.
+func cloneOrCopyFile(src, dst string) (CopyMethod, error) {
 	srcFile, err := os.Open(src)
 	if err != nil {
 		return "", err
 	}
-	defer srcFile.Close()
+	defer func() { _ = srcFile.Close() }()
 
 	dstFile, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o644)
+	if os.IsExist(err) {
+		// Keep a prior sandbox copy intact until its replacement is ready.
+		return copyFileAtomic(src, dst)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -30,5 +34,5 @@ func cloneOrLinkFile(src, dst string) (CopyMethod, error) {
 		return CopyMethodFICLONE, nil
 	}
 	_ = os.Remove(dst)
-	return hardlinkOrCopy(src, dst)
+	return copyFileAtomic(src, dst)
 }

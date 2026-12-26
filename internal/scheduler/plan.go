@@ -6,9 +6,11 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"time"
 
+	"github.com/BaiTian6641/RayFlock/internal/cas"
 	"github.com/BaiTian6641/RayFlock/internal/protocol"
 	"github.com/BaiTian6641/RayFlock/internal/scheduler/admission"
 )
@@ -51,11 +53,6 @@ func validateRequest(r *protocol.CreateJobRequest) error {
 		return protocol.ErrInvalidRequest
 	}
 	spec := &r.Spec
-	if spec.Manifest != nil {
-		if err := protocol.ValidateManifest(*spec.Manifest); err != nil {
-			return err
-		}
-	}
 	if spec.FrameStep == 0 {
 		spec.FrameStep = 1
 	}
@@ -70,12 +67,38 @@ func validateRequest(r *protocol.CreateJobRequest) error {
 	return nil
 }
 
+// Blender 5 renamed the two sampling sequences exposed by 4.4–4.5.
+func samplingPattern(version, pattern string) string {
+	major, _, _, _ := admission.Version(version)
+	switch pattern {
+	case "SOBOL_BURLEY", "TABULATED_SOBOL":
+		if major == 4 {
+			return "SOBOL_BURLEY"
+		}
+		return "TABULATED_SOBOL"
+	case "BLUE_NOISE", "BLUE_NOISE_PURE":
+		if major == 4 {
+			return "BLUE_NOISE_PURE"
+		}
+		return "BLUE_NOISE"
+	default:
+		return ""
+	}
+}
+
 func (s *Scheduler) preflight(ctx context.Context, j *protocol.Job) error {
 	degrade := func(note string) {
 		j.Mode = protocol.JobModeStillSingle
 		j.DegradeNotes = append(j.DegradeNotes, note)
 	}
 	cluster := j.Mode == protocol.JobModeStillClusterCycles
+	if j.Engine == protocol.EngineCycles && j.Spec.SamplingPattern != "" {
+		if normalized := samplingPattern(j.BlenderVersion, j.Spec.SamplingPattern); normalized != "" {
+			j.Spec.SamplingPattern = normalized
+		} else if cluster {
+			return fmt.Errorf("%w: unsupported sampling pattern", protocol.ErrInvalidRequest)
+		}
+	}
 	if cluster {
 		major, minor, _, _ := admission.Version(j.BlenderVersion)
 		if j.Engine != protocol.EngineCycles {
@@ -140,10 +163,7 @@ func (s *Scheduler) preflight(ctx context.Context, j *protocol.Job) error {
 		degrade("Insufficient qualified workers with measured throughput")
 	default:
 		if j.Spec.SamplingPattern == "" {
-			j.Spec.SamplingPattern = "SOBOL_BURLEY"
-		}
-		if j.Spec.SamplingPattern != "SOBOL_BURLEY" && j.Spec.SamplingPattern != "BLUE_NOISE_PURE" {
-			return fmt.Errorf("%w: unsupported sampling pattern", protocol.ErrInvalidRequest)
+			j.Spec.SamplingPattern = samplingPattern(j.BlenderVersion, "TABULATED_SOBOL")
 		}
 		if j.Spec.SliceSamples == 0 {
 			j.Spec.SliceSamples = min(32, 1+(j.TotalSamples-1)/max(2, count))
@@ -162,12 +182,30 @@ func (s *Scheduler) plan(ctx context.Context, r protocol.CreateJobRequest, actor
 	if err := validateRequest(&r); err != nil {
 		return plan{}, err
 	}
+	const signerTag = "_autoexec_signer_id"
+	r.Spec.Tags = maps.Clone(r.Spec.Tags)
+	delete(r.Spec.Tags, signerTag)
 	if r.AllowAutoexec {
 		if s.auth == nil || len(r.AutoexecGrantSig) == 0 || r.AutoexecSignerID == "" {
 			return plan{}, protocol.ErrForbidden
 		}
 		if err := s.auth.VerifyAutoexecGrant(ctx, r.ManifestHash, r.AutoexecGrantSig, r.AutoexecSignerID); err != nil {
 			return plan{}, fmt.Errorf("%w: autoexec grant: %w", protocol.ErrForbidden, err)
+		}
+		if r.Spec.Tags == nil {
+			r.Spec.Tags = make(map[string]string)
+		}
+		r.Spec.Tags[signerTag] = r.AutoexecSignerID
+	}
+	if s.cas != nil {
+		m, hashes, err := cas.ResolveManifest(ctx, s.cas, r.ManifestHash, r.Spec.Manifest)
+		if err != nil {
+			return plan{}, err
+		}
+		r.Spec.Manifest, r.Spec.CASHashes = m, hashes
+	} else if r.Spec.Manifest != nil {
+		if err := protocol.ValidateManifest(*r.Spec.Manifest); err != nil {
+			return plan{}, err
 		}
 	}
 	now := s.now()
@@ -196,14 +234,19 @@ func (s *Scheduler) plan(ctx context.Context, r protocol.CreateJobRequest, actor
 		return plan{}, protocol.ErrQuotaExceeded
 	}
 	p := plan{job: j}
-	seen := map[string]bool{}
-	for _, hash := range append([]string{j.ManifestHash}, spec.CASHashes...) {
-		if !protocol.IsValidSHA256Hex(hash) {
-			return plan{}, protocol.ErrInvalidRequest
-		}
-		if !seen[hash] {
-			p.pins = append(p.pins, hash)
-			seen[hash] = true
+	if s.cas != nil {
+		p.pins = spec.CASHashes
+	} else {
+		p.pins = []string{j.ManifestHash}
+		seen := map[string]bool{j.ManifestHash: true}
+		for _, hash := range spec.CASHashes {
+			if !protocol.IsValidSHA256Hex(hash) {
+				return plan{}, protocol.ErrInvalidRequest
+			}
+			if !seen[hash] {
+				p.pins = append(p.pins, hash)
+				seen[hash] = true
+			}
 		}
 	}
 	add := func(kind protocol.TaskKind, frame, start, count int) {

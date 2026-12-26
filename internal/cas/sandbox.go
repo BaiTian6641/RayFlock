@@ -18,7 +18,7 @@ import (
 
 // MaterializeSandbox validates the manifest, creates sandboxDir and its writable
 // .rayflock_tx subdirectory, populates all manifest entries via shared mounts or
-// OS-native CoW cloning (APFS clonefile / Linux FICLONE / hardlink-copy fallback),
+// OS-native CoW cloning (APFS clonefile / Linux FICLONE / independent copy fallback),
 // and returns the absolute path to the materialized MainBlendPath.
 func (s *FSStore) MaterializeSandbox(
 	ctx context.Context,
@@ -43,7 +43,7 @@ func (s *FSStore) MaterializeSandbox(
 
 	// Pre-validate normalized virtual paths and check for .rayflock_tx collisions.
 	sanitizedPaths := make([]string, len(manifest.Entries))
-	sharedResolved := make([]string, len(manifest.Entries))
+	sharedResolved := make([]sharedFile, len(manifest.Entries))
 	neededHashes := make([]string, 0, len(manifest.Entries))
 	seenHash := make(map[string]struct{}, len(manifest.Entries))
 
@@ -67,7 +67,15 @@ func (s *FSStore) MaterializeSandbox(
 		}
 	}
 
-	if err := os.MkdirAll(filepath.Join(absSandbox, txCacheDirName), 0o755); err != nil {
+	if err := os.MkdirAll(absSandbox, 0o755); err != nil {
+		return "", fmt.Errorf("create sandbox: %w", err)
+	}
+	root, err := os.OpenRoot(absSandbox)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = root.Close() }()
+	if err := root.MkdirAll(txCacheDirName, 0o755); err != nil {
 		return "", fmt.Errorf("create sandbox tx cache dir: %w", err)
 	}
 
@@ -99,13 +107,12 @@ func (s *FSStore) MaterializeSandbox(
 		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return "", fmt.Errorf("%w: path %q escapes sandbox", protocol.ErrInvalidPath, vp)
 		}
-		if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+		// A reused sandbox may contain a symlink to shared storage.
+		if err := root.MkdirAll(filepath.Dir(rel), 0o755); err != nil {
 			return "", fmt.Errorf("create sandbox parent dir for %s: %w", vp, err)
 		}
-		_ = os.Remove(dstPath)
-
-		if sharedPath := sharedResolved[i]; sharedPath != "" {
-			if _, err := cloneOrLinkFile(sharedPath, dstPath); err != nil {
+		if shared := sharedResolved[i]; shared.root != "" {
+			if err := s.copyShared(ctx, shared, dstPath, entry.SHA256); err != nil {
 				return "", fmt.Errorf("materialize shared %s: %w", vp, err)
 			}
 			continue
@@ -138,7 +145,7 @@ func (s *FSStore) materializeBlobToPath(ctx context.Context, meta protocol.BlobM
 			}
 			return err
 		}
-		_, err := cloneOrLinkFile(srcPath, dstPath)
+		_, err := cloneOrCopyFile(srcPath, dstPath)
 		return err
 
 	case protocol.CodecZstd:
@@ -147,7 +154,7 @@ func (s *FSStore) materializeBlobToPath(ctx context.Context, meta protocol.BlobM
 		// Fast path: uncompressed materialization cache already populated.
 		s.rlockSHA(sha)
 		if fi, err := os.Stat(cachePath); err == nil && fi.Mode().IsRegular() && fi.Size() == meta.SizeBytes {
-			_, cloneErr := cloneOrLinkFile(cachePath, dstPath)
+			_, cloneErr := cloneOrCopyFile(cachePath, dstPath)
 			s.runlockSHA(sha)
 			return cloneErr
 		}
@@ -226,12 +233,12 @@ func (s *FSStore) materializeBlobToPath(ctx context.Context, meta protocol.BlobM
 				}
 				keepTmp = true
 			}
-			_, err = cloneOrLinkFile(cachePath, dstPath)
+			_, err = cloneOrCopyFile(cachePath, dstPath)
 			return err
 		}
 
 		// Backing blob was concurrently evicted; clone/move temp directly without leaving an orphan cache file.
-		_, err = cloneOrLinkFile(tmpPath, dstPath)
+		_, err = cloneOrCopyFile(tmpPath, dstPath)
 		return err
 
 	default:
@@ -239,11 +246,35 @@ func (s *FSStore) materializeBlobToPath(ctx context.Context, meta protocol.BlobM
 	}
 }
 
+type sharedFile struct {
+	root, rel string
+}
+
+// Copy and hash the same opened bytes, so a changed mount cannot substitute
+// different content between verification and publication.
+func (s *FSStore) copyShared(ctx context.Context, src sharedFile, dst, expected string) error {
+	in, err := os.OpenInRoot(src.root, src.rel)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	return writeFileAtomic(dst, func(w io.Writer) error {
+		h := sha256.New()
+		if _, err := s.copyWithPool(io.MultiWriter(w, h), &ctxReader{ctx: ctx, r: in}); err != nil {
+			return err
+		}
+		if hex.EncodeToString(h.Sum(nil)) != expected {
+			return protocol.ErrChecksumMismatch
+		}
+		return nil
+	})
+}
+
 // resolveSharedMountFile resolves an optional entry.SharedHint against configured sharedMounts
 // using longest-prefix matching and strict path-traversal protection.
-func resolveSharedMountFile(hint string, expectedSize int64, sharedMounts map[string]string) (string, bool) {
+func resolveSharedMountFile(hint string, expectedSize int64, sharedMounts map[string]string) (sharedFile, bool) {
 	if hint == "" || len(sharedMounts) == 0 {
-		return "", false
+		return sharedFile{}, false
 	}
 	normHint := strings.ReplaceAll(hint, "\\", "/")
 
@@ -267,36 +298,36 @@ func resolveSharedMountFile(hint string, expectedSize int64, sharedMounts map[st
 		}
 	}
 	if bestPrefix == "" {
-		return "", false
+		return sharedFile{}, false
 	}
 
 	absRoot, err := filepath.Abs(bestRoot)
 	if err != nil {
-		return "", false
+		return sharedFile{}, false
 	}
 
-	var candidate string
-	if normHint == bestPrefix {
-		candidate = absRoot
-	} else {
-		relPart := strings.TrimPrefix(normHint, bestPrefix+"/")
-		safeRel, err := protocol.SanitizeVirtualPath(relPart)
-		if err != nil {
-			return "", false
-		}
-		candidate = filepath.Join(absRoot, filepath.FromSlash(safeRel))
-		relCheck, err := filepath.Rel(absRoot, candidate)
-		if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
-			return "", false
-		}
+	root, err := filepath.EvalSymlinks(absRoot)
+	if err != nil || normHint == bestPrefix {
+		return sharedFile{}, false
 	}
-
+	safeRel, err := protocol.SanitizeVirtualPath(strings.TrimPrefix(normHint, bestPrefix+"/"))
+	if err != nil {
+		return sharedFile{}, false
+	}
+	candidate, err := filepath.EvalSymlinks(filepath.Join(root, filepath.FromSlash(safeRel)))
+	if err != nil {
+		return sharedFile{}, false
+	}
+	rel, err := filepath.Rel(root, candidate)
+	if err != nil || rel == "." || !filepath.IsLocal(rel) {
+		return sharedFile{}, false
+	}
 	fi, err := os.Stat(candidate)
 	if err != nil || !fi.Mode().IsRegular() {
-		return "", false
+		return sharedFile{}, false
 	}
 	if expectedSize > 0 && fi.Size() != expectedSize {
-		return "", false
+		return sharedFile{}, false
 	}
-	return candidate, true
+	return sharedFile{root: root, rel: rel}, true
 }
