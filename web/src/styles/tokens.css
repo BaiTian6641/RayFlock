@@ -1,0 +1,128 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+:root {
+  /* Studio DCC Obsidian / Graphite Surface Ramp */
+  --bg-canvas: #0c0e12;
+  --bg-sidebar: #101318;
+  --bg-panel: #151920;
+  --bg-card: #191e27;
+  --bg-card-elevated: #1f2530;
+  --bg-inset: #0e1116;
+  --bg-hover: #242b38;
+
+  /* Crisp Hairline Borders */
+  --border-subtle: #232934;
+  --border-default: #2d3544;
+  --border-strong: #3e485c;
+
+  /* Typography Hierarchy */
+  --text-primary: #eef2f6;
+  --text-secondary: #a2adbe;
+  --text-muted: #6f7b8f;
+  --text-inverse: #0c0e12;
+
+  /* Studio Brand & Telemetry Accents */
+  --accent-amber: #e88924;
+  --accent-amber-bright: #f5a142;
+  --accent-amber-soft: rgba(232, 137, 36, 0.14);
+  --accent-cyan: #38bdf8;
+  --accent-cyan-soft: rgba(56, 189, 248, 0.14);
+
+  /* Semantic Telemetry Status */
+  --status-green: #22c55e;
+  --status-green-soft: rgba(34, 197, 94, 0.14);
+  --status-green-border: rgba(34, 197, 94, 0.35);
+
+  --status-yellow: #f59e0b;
+  --status-yellow-soft: rgba(245, 158, 11, 0.14);
+  --status-yellow-border: rgba(245, 158, 11, 0.38);
+
+  --status-red: #ef4444;
+  --status-red-soft: rgba(239, 68, 68, 0.15);
+  --status-red-border: rgba(239, 68, 68, 0.4);
+
+  --status-purple: #a855f7;
+  --status-purple-soft: rgba(168, 85, 247, 0.15);
+  --status-purple-border: rgba(168, 85, 247, 0.38);
+
+  --status-slate: #64748b;
+  --status-slate-soft: rgba(100, 116, 139, 0.18);
+
+  /* Self-contained offline system typography stacks (Zero CDN) */
+  --font-sans: 'SF Pro Text', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
+    'Helvetica Neue', Arial, sans-serif;
+  --font-mono: 'JetBrains Mono', 'SF Mono', ui-monospace, 'Cascadia Code', Menlo, Consolas,
+    monospace;
+
+  /* Radii & Shadows */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35), 0 8px 24px rgba(0, 0, 0, 0.22);
+  --shadow-modal: 0 20px 60px rgba(0, 0, 0, 0.65);
+
+  --sidebar-width: 224px;
+  --topbar-height: 52px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--bg-inset);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-default);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--border-strong);
+}
