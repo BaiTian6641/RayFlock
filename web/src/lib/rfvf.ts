@@ -110,7 +110,14 @@ export function isValidRFVFCodec(code: number): code is RFVFCodecCode {
   return Object.prototype.hasOwnProperty.call(CODEC_NAME_BY_CODE, code);
 }
 
+function validateFlags(raw: number) {
+  if (!Number.isInteger(raw) || raw < 0 || raw > 0x0f) {
+    throw new RFVFParseError('INVALID_HEADER_FIELD', 'Unknown RFVF flag bits');
+  }
+}
+
 export function decodeRFVFFlags(raw: number): RFVFFlags {
+  validateFlags(raw);
   return {
     raw: raw & 0xff,
     isFinal: (raw & RFVFFlagBits.IS_FINAL) !== 0,
@@ -126,7 +133,8 @@ export function encodeRFVFFlags(
   if (!flags) {
     return 0;
   }
-  let raw = (flags.raw ?? 0) & 0xff;
+  let raw = flags.raw ?? 0;
+  validateFlags(raw);
   if (flags.isFinal !== undefined) {
     raw = flags.isFinal ? raw | RFVFFlagBits.IS_FINAL : raw & ~RFVFFlagBits.IS_FINAL;
   }
@@ -194,6 +202,9 @@ export function parseRFVFFrame(input: ArrayBuffer | ArrayBufferView): RFVFFrame 
 
   const flags = decodeRFVFFlags(view.getUint8(6));
   const reserved = view.getUint8(7);
+  if (reserved !== 0) {
+    throw new RFVFParseError('INVALID_HEADER_FIELD', 'RFVF reserved byte must be zero');
+  }
   const epoch = view.getUint32(8, false);
   const rev = view.getBigUint64(12, false);
   const samplesDone = view.getUint32(20, false);
@@ -243,6 +254,7 @@ export function encodeRFVFFrame(header: RFVFEncodeHeader, payload: Uint8Array): 
     );
   }
   if (
+    (header.reserved ?? 0) !== 0 ||
     !Number.isInteger(header.epoch) ||
     header.epoch < 0 ||
     header.epoch > UINT32_MAX ||
@@ -278,7 +290,7 @@ export function encodeRFVFFrame(header: RFVFEncodeHeader, payload: Uint8Array): 
   view.setUint8(4, version);
   view.setUint8(5, header.codec);
   view.setUint8(6, encodeRFVFFlags(header.flags));
-  view.setUint8(7, (header.reserved ?? 0) & 0xff);
+  view.setUint8(7, 0);
   view.setUint32(8, header.epoch, false);
   view.setBigUint64(12, header.rev, false);
   view.setUint32(20, header.samplesDone, false);

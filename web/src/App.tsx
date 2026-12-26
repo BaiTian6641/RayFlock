@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AdminView } from './components/AdminView';
 import { AuthModal } from './components/AuthModal';
 import {
@@ -14,7 +14,7 @@ import {
 import { JobsView } from './components/JobsView';
 import { LiveViewportView } from './components/LiveViewportView';
 import { NodesView } from './components/NodesView';
-import { api, connectEventsWS, getStoredBaseUrl, getStoredToken } from './lib/api';
+import { api, connectEventsWS, errorMessage, getStoredBaseUrl, getStoredToken, setDemoMode } from './lib/api';
 import type {
   AuditEvent,
   AuthTokenRecord,
@@ -54,6 +54,20 @@ function parseRoute(pathname: string): RoutePath {
 }
 
 export const App: React.FC = () => {
+  const [demoMode, setDemo] = useState(false);
+  const [connection, setConnection] = useState(0);
+  // Remount to discard cached results, subscriptions and outstanding UI state
+  // whenever the Manager, identity or data source changes.
+  function reconnect(demo: boolean) {
+    setDemoMode(demo);
+    setDemo(demo);
+    setConnection((n) => n + 1);
+  }
+
+  return <Monitor key={connection} demoMode={demoMode} reconnect={reconnect} />;
+};
+
+const Monitor: React.FC<{demoMode: boolean; reconnect: (demo: boolean) => void}> = ({ demoMode, reconnect }) => {
   const [route, setRoute] = useState<RoutePath>(() => parseRoute(window.location.pathname));
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [workers, setWorkers] = useState<WorkerRecord[]>([]);
@@ -61,7 +75,7 @@ export const App: React.FC = () => {
   const [sessions, setSessions] = useState<WarmSession[]>([]);
   const [tokens, setTokens] = useState<AuthTokenRecord[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>(() => api.getDemoAuditEvents());
-  const [demoMode, setDemoMode] = useState<boolean>(false);
+  const refreshGeneration = useRef(0);
   const [eventsWsConnected, setEventsWsConnected] = useState<boolean>(false);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
@@ -85,40 +99,37 @@ export const App: React.FC = () => {
   }, []);
 
   const refreshAll = useCallback(async () => {
+    const generation = ++refreshGeneration.current;
     setRefreshing(true);
-    try {
-      const [hRes, nRes, jRes, sRes, tRes] = await Promise.all([
-        api.getHealth(),
-        api.listNodes(),
-        api.listJobs(),
-        api.listSessions(),
-        api.listTokens(),
-      ]);
-      const isDemo =
-        hRes.demoMode || nRes.demoMode || jRes.demoMode || sRes.demoMode || tRes.demoMode;
-      setDemoMode(isDemo);
-      setHealth(hRes.data);
-      setWorkers(nRes.data);
-      setJobs(jRes.data);
-      setSessions(sRes.data);
-      setTokens(tRes.data);
-      if (isDemo) {
-        setAuditEvents(api.getDemoAuditEvents());
-      }
-      setApiErrorBanner(null);
-    } catch (err) {
-      setApiErrorBanner(err instanceof Error ? err.message : 'Control plane request failed');
-    } finally {
-      setRefreshing(false);
-    }
-  }, []);
+    const results = await Promise.allSettled([
+      api.getHealth(), api.listNodes(), api.listJobs(), api.listSessions(),
+      route === '/admin' ? api.listTokens() : null,
+    ]);
+    if (generation !== refreshGeneration.current) return;
+    const [health, nodes, jobs, sessions, tokens] = results;
+    setHealth(health.status === 'fulfilled' ? health.value.data : null);
+    setWorkers(nodes.status === 'fulfilled' ? nodes.value.data : []);
+    setJobs(jobs.status === 'fulfilled' ? jobs.value.data : []);
+    setSessions(sessions.status === 'fulfilled' ? sessions.value.data : []);
+    setTokens(tokens.status === 'fulfilled' ? tokens.value?.data ?? [] : []);
+    if (demoMode) setAuditEvents(api.getDemoAuditEvents());
+    const error = results.find((result) => result.status === 'rejected');
+    setApiErrorBanner(error ? errorMessage(error.reason) : null);
+    setRefreshing(false);
+  }, [demoMode, route]);
 
   useEffect(() => {
-    void refreshAll();
-    const timer = window.setInterval(() => {
-      void refreshAll();
-    }, 5000);
-    return () => window.clearInterval(timer);
+    let active = true;
+    let timer: number;
+    const poll = async () => {
+      await refreshAll();
+      if (active) timer = window.setTimeout(poll, 5000);
+    };
+    void poll();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
   }, [refreshAll]);
 
   useEffect(() => {
@@ -235,9 +246,9 @@ export const App: React.FC = () => {
           <div className="connection-card">
             <div className="connection-card-row">
               <span style={{ color: 'var(--text-muted)' }}>Manager</span>
-              <span className={`badge ${demoMode ? 'badge-yellow' : 'badge-green'}`}>
+              <span className={`badge ${demoMode ? 'badge-yellow' : health ? 'badge-green' : 'badge-slate'}`}>
                 <span className="badge-dot" />
-                {demoMode ? 'DEMO' : 'ONLINE'}
+                {demoMode ? 'DEMO' : health ? 'ONLINE' : 'OFFLINE'}
               </span>
             </div>
             <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-secondary)', wordBreak: 'break-all' }}>
@@ -270,9 +281,11 @@ export const App: React.FC = () => {
         </div>
 
         <div className="topbar-right">
-          <span className="badge badge-slate mono">
-            {health?.version || 'v0.1.0-rc1'}
-          </span>
+          {health?.version && <span className="badge badge-slate mono">{health.version}</span>}
+          <label className="btn btn-sm">
+            <input type="checkbox" checked={demoMode} onChange={(e) => reconnect(e.target.checked)} />
+            Demo Mode
+          </label>
           <button
             type="button"
             className="btn btn-sm"
@@ -297,23 +310,17 @@ export const App: React.FC = () => {
         {demoMode && (
           <div className="demo-banner">
             <div>
-              <strong>Offline Demo Fallback Active</strong> — Manager API unreachable at{' '}
-              <span className="mono">{configuredHost}/api/v1/health</span>. Showing simulated
-              Blackwell SFF + Apple Silicon fleet &amp; local RFVF loopback frames.
+              <strong>Demo Mode</strong> · Jobs, workers and frames are simulated locally.
             </div>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => setAuthModalOpen(true)}
-            >
-              Configure Endpoint
+            <button type="button" className="btn btn-sm" onClick={() => reconnect(false)}>
+              Exit Demo
             </button>
           </div>
         )}
 
         {apiErrorBanner && (
           <div
-            className="demo-banner"
+            className="demo-banner" role="alert"
             style={{
               background: 'var(--status-red-soft)',
               borderColor: 'var(--status-red-border)',
@@ -363,7 +370,7 @@ export const App: React.FC = () => {
       <AuthModal
         open={authModalOpen}
         onClose={() => setAuthModalOpen(false)}
-        onSaved={() => void refreshAll()}
+        onSaved={() => reconnect(false)}
       />
     </div>
   );

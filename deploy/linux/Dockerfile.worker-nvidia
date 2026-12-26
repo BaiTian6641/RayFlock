@@ -10,9 +10,17 @@
 # Build from repository root:
 #   docker build -f deploy/linux/Dockerfile.worker-nvidia -t rayflock-worker-nvidia:latest .
 
-ARG GO_VERSION=1.24
+ARG GO_VERSION=1.27.5
 ARG BLENDER_VERSION=5.3.1
 ARG BLENDER_SERIES=5.3
+
+FROM node:22-bookworm-slim AS monitor
+WORKDIR /src/web
+COPY web/package*.json ./
+RUN npm ci
+COPY web/index.html web/tsconfig.json web/vite.config.ts ./
+COPY web/src ./src
+RUN npm run build
 
 # ---- Stage 1: Build static pure-Go RayFlock binary ----
 FROM golang:${GO_VERSION}-bookworm AS builder
@@ -21,7 +29,10 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 
-COPY . .
+COPY cmd ./cmd
+COPY internal ./internal
+COPY web/embed.go ./web/
+COPY --from=monitor /src/web/dist ./web/dist
 
 ARG TARGETARCH=amd64
 ARG RAYFLOCK_VERSION=v0.1.0-rc1
@@ -83,9 +94,14 @@ RUN set -eux; \
 
 # Copy static Go binary (Apache-2.0) and Blender runtime/adapter/finalizer scripts (GPL-3.0-or-later)
 COPY --from=builder /out/rayflock /usr/local/bin/rayflock
-COPY --from=builder /src/blender /opt/rayflock/blender
-COPY --from=builder /src/LICENSE /opt/rayflock/LICENSE
-COPY --from=builder /src/LICENSES /opt/rayflock/LICENSES
+COPY blender/LICENSE /opt/rayflock/blender/LICENSE
+COPY blender/adapters /opt/rayflock/blender/adapters
+COPY blender/runtime /opt/rayflock/blender/runtime
+COPY blender/live_session /opt/rayflock/blender/live_session
+COPY blender/finalizer /opt/rayflock/blender/finalizer
+COPY blender/asset_tracer /opt/rayflock/blender/asset_tracer
+COPY LICENSE /opt/rayflock/LICENSE
+COPY LICENSES /opt/rayflock/LICENSES
 
 # Create non-root GPU user belonging to video & render groups
 RUN set -eux; \
@@ -101,7 +117,7 @@ ENV NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics \
     VK_LOADER_DRIVERS_DISABLE="*lavapipe*,*lvp*,*swrast*" \
     OPTIX_CACHE_PATH=/var/cache/rayflock/optix \
-    RAYFLOCK_BLENDER_BIN=/opt/blender/blender \
+    RAYFLOCK_DATA_DIR=/var/lib/rayflock/worker \
     RAYFLOCK_BLENDER_SCRIPTS=/opt/rayflock/blender \
     XDG_CACHE_HOME=/var/cache/rayflock \
     XDG_CONFIG_HOME=/var/lib/rayflock/worker
@@ -115,4 +131,4 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
     CMD ["sh", "-c", "test -x /usr/local/bin/rayflock && test -x /opt/blender/blender"]
 
 ENTRYPOINT ["/usr/local/bin/rayflock"]
-CMD ["worker", "--data-dir", "/var/lib/rayflock/worker"]
+CMD ["worker", "--idle-only=false", "--data-dir", "/var/lib/rayflock/worker", "--token-file", "/var/lib/rayflock/worker/worker.token", "--blender", "/opt/blender/blender", "--blender-scripts-dir", "/opt/rayflock/blender"]

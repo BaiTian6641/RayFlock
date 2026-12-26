@@ -3,6 +3,7 @@ package manager
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -21,26 +22,43 @@ var (
 	reBearerHeader  = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*["']?\s*bearer\s+|bearer\s+)[A-Za-z0-9._\-+/=]{8,}`)
 	rePEMPrivateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 	reUnixHomePath  = regexp.MustCompile(`/(Users|home)/[^/\s"',}]+`)
-	reWinHomePath   = regexp.MustCompile(`(?i)[A-Z]:[/\\]Users[/\\][^/\\\s"',}]+`)
+	reWinHomePath   = regexp.MustCompile(`(?i)[a-z]:[/\\]+Users[/\\]+[^/\\\r\n"',}]+`)
+	reURLUserInfo   = regexp.MustCompile(`://[^/\s?#"']+@`)
+	reCookieHeader  = regexp.MustCompile(`(?i)\b(?:set-)?cookie\s*[:=][^\r\n]*`)
+	rePairingPIN    = regexp.MustCompile(`(?i)(\b(?:pin|joinpin|pairing_code)\b[\\'"]*\s*[:=]\s*[\\'"]*)[0-9]{3}[- ]?[0-9]{3}\b`)
 )
 
 var sensitiveJSONKeys = map[string]bool{
-	"token":              true,
-	"worker_token":       true,
-	"join_token":         true,
-	"bearer":             true,
-	"token_hash":         true,
-	"authorization":      true,
-	"password":           true,
-	"secret":             true,
-	"private_key":        true,
-	"privkey":            true,
-	"pubkey_ed25519":     true,
-	"autoexec_grant_sig": true,
-	"pin":                true,
-	"pairing_code":       true,
-	"api_key":            true,
-	"cookie":             true,
+	"token":               true,
+	"worker_token":        true,
+	"join_token":          true,
+	"bearer":              true,
+	"token_hash":          true,
+	"authorization":       true,
+	"password":            true,
+	"secret":              true,
+	"private_key":         true,
+	"privkey":             true,
+	"pubkey_ed25519":      true,
+	"autoexec_grant_sig":  true,
+	"pin":                 true,
+	"pairing_code":        true,
+	"api_key":             true,
+	"cookie":              true,
+	"set_cookie":          true,
+	"lease_token":         true,
+	"access_token":        true,
+	"refresh_token":       true,
+	"client_secret":       true,
+	"ipc_token":           true,
+	"companion_token":     true,
+	"admin_token":         true,
+	"proxy_authorization": true,
+}
+
+func isSensitiveKey(key string) bool {
+	key = strings.ReplaceAll(strings.ToLower(strings.TrimSpace(key)), "-", "_")
+	return sensitiveJSONKeys[key] || strings.HasSuffix(key, "_token") || strings.HasSuffix(key, "_password")
 }
 
 // BuildDiagnosticsBundle generates a strictly redacted tar.gz diagnostics archive
@@ -163,13 +181,20 @@ func (s *Server) BuildDiagnosticsBundle(ctx context.Context, w io.Writer) error 
 	tw := tar.NewWriter(gz)
 
 	for _, f := range files {
-		raw, err := json.MarshalIndent(f.data, "", "  ")
+		// Typed secrets, tags and audit payloads are already scrubbed. Walk the
+		// remaining text as JSON values so header redaction cannot corrupt JSON.
+		raw, err := json.Marshal(f.data)
 		if err != nil {
 			_ = tw.Close()
 			_ = gz.Close()
 			return fmt.Errorf("marshal diagnostics %s: %w", f.name, err)
 		}
-		scrubbed := []byte(s.redactText(string(raw)) + "\n")
+		var buf bytes.Buffer
+		if err := json.Indent(&buf, s.redactJSONRaw(raw), "", "  "); err != nil {
+			return fmt.Errorf("format diagnostics %s: %w", f.name, err)
+		}
+		buf.WriteByte('\n')
+		scrubbed := buf.Bytes()
 		hdr := &tar.Header{
 			Name:    f.name,
 			Mode:    0o644,
@@ -227,7 +252,7 @@ func (s *Server) redactJob(j protocol.Job) protocol.Job {
 	if len(j.Spec.Tags) > 0 {
 		tags := make(map[string]string, len(j.Spec.Tags))
 		for k, v := range j.Spec.Tags {
-			if sensitiveJSONKeys[strings.ToLower(k)] {
+			if isSensitiveKey(k) {
 				tags[k] = "[REDACTED]"
 			} else {
 				tags[k] = s.redactText(v)
@@ -243,9 +268,10 @@ func (s *Server) redactJSONRaw(raw json.RawMessage) json.RawMessage {
 		return json.RawMessage("{}")
 	}
 	var parsed any
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		quoted, _ := json.Marshal(s.redactText(string(raw)))
-		return quoted
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&parsed); err != nil {
+		return json.RawMessage(`"[REDACTED]"`)
 	}
 	scrubbed := s.redactAny(parsed)
 	out, err := json.Marshal(scrubbed)
@@ -260,7 +286,8 @@ func (s *Server) redactAny(v any) any {
 	case map[string]any:
 		out := make(map[string]any, len(x))
 		for k, val := range x {
-			if sensitiveJSONKeys[strings.ToLower(k)] {
+			k = s.redactText(k)
+			if isSensitiveKey(k) {
 				out[k] = "[REDACTED]"
 			} else {
 				out[k] = s.redactAny(val)
@@ -288,12 +315,7 @@ func (s *Server) redactText(in string) string {
 	if s.cfg.DataDir != "" {
 		out = strings.ReplaceAll(out, s.cfg.DataDir, "<data_dir>")
 	}
-	out = rePEMPrivateKey.ReplaceAllString(out, "[REDACTED_PRIVATE_KEY]")
-	out = reRayFlockToken.ReplaceAllString(out, "[REDACTED_TOKEN]")
-	out = reBearerHeader.ReplaceAllString(out, "Bearer [REDACTED]")
-	out = reUnixHomePath.ReplaceAllString(out, "/$1/<redacted>")
-	out = reWinHomePath.ReplaceAllString(out, "C:/Users/<redacted>")
-	return out
+	return RedactText(out)
 }
 
 // RedactText applies RayFlock's diagnostics redaction rules to an arbitrary string.
@@ -304,6 +326,9 @@ func RedactText(in string) string {
 	out := rePEMPrivateKey.ReplaceAllString(in, "[REDACTED_PRIVATE_KEY]")
 	out = reRayFlockToken.ReplaceAllString(out, "[REDACTED_TOKEN]")
 	out = reBearerHeader.ReplaceAllString(out, "Bearer [REDACTED]")
+	out = reURLUserInfo.ReplaceAllString(out, "://[REDACTED]@")
+	out = reCookieHeader.ReplaceAllString(out, "Cookie: [REDACTED]")
+	out = rePairingPIN.ReplaceAllString(out, "${1}[REDACTED]")
 	out = reUnixHomePath.ReplaceAllString(out, "/$1/<redacted>")
 	out = reWinHomePath.ReplaceAllString(out, "C:/Users/<redacted>")
 	return out

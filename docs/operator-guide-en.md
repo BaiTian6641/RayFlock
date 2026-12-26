@@ -11,68 +11,64 @@ RayFlock converges every GPU in your studio — **NVIDIA Blackwell / RTX (`OptiX
 
 A single zero-dependency Go binary (`rayflock`) bundles the **Manager**, **Worker**, **Local Companion**, **Worker Tray**, **CLI**, and embedded **RayFlock Monitor Web UI**.
 
-### 1.1 Launch a Local Studio Cluster in One Command
-On your primary workstation (or dedicated studio server):
+### 1.1 Start a workstation
+
+Install the CLI and Blender. Download `rayflock_blender_runtime.tar.gz` or `rayflock_blender_runtime.zip` from the same release and extract it on each worker. The GPL runtime is separate from the Apache-licensed CLI and the Blender extension. A source checkout already has the `blender/` directory. For local packaging use `make runtime`.
 
 ```bash
-rayflock up
+tar -xzf rayflock_blender_runtime.tar.gz
+rayflock up --data-dir "$HOME/.local/share/rayflock" --blender-scripts-dir "$PWD/blender"
 ```
 
-What `rayflock up` starts automatically:
-1. **Manager** on `https://<lan-ip>:8443` with SQLite WAL dual-pool database and Content-Addressed Storage (CAS).
-2. **Embedded RayFlock Monitor** (Web UI) at `https://localhost:8443` — live cluster health, GPU VRAM/power telemetry, render queue, and progressive previews.
-3. **Local Worker** (auto-probed via headless micro-render before promoting from `detected` → `ready`).
-4. **LAN mDNS Discovery** broadcasting `_rayflock._tcp.local.` alongside a one-time **6-digit Pairing PIN** printed in the console.
+Open `https://127.0.0.1:8443` and enter the initial admin token under **Connection & Token**. Save it securely when first printed. Demo Mode is off by default. Enabling it simulates jobs locally until you exit the demo or reload the page.
 
-### 1.2 Install RayFlock for Blender (4.2 – 5.3.1+)
-1. Download or build `rayflock_blender_extension.zip` (`make extension`).
-2. In Blender: **Edit → Preferences → Get Extensions → Install from Disk…** and select `rayflock_blender_extension.zip`.
-3. Enable **RayFlock** (it uses only pure-Python `py3-none-any.whl` wheels, so the exact same `.zip` works on Blender 4.2–5.0 Python 3.11 and Blender 5.1–5.3+ Python 3.13).
-4. Start the local companion (`rayflock companion`) or enable auto-launch in the RayFlock N-panel. Your native Cycles/EEVEE panels remain untouched; RayFlock adds **Live View** and **Render Cluster** controls without running background network threads inside Blender.
+`up` starts a Manager with SQLite WAL and CAS, a local worker, the tray UI and Companion. It advertises `_rayflock._tcp.local.` via mDNS. For a dedicated Manager, run `rayflock manager --listen 0.0.0.0:8443 --data-dir /var/lib/rayflock/manager`. CAS lives under the Manager data directory.
+
+### 1.2 Connect the Blender extension
+
+Install `rayflock_blender_extension.zip` using **Edit → Preferences → Get Extensions → Install from Disk**. Enable RayFlock, leave **Companion URL** blank and select the generated `companion.json` under **Token or Discovery File**. The file contains the local IPC token. Keep it private.
+
+Both `up` and `companion` write this file under `$XDG_CONFIG_HOME/rayflock/` or `~/.config/rayflock/` on Linux and macOS, and `%APPDATA%\rayflock\` on Windows. Override it with `--discovery-file PATH`. With a remote Manager, run `rayflock companion --manager https://192.168.8.10:8443` with a client credential in `RAYFLOCK_TOKEN`. Run only one Companion per discovery path.
 
 ---
 
-## 2. Pairing Workers & Managing Tokens
+## 2. Pairing workers and managing tokens
 
-RayFlock never stores plaintext credentials on the Manager; all tokens are 256-bit opaque secrets stored only as SHA-256 digests (`rf_adm_`, `rf_wrk_`, `rf_cli_`, `rf_join_`).
+The Manager database stores token hashes. For restart, `up` stores separate internal worker and client credentials in `<data-dir>/internal_creds.json` (0600). The six-digit PIN printed on startup is reserved for one external worker and expires after 30 minutes.
 
-### Option A: 6-Digit Pairing PIN (Fastest on Studio LAN)
-1. On the Manager host (or in **RayFlock Monitor → Nodes → Add Worker**), generate a short-lived 6-digit PIN (default 10-minute TTL):
-   ```bash
-   rayflock token create --pin
-   # Example output: Pairing PIN: 482910 (expires in 10m)
-   ```
-2. On the new Worker machine:
-   ```bash
-   rayflock worker join --manager https://192.168.8.10:8443 --pin 482910
-   ```
-   *(On the same LAN subnet, `--manager` can be omitted to discover `_rayflock._tcp.local.` via mDNS.)*
+On an administrator's machine, set `RAYFLOCK_TOKEN` to the admin credential in a private shell. Use either the startup PIN or one of these commands to issue a fresh credential.
 
-### Option B: Single-Use Join Token (`rf_join_...`, Ideal for CI / Docker / Tailscale)
-1. Mint a single-use join token on the Manager:
-   ```bash
-   rayflock token create --role join --subject rtx4000-bw-01 --ttl 30m
-   # Prints plaintext rf_join_... ONCE
-   ```
-2. Join the Worker (exchanges `rf_join_...` atomically for a persistent `rf_wrk_...` credential bound to the worker's Ed25519 identity):
-   ```bash
-   rayflock worker join --manager https://192.168.8.10:8443 --join-token rf_join_<secret>
-   ```
-
-### Token Administration
 ```bash
-rayflock token list                  # Lists token IDs, prefixes, roles, scopes (never secrets)
-rayflock token revoke <token_id>     # Immediately revokes compromised or retired nodes
+export RAYFLOCK_MANAGER=https://192.168.8.10:8443
+rayflock token pin --ttl 10m
+rayflock token create --role join --subject rtx4000-bw-01 --ttl 30m
+rayflock token list
+rayflock token revoke "$TOKEN_ID"
 ```
+
+On the worker, use the actual PIN in place of `482910`. Alternatively, replace `--pin 482910` with `--join-token "$RAYFLOCK_JOIN_TOKEN"`. Supply the fingerprint from the Manager console with `--tls-fp` if available. Use the same state directory, token file and worker ID on subsequent starts.
+
+```bash
+export RAYFLOCK_MANAGER=https://192.168.8.10:8443
+export RAYFLOCK_DATA_DIR="$HOME/.local/share/rayflock/worker"
+export RAYFLOCK_BLENDER_SCRIPTS="$PWD/blender"
+rayflock worker join --manager "$RAYFLOCK_MANAGER" --pin 482910 \
+  --data-dir "$RAYFLOCK_DATA_DIR" --token-file "$RAYFLOCK_DATA_DIR/worker.token"
+rayflock worker --manager "$RAYFLOCK_MANAGER" --data-dir "$RAYFLOCK_DATA_DIR" \
+  --token-file "$RAYFLOCK_DATA_DIR/worker.token" --blender-scripts-dir "$RAYFLOCK_BLENDER_SCRIPTS"
+```
+
+`worker join` writes an `rf_wrk_` credential (0600) and exits. `worker` can also enroll on first start using `RAYFLOCK_PIN` or `RAYFLOCK_JOIN_TOKEN`. Clear the one-time secret after enrollment. The default paths are `<data-dir>/worker.token` and `<data-dir>/cache`. The adjacent `worker.token.json` records the Manager URL and worker ID for restart. To switch either, run `worker join` again. For a pre-issued worker credential use `--token` or `RAYFLOCK_TOKEN`. Omit the Manager URL and unset `RAYFLOCK_MANAGER` to discover a Manager over mDNS.
+
+To submit a staged scene from a client, run `rayflock render --manifest /path/to/stage/manifest.json` with the Manager URL and client token configured. Keep the sibling `blobs/` tree or the files at their manifest paths. The CLI checks every file before uploading.
 
 ---
 
-## 3. Networking, TLS TOFU & Tailscale Setup
+## 3. Networking, TLS TOFU and Tailscale
 
-### 3.1 TLS TOFU (Trust On First Use)
-- RayFlock Manager serves HTTPS/WSS on port `8443` by default, auto-generating a self-signed TLS certificate if `--tls-cert`/`--tls-key` are not provided.
-- During `rayflock worker join` (or first Blender Companion connect), RayFlock displays the Manager's SHA-256 certificate fingerprint and pins it locally (TOFU). Any future unexpected certificate swap aborts the connection immediately.
-- Studios with an internal PKI or ACME/Tailscale certificates can pass `--tls-cert` and `--tls-key` (or set `RAYFLOCK_TLS_CERT` / `RAYFLOCK_TLS_KEY` in `/etc/rayflock/manager.env`).
+### 3.1 Trust on first use
+
+The Manager uses HTTPS/WSS by default and generates a self-signed certificate unless you pass both `--tls-cert` and `--tls-key`. Clients can use `--ca-cert` with an internal CA. Verify the first connection using a trusted copy of the Manager fingerprint. The CLI compares the certificate with any supplied or discovered fingerprint and saves the leaf SHA-256 by host and port in `known_managers.json` (0600). Workers keep this file in their data directory. Other CLI clients use the RayFlock configuration directory. On `TOFU fingerprint mismatch`, stop and confirm the change with the operator. For an authorized rotation, update only the affected entry with the verified new digest.
 
 ### 3.2 Tailscale / Multi-Subnet Deployment
 mDNS (`_rayflock._tcp.local.`) is confined to a single Layer-2 LAN broadcast domain. When connecting remote studio workstations or home RTX nodes over **Tailscale**:
@@ -127,13 +123,13 @@ Matched to our empirically tested **Fedora 44 RTX PRO 4000 Blackwell SFF** node:
 # Option 2: Headless production systemd service (recommended for dedicated workstations)
 sudo ./deploy/linux/blackwell-linux-1min-quickstart.sh \
     --manager https://192.168.8.10:8443 \
-    --join-token rf_join_<secret> \
+    --join-token "$RAYFLOCK_JOIN_TOKEN" \
     --mode systemd
 
 # Option 3: NVIDIA Docker container (ships certified Blender 5.3.1, zero Xvfb)
 ./deploy/linux/blackwell-linux-1min-quickstart.sh \
     --manager https://192.168.8.10:8443 \
-    --join-token rf_join_<secret> \
+    --join-token "$RAYFLOCK_JOIN_TOKEN" \
     --mode docker
 ```
 
@@ -151,6 +147,12 @@ What this script verifies automatically:
 - **Default (`deploy/windows/install-tray-worker.ps1`)**: Interactive Session 1+ logon Scheduled Task. Supports **Cycles OptiX/CUDA + EEVEE Vulkan + Idle-Only (`GetLastInputInfo()`)**. For unattended headless Windows render boxes that still need EEVEE Vulkan, pair this with Sysinternals **Autologon** into a dedicated locked desktop session.
 - **Optional Cycles-Only Service (`deploy/windows/install-service-cycles-only.ps1`)**: Runs in Windows **Session 0** before user logon. Because Session 0 blocks interactive WDDM Vulkan graphics, RayFlock automatically masks EEVEE off (`eevee_verified=false`) and routes only Cycles jobs to the node.
 - **Optional WDDM TDR Helper (`deploy/windows/configure-tdr-delay.ps1`)**: Raises `TdrDelay=30s` and `TdrDdiDelay=35s` to prevent spurious GPU resets during heavy Cycles kernels. Supports `-ShowStatus` and clean `-Revert` rollback (reboot required).
+
+**Enrollment and runtime paths.** The Windows tray installer starts `rayflock worker --tray-listen 127.0.0.1:18443`. Pass `-BlenderScriptsDir` to point it to an extracted runtime. For Session 0 install NSSM in a protected location, extract the runtime under `C:\Program Files\RayFlock`, then run the following in elevated PowerShell. NSSM starts `worker --cycles-only --idle-only=false`.
+
+```powershell
+.\deploy\windows\install-service-cycles-only.ps1 -NssmPath 'C:\Program Files\NSSM\nssm.exe' -ManagerUrl https://192.168.8.10:8443 -Pin 482910 -AcceptCyclesOnlyLimitation
+```
 
 ### 5.2 macOS Apple Silicon (Mac Studio / MacBook Pro)
 Install as an **`Aqua` `LaunchAgent`** (`ProcessType=Interactive`):
@@ -170,9 +172,13 @@ Why `Aqua` + `ProcessType=Interactive` matters on macOS:
 - Apple Silicon Unified Memory uses a conservative **70% working-set budget** minus `--vram-reserve-mb`, backed by a `kern.memorystatus_vm_pressure_level` circuit breaker to stop Swap thrashing, plus **APFS `unix.Clonefile`** (`<5 ms` zero-copy sandboxes).
 - To remove later: `./deploy/macos/uninstall-launchagent.sh` (add `--purge-cache` or `--purge-config` if desired).
 
+The macOS installer accepts `--blender-scripts-dir`.
+
 ### 5.3 Linux (`systemd` & Docker NVIDIA)
 - **`systemd` units**: [`deploy/linux/rayflock-manager.service`](../deploy/linux/rayflock-manager.service) and [`deploy/linux/rayflock-worker.service`](../deploy/linux/rayflock-worker.service). The worker unit runs as non-root `rayflock` (`SupplementaryGroups=video render`), unsets `DISPLAY`/`WAYLAND_DISPLAY`, blocks software Vulkan ICDs, preserves `/dev/nvidia*`, `/dev/dri/renderD*`, and `/dev/kfd` via `DeviceAllow`, orders after `nvidia-persistenced.service`, and keeps `MemoryDenyWriteExecute=no` so OptiX PTX JIT works cleanly.
 - **Docker NVIDIA**: [`deploy/linux/Dockerfile.worker-nvidia`](../deploy/linux/Dockerfile.worker-nvidia) + [`deploy/linux/docker-compose.yml`](../deploy/linux/docker-compose.yml). Sets `NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics`, mounts host `OPTIX_CACHE_PATH`, allocates `shm_size: "2gb"`, runs as non-root UID `10001`, and ships **zero `Xvfb`**.
+
+The Linux systemd unit expects `/opt/rayflock/blender` and reads `RAYFLOCK_MANAGER` from `/etc/rayflock/worker.env`. Enroll with the service account and the paths from the unit before starting it. For Docker, provision the host worker state and OptiX directories for UID 10001. Set `RAYFLOCK_MANAGER` to a URL reachable from the container. Supply a fresh `RAYFLOCK_PIN` or `RAYFLOCK_JOIN_TOKEN` for first start only and preserve the state volume across container recreations.
 
 ---
 
@@ -213,12 +219,14 @@ Submit batches across `Scene × Camera/Timeline Marker × ViewLayer` matrices fr
 ## 8. Diagnostics (`rayflock doctor`) & Troubleshooting
 
 ### 8.1 1-Click Redacted Diagnostics Bundle
+Set `RAYFLOCK_MANAGER` and supply a token with `diagnostics:read` in `RAYFLOCK_TOKEN` for the bundle download.
+
 ```bash
 # Run interactive local & cluster health checks
 rayflock doctor
 
 # Export a redacted support bundle (.tar.gz) safe to share in issue reports
-rayflock doctor --bundle rayflock-diag.tar.gz
+rayflock doctor --manager "$RAYFLOCK_MANAGER" --bundle-out rayflock-diag.tar.gz
 ```
 All bearer tokens (`rf_*`), private keys, pairing PINs, raw `.blend`/CAS assets, and home-directory usernames are automatically scrubbed (see [Architecture & Security](architecture-security.md#6-rayflock-doctor-redaction-guarantees)).
 

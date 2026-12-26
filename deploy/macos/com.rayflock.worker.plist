@@ -33,6 +33,10 @@
         <string>worker</string>
         <string>--data-dir</string>
         <string>/Users/Shared/RayFlock/worker</string>
+        <string>--token-file</string>
+        <string>/Users/Shared/RayFlock/worker/worker.token</string>
+        <string>--blender-scripts-dir</string>
+        <string>/opt/rayflock/blender</string>
     </array>
 
     <key>EnvironmentVariables</key>

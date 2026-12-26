@@ -20,7 +20,8 @@ DATA_DIR="${HOME}/Library/Application Support/RayFlock/worker"
 LOG_DIR="${HOME}/Library/Logs/RayFlock"
 
 BINARY_PATH=""
-MANAGER_URL=""
+MANAGER_URL="${RAYFLOCK_MANAGER:-}"
+SCRIPTS_DIR="${RAYFLOCK_BLENDER_SCRIPTS:-${SCRIPT_DIR}/../../blender}"
 PIN=""
 JOIN_TOKEN=""
 BLENDER_PATH="/Applications/Blender.app/Contents/MacOS/Blender"
@@ -37,6 +38,7 @@ Options:
   --manager URL           Manager URL (e.g. https://192.168.1.10:8443); omit for LAN mDNS
   --pin 6-DIGIT-PIN       Pair worker using a 6-digit pairing PIN
   --join-token TOKEN      Pair worker using a single-use rf_join_ token
+  --blender-scripts-dir PATH  Directory containing runtime/, adapters/ and finalizer/
   --blender PATH          Path to Blender executable (default: /Applications/Blender.app/Contents/MacOS/Blender)
   --data-dir PATH         Worker data/CAS directory (default: ~/Library/Application Support/RayFlock/worker)
   --vram-reserve-mb N     Unified memory reserve for macOS desktop apps in MB (default: 4096)
@@ -52,6 +54,7 @@ while [[ $# -gt 0 ]]; do
     --manager)         MANAGER_URL="$2"; shift 2 ;;
     --pin)             PIN="$2"; shift 2 ;;
     --join-token)      JOIN_TOKEN="$2"; shift 2 ;;
+    --blender-scripts-dir) SCRIPTS_DIR="$2"; shift 2 ;;
     --blender)         BLENDER_PATH="$2"; shift 2 ;;
     --data-dir)        DATA_DIR="$2"; shift 2 ;;
     --vram-reserve-mb) VRAM_RESERVE_MB="$2"; shift 2 ;;
@@ -124,14 +127,25 @@ fi
 
 mkdir -p "${LAUNCH_AGENTS_DIR}" "${DATA_DIR}" "${LOG_DIR}"
 
-# Optional cluster pairing
+SCRIPTS_DIR="$(cd "${SCRIPTS_DIR}" && pwd)"
+if [[ ! -f "${SCRIPTS_DIR}/runtime/probe_node.py" ]]; then
+  echo "Missing Blender runtime. Pass --blender-scripts-dir." >&2
+  exit 1
+fi
+TOKEN_FILE="${DATA_DIR}/worker.token"
+# Keep one-time credentials out of the persistent launch arguments.
 if [[ -n "${PIN}" || -n "${JOIN_TOKEN}" ]]; then
-  JOIN_ARGS=("worker" "join" "--data-dir" "${DATA_DIR}")
+  JOIN_ARGS=("worker" "join" "--data-dir" "${DATA_DIR}" "--token-file" "${TOKEN_FILE}")
   [[ -n "${MANAGER_URL}" ]] && JOIN_ARGS+=("--manager" "${MANAGER_URL}")
   [[ -n "${PIN}" ]]         && JOIN_ARGS+=("--pin" "${PIN}")
   [[ -n "${JOIN_TOKEN}" ]]  && JOIN_ARGS+=("--join-token" "${JOIN_TOKEN}")
   echo "[RayFlock] Pairing worker with Manager..."
   "${RAYFLOCK_BIN}" "${JOIN_ARGS[@]}"
+fi
+
+if [[ ! -s "${TOKEN_FILE}" ]]; then
+  echo "Enroll first using --pin or --join-token." >&2
+  exit 1
 fi
 
 if [[ ! -f "${TEMPLATE_PLIST}" ]]; then
@@ -161,6 +175,10 @@ add_arg "${RAYFLOCK_BIN}"
 add_arg "worker"
 add_arg "--data-dir"
 add_arg "${DATA_DIR}"
+add_arg "--token-file"
+add_arg "${TOKEN_FILE}"
+add_arg "--blender-scripts-dir"
+add_arg "${SCRIPTS_DIR}"
 add_arg "--vram-reserve-mb"
 add_arg "${VRAM_RESERVE_MB}"
 if [[ -n "${MANAGER_URL}" ]]; then

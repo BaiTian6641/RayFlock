@@ -8,8 +8,10 @@
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now rayflock-worker.service
 #
-# Optional /etc/rayflock/worker.env overrides:
-#   RAYFLOCK_MANAGER_URL=https://192.168.8.10:8443
+# Extract the GPL runtime under /opt/rayflock. Before starting, enroll as rayflock:
+#   rayflock worker join --manager https://192.168.8.10:8443 --pin 482910 --data-dir /var/lib/rayflock/worker --token-file /var/lib/rayflock/worker/worker.token
+# Optional /etc/rayflock/worker.env overrides (the unit expands these into CLI arguments):
+#   RAYFLOCK_MANAGER=https://192.168.8.10:8443
 #   RAYFLOCK_BLENDER_BIN=/usr/bin/blender
 #   RAYFLOCK_VRAM_RESERVE_MB=1024
 
@@ -37,10 +39,21 @@ Environment="VK_LOADER_DRIVERS_DISABLE=*lavapipe*,*lvp*,*swrast*"
 Environment="OPTIX_CACHE_PATH=/var/cache/rayflock/optix"
 Environment="XDG_CACHE_HOME=/var/cache/rayflock"
 Environment="XDG_CONFIG_HOME=/var/lib/rayflock/worker"
+Environment="RAYFLOCK_MANAGER="
+Environment="RAYFLOCK_DATA_DIR=/var/lib/rayflock/worker"
+Environment="RAYFLOCK_BLENDER_SCRIPTS=/opt/rayflock/blender"
+Environment="RAYFLOCK_BLENDER_BIN=/usr/bin/blender"
+Environment="RAYFLOCK_VRAM_RESERVE_MB=1024"
 EnvironmentFile=-/etc/rayflock/worker.env
+UMask=0077
 
 ExecStart=/usr/local/bin/rayflock worker \
-    --data-dir /var/lib/rayflock/worker
+    --manager ${RAYFLOCK_MANAGER} \
+    --data-dir ${RAYFLOCK_DATA_DIR} \
+    --token-file ${RAYFLOCK_DATA_DIR}/worker.token \
+    --blender ${RAYFLOCK_BLENDER_BIN} \
+    --blender-scripts-dir ${RAYFLOCK_BLENDER_SCRIPTS} \
+    --vram-reserve-mb ${RAYFLOCK_VRAM_RESERVE_MB} --idle-only=false
 
 # Give rayflock worker time to gracefully reap Blender process groups (-pgid)
 Restart=on-failure

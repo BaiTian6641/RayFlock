@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { api } from '../lib/api';
+import { api, errorMessage } from '../lib/api';
 import { synthesizeDemoRFVFFrame } from '../lib/demoData';
 import { parseRFVFFrame } from '../lib/rfvf';
 import type {
@@ -22,6 +22,31 @@ interface JobsViewProps {
   jobs: Job[];
   demoMode: boolean;
   onRefresh: () => Promise<void>;
+}
+
+function JobPreview({ jobId, name }: { jobId: string; name: string }) {
+  const [url, setUrl] = useState<string>();
+  const [error, setError] = useState<string>();
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let objectUrl: string | undefined;
+    void api.fetchArtifact(jobId, name, controller.signal).then((blob) => {
+      if (controller.signal.aborted) return;
+      objectUrl = URL.createObjectURL(blob);
+      setUrl(objectUrl);
+    }).catch((err) => {
+      if (!controller.signal.aborted) setError(errorMessage(err));
+    });
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [jobId, name]);
+
+  if (error) return <div className="api-error" role="alert">{error}</div>;
+  if (!url) return <span>Loading preview…</span>;
+  return <img src={url} alt="Progressive preview" onError={() => setError('Cannot decode preview image')} />;
 }
 
 function jobStateBadge(state: JobState): string {
@@ -57,7 +82,8 @@ export const JobsView: React.FC<JobsViewProps> = ({ jobs, demoMode, onRefresh })
   const [selectedJobId, setSelectedJobId] = useState<string | null>(() => jobs[0]?.job_id ?? null);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [artifacts, setArtifacts] = useState<Artifact[]>([]);
-  const [previewImgFailed, setPreviewImgFailed] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [submitMode, setSubmitMode] = useState<'single' | 'renderset'>('single');
@@ -72,7 +98,7 @@ export const JobsView: React.FC<JobsViewProps> = ({ jobs, demoMode, onRefresh })
   const [formFinalizer, setFormFinalizer] = useState<FinalizerProfile>('REPLAY_VERIFIED');
   const [formPriority, setFormPriority] = useState(70);
   const [formBlenderVersion, setFormBlenderVersion] = useState('5.3.1');
-  const [formManifestHash, setFormManifestHash] = useState(DEFAULT_MANIFEST_HASH);
+  const [formManifestHash, setFormManifestHash] = useState(demoMode ? DEFAULT_MANIFEST_HASH : '');
   const [formScene, setFormScene] = useState('Studio_Main');
   const [formCamera, setFormCamera] = useState('Cam_Hero_85mm');
   const [formViewLayer, setFormViewLayer] = useState('Beauty');
@@ -127,12 +153,12 @@ export const JobsView: React.FC<JobsViewProps> = ({ jobs, demoMode, onRefresh })
   );
 
   useEffect(() => {
+    setDetailError(null);
     if (!selectedJob) {
       setTasks([]);
       setArtifacts([]);
       return;
     }
-    setPreviewImgFailed(false);
     let cancelled = false;
     void api
       .getJob(selectedJob.job_id)
@@ -142,8 +168,9 @@ export const JobsView: React.FC<JobsViewProps> = ({ jobs, demoMode, onRefresh })
           setArtifacts(res.data.artifacts);
         }
       })
-      .catch(() => {
+      .catch((err) => {
         if (!cancelled) {
+          setDetailError(errorMessage(err));
           setTasks([]);
           setArtifacts([]);
         }
@@ -153,11 +180,9 @@ export const JobsView: React.FC<JobsViewProps> = ({ jobs, demoMode, onRefresh })
     };
   }, [selectedJob?.job_id, selectedJob?.updated_at]);
 
-  // Draw synthetic Cycles progressive preview onto fallback canvas in offline demo mode
   useEffect(() => {
     const canvas = previewCanvasRef.current;
-    if (!canvas || !selectedJob) return;
-    if (!demoMode && selectedJob.latest_preview_artifact && !previewImgFailed) return;
+    if (!demoMode || !canvas || !selectedJob) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
@@ -183,7 +208,7 @@ export const JobsView: React.FC<JobsViewProps> = ({ jobs, demoMode, onRefresh })
     const frame = parseRFVFFrame(rawBuf);
     const imgData = new ImageData(new Uint8ClampedArray(frame.payload), w, h);
     ctx.putImageData(imgData, 0, 0);
-  }, [selectedJob, demoMode, previewImgFailed]);
+  }, [selectedJob, demoMode]);
 
   const kpis = useMemo(() => {
     const running = jobs.filter((j) => j.state === 'RUNNING').length;
@@ -196,10 +221,13 @@ export const JobsView: React.FC<JobsViewProps> = ({ jobs, demoMode, onRefresh })
   const runJobAction = async (fn: () => Promise<unknown>, message: string) => {
     setActionBusy(true);
     setNotice(null);
+    setActionError(null);
     try {
       await fn();
       await onRefresh();
       setNotice(message);
+    } catch (err) {
+      setActionError(errorMessage(err));
     } finally {
       setActionBusy(false);
     }
@@ -240,6 +268,8 @@ export const JobsView: React.FC<JobsViewProps> = ({ jobs, demoMode, onRefresh })
     };
 
     setActionBusy(true);
+    setNotice(null);
+    setActionError(null);
     try {
       if (submitMode === 'single') {
         const res = await api.createJob(baseJob);
@@ -257,6 +287,8 @@ export const JobsView: React.FC<JobsViewProps> = ({ jobs, demoMode, onRefresh })
       }
       await onRefresh();
       setDrawerOpen(false);
+    } catch (err) {
+      setActionError(errorMessage(err));
     } finally {
       setActionBusy(false);
     }
@@ -317,6 +349,7 @@ export const JobsView: React.FC<JobsViewProps> = ({ jobs, demoMode, onRefresh })
             type="button"
             className="btn btn-primary"
             onClick={() => {
+              setActionError(null);
               setSubmitMode('single');
               setDrawerOpen(true);
             }}
@@ -327,6 +360,8 @@ export const JobsView: React.FC<JobsViewProps> = ({ jobs, demoMode, onRefresh })
         </div>
       </div>
 
+      {detailError && <div className="api-error" role="alert">{detailError}</div>}
+      {!drawerOpen && actionError && <div className="api-error" role="alert">{actionError}</div>}
       <div className="jobs-layout">
         {/* Left: Priority Queue List */}
         <div className="job-row-list">
@@ -373,10 +408,10 @@ export const JobsView: React.FC<JobsViewProps> = ({ jobs, demoMode, onRefresh })
                   <span className="badge badge-cyan mono">{job.engine}</span>
                   <span className="badge badge-slate mono">{job.fidelity_tier}</span>
                   <span className="badge badge-slate mono">{job.finalizer_profile}</span>
-                  {job.degrade_notes.length > 0 && (
+                  {job.degrade_notes?.length > 0 && (
                     <span className="badge badge-yellow">
                       <AlertIcon size={11} />
-                      {job.degrade_notes.length} Pre-Flight
+                      {job.degrade_notes?.length} Pre-Flight
                     </span>
                   )}
                 </div>
@@ -482,14 +517,16 @@ export const JobsView: React.FC<JobsViewProps> = ({ jobs, demoMode, onRefresh })
             <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               {/* Progressive Preview */}
               <div className="preview-frame">
-                {!demoMode && selectedJob.latest_preview_artifact && !previewImgFailed ? (
-                  <img
-                    src={api.getArtifactUrl(selectedJob.job_id, selectedJob.latest_preview_artifact)}
-                    alt={`Progressive preview for ${selectedJob.name}`}
-                    onError={() => setPreviewImgFailed(true)}
+                {demoMode ? (
+                  <canvas ref={previewCanvasRef} />
+                ) : selectedJob.latest_preview_artifact ? (
+                  <JobPreview
+                    key={JSON.stringify([selectedJob.job_id, selectedJob.latest_preview_artifact, selectedJob.updated_at])}
+                    jobId={selectedJob.job_id}
+                    name={selectedJob.latest_preview_artifact}
                   />
                 ) : (
-                  <canvas ref={previewCanvasRef} />
+                  <span>No preview available</span>
                 )}
                 <div className="viewport-hud-top-left">
                   <span className="hud-pill">
@@ -506,7 +543,7 @@ export const JobsView: React.FC<JobsViewProps> = ({ jobs, demoMode, onRefresh })
               </div>
 
               {/* Pre-Flight Degradation Notices */}
-              {selectedJob.degrade_notes.length > 0 && (
+              {selectedJob.degrade_notes?.length > 0 && (
                 <div className="degrade-box">
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 650 }}>
                     <AlertIcon size={14} />
@@ -623,7 +660,7 @@ export const JobsView: React.FC<JobsViewProps> = ({ jobs, demoMode, onRefresh })
                         <button
                           type="button"
                           className="btn btn-sm"
-                          onClick={() => void api.downloadArtifact(selectedJob.job_id, art.name)}
+                          onClick={() => void runJobAction(() => api.downloadArtifact(selectedJob.job_id, art.name), 'Artifact downloaded')}
                         >
                           <DownloadIcon size={12} />
                           Download
@@ -673,6 +710,7 @@ export const JobsView: React.FC<JobsViewProps> = ({ jobs, demoMode, onRefresh })
               onSubmit={(e) => void handleSubmitForm(e)}
               style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}
             >
+              {actionError && <div className="api-error" role="alert">{actionError}</div>}
               <div className="drawer-body">
                 <label className="field-label">
                   {submitMode === 'single' ? 'Job Name' : 'Render Set Name'}
@@ -768,6 +806,7 @@ export const JobsView: React.FC<JobsViewProps> = ({ jobs, demoMode, onRefresh })
                     type="text"
                     className="input mono"
                     required
+                    pattern="[a-f0-9]{64}"
                     minLength={64}
                     maxLength={64}
                     value={formManifestHash}

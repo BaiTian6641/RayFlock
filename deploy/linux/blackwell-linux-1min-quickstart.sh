@@ -21,7 +21,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 PROBE_SCRIPT="${REPO_ROOT}/scripts/m0/blackwell_probe.py"
 
-MANAGER_URL=""
+MANAGER_URL="${RAYFLOCK_MANAGER:-}"
 PIN=""
 JOIN_TOKEN=""
 BLENDER_BIN=""
@@ -270,11 +270,21 @@ if [[ "${MODE}" == "docker" ]]; then
     fail "docker not found in PATH."
     exit 1
   fi
-  if [[ -n "${PIN}" ]]; then
-    warn "Docker mode recommends --join-token (rf_join_...) passed via RAYFLOCK_JOIN_TOKEN."
+  if [[ -z "${MANAGER_URL}" ]]; then
+    fail "Docker bridge mode requires --manager."
+    exit 1
+  fi
+  if [[ "${EUID}" -eq 0 ]]; then
+    install -d -m 0700 -o 10001 -g 10001 "${DATA_DIR}" "${OPTIX_CACHE_DIR}"
+  fi
+  if [[ ! -d "${DATA_DIR}" || ! -d "${OPTIX_CACHE_DIR}" ]]; then
+    fail "Create the worker and OptiX directories for UID 10001 before starting Docker."
+    exit 1
   fi
   echo "  Launching Docker NVIDIA worker via deploy/linux/docker-compose.yml..."
-  RAYFLOCK_MANAGER_URL="${MANAGER_URL:-https://127.0.0.1:8443}" \
+  RAYFLOCK_MANAGER="${MANAGER_URL}" \
+  RAYFLOCK_WORKER_HOSTNAME="$(hostname -s)" \
+  RAYFLOCK_PIN="${PIN}" \
   RAYFLOCK_JOIN_TOKEN="${JOIN_TOKEN}" \
   RAYFLOCK_OPTIX_CACHE_HOST="${OPTIX_CACHE_DIR}" \
   RAYFLOCK_WORKER_DATA_HOST="${DATA_DIR}" \
@@ -297,8 +307,18 @@ else
   fi
   ok "Using rayflock binary: ${RAYFLOCK_BIN}"
 
+  TOKEN_FILE="${DATA_DIR}/worker.token"
+  SCRIPTS_DIR="${RAYFLOCK_BLENDER_SCRIPTS:-${REPO_ROOT}/blender}"
+  if [[ ! -f "${SCRIPTS_DIR}/runtime/probe_node.py" ]]; then
+    fail "Extract the GPL runtime and set RAYFLOCK_BLENDER_SCRIPTS to its blender directory."
+    exit 1
+  fi
+  if [[ "${MODE}" == "systemd" && "${EUID}" -ne 0 ]]; then
+    fail "--mode systemd requires root privileges (re-run with sudo)."
+    exit 1
+  fi
   if [[ -n "${PIN}" || -n "${JOIN_TOKEN}" ]]; then
-    JOIN_ARGS=("worker" "join" "--data-dir" "${DATA_DIR}")
+    JOIN_ARGS=("worker" "join" "--data-dir" "${DATA_DIR}" "--token-file" "${TOKEN_FILE}")
     [[ -n "${MANAGER_URL}" ]] && JOIN_ARGS+=("--manager" "${MANAGER_URL}")
     [[ -n "${PIN}" ]]         && JOIN_ARGS+=("--pin" "${PIN}")
     [[ -n "${JOIN_TOKEN}" ]]  && JOIN_ARGS+=("--join-token" "${JOIN_TOKEN}")
@@ -308,22 +328,36 @@ else
   fi
 
   if [[ "${MODE}" == "systemd" ]]; then
-    if [[ "${EUID}" -ne 0 ]]; then
-      fail "--mode systemd requires root privileges (re-run with sudo)."
+    if [[ ! -s "${TOKEN_FILE}" ]]; then
+      fail "Supply --pin or --join-token to enroll the service."
       exit 1
     fi
     id -u rayflock >/dev/null 2>&1 || useradd --system --home-dir /var/lib/rayflock --shell /usr/sbin/nologin -G video,render rayflock
-    install -m 0755 "${RAYFLOCK_BIN}" /usr/local/bin/rayflock
-    install -d -m 0750 -o rayflock -g rayflock /var/lib/rayflock/worker /var/cache/rayflock/optix /etc/rayflock
+    if [[ ! "${RAYFLOCK_BIN}" -ef /usr/local/bin/rayflock ]]; then
+      install -m 0755 "${RAYFLOCK_BIN}" /usr/local/bin/rayflock
+    fi
+    install -d -m 0755 /opt/rayflock/blender
+    if [[ ! "${SCRIPTS_DIR}" -ef /opt/rayflock/blender ]]; then
+      for item in LICENSE adapters runtime live_session finalizer asset_tracer; do
+        cp -R "${SCRIPTS_DIR}/${item}" /opt/rayflock/blender/
+      done
+    fi
+    install -d -m 0750 -o rayflock -g rayflock "${DATA_DIR}" "${OPTIX_CACHE_DIR}"
+    install -d -m 0755 /etc/rayflock
     cat > /etc/rayflock/worker.env <<EOF
+RAYFLOCK_DATA_DIR=${DATA_DIR}
+RAYFLOCK_BLENDER_SCRIPTS=/opt/rayflock/blender
 RAYFLOCK_BLENDER_BIN=${BLENDER_BIN}
 RAYFLOCK_VRAM_RESERVE_MB=${VRAM_RESERVE_MB}
 OPTIX_CACHE_PATH=${OPTIX_CACHE_DIR}
 EOF
     if [[ -n "${MANAGER_URL}" ]]; then
-      echo "RAYFLOCK_MANAGER_URL=${MANAGER_URL}" >> /etc/rayflock/worker.env
+      echo "RAYFLOCK_MANAGER=${MANAGER_URL}" >> /etc/rayflock/worker.env
     fi
-    chown -R rayflock:rayflock /var/lib/rayflock /var/cache/rayflock
+    chown rayflock:rayflock "${TOKEN_FILE}"
+    for file in "${TOKEN_FILE}.json" "${DATA_DIR}"/known_managers.json{,.lock}; do
+      if [[ -f "${file}" ]]; then chown rayflock:rayflock "${file}"; fi
+    done
     cp "${SCRIPT_DIR}/rayflock-worker.service" /etc/systemd/system/rayflock-worker.service
     systemctl daemon-reload
     systemctl enable --now rayflock-worker.service
@@ -331,7 +365,7 @@ EOF
     echo "  Inspect logs: journalctl -u rayflock-worker.service -f"
   else
     step "Step 6/6 — Starting RayFlock Worker in foreground (Ctrl+C to stop)"
-    WORKER_ARGS=("worker" "--data-dir" "${DATA_DIR}" "--blender" "${BLENDER_BIN}" "--vram-reserve-mb" "${VRAM_RESERVE_MB}")
+    WORKER_ARGS=("worker" "--data-dir" "${DATA_DIR}" "--token-file" "${TOKEN_FILE}" "--blender-scripts-dir" "${SCRIPTS_DIR}" "--blender" "${BLENDER_BIN}" "--vram-reserve-mb" "${VRAM_RESERVE_MB}")
     [[ -n "${MANAGER_URL}" ]] && WORKER_ARGS+=("--manager" "${MANAGER_URL}")
     exec "${RAYFLOCK_BIN}" "${WORKER_ARGS[@]}"
   fi

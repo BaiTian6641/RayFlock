@@ -4,14 +4,17 @@
 # Prerequisites on Linux host:
 #   - NVIDIA R580+ driver (for Blender 5.3.1 CUDA 13 on Blackwell RTX PRO 4000 SFF)
 #   - nvidia-container-toolkit configured (`nvidia-ctk runtime configure --runtime=docker`)
-#   - Host OptiX cache directory created: `sudo install -d -o 10001 -g 10001 /var/cache/rayflock/optix`
+#   - Create bind mounts: sudo install -d -m 0700 -o 10001 -g 10001 /var/cache/rayflock/optix /var/lib/rayflock/{worker,manager}
 #
 # Start GPU Worker only (connect to existing Manager):
-#   RAYFLOCK_MANAGER_URL=https://192.168.8.10:8443 RAYFLOCK_JOIN_TOKEN=rf_join_xxx \
+#   RAYFLOCK_MANAGER=https://192.168.8.10:8443 RAYFLOCK_JOIN_TOKEN=rf_join_xxx \
 #     docker compose -f deploy/linux/docker-compose.yml up -d
 #
-# Start both Manager + NVIDIA Worker on the same host:
-#   docker compose -f deploy/linux/docker-compose.yml --profile manager up -d
+# Remove the one-time credential from the environment after enrollment.
+# For a local Manager, build the image first, start the Manager alone, then use its PIN:
+#   docker compose -f deploy/linux/docker-compose.yml build rayflock-worker-nvidia
+#   docker compose -f deploy/linux/docker-compose.yml --profile manager up -d rayflock-manager
+#   RAYFLOCK_PIN=482910 docker compose -f deploy/linux/docker-compose.yml up -d rayflock-worker-nvidia
 
 services:
   rayflock-worker-nvidia:
@@ -23,6 +26,20 @@ services:
         BLENDER_SERIES: "${BLENDER_SERIES:-5.3}"
     image: rayflock-worker-nvidia:latest
     container_name: rayflock-worker-nvidia
+    hostname: "${RAYFLOCK_WORKER_HOSTNAME:-${HOSTNAME:-rayflock-worker}}"
+    command:
+      - worker
+      - --data-dir
+      - /var/lib/rayflock/worker
+      - --token-file
+      - /var/lib/rayflock/worker/worker.token
+      - --blender
+      - /opt/blender/blender
+      - --blender-scripts-dir
+      - /opt/rayflock/blender
+      - --idle-only=false
+      - --vram-reserve-mb
+      - "${RAYFLOCK_VRAM_RESERVE_MB:-1024}"
     restart: unless-stopped
 
     # Shared memory for tmpfs live-session EXR readback & OpenImageIO merge buffers
@@ -36,9 +53,9 @@ services:
       NVIDIA_DRIVER_CAPABILITIES: "compute,utility,graphics"
       VK_LOADER_DRIVERS_DISABLE: "*lavapipe*,*lvp*,*swrast*"
       OPTIX_CACHE_PATH: "/var/cache/rayflock/optix"
-      RAYFLOCK_MANAGER_URL: "${RAYFLOCK_MANAGER_URL:-https://127.0.0.1:8443}"
+      RAYFLOCK_MANAGER: "${RAYFLOCK_MANAGER:-https://rayflock-manager:8443}"
       RAYFLOCK_JOIN_TOKEN: "${RAYFLOCK_JOIN_TOKEN:-}"
-      RAYFLOCK_VRAM_RESERVE_MB: "${RAYFLOCK_VRAM_RESERVE_MB:-1024}"
+      RAYFLOCK_PIN: "${RAYFLOCK_PIN:-}"
 
     volumes:
       # Host-persisted OptiX PTX JIT cache (prevents repeat 10-min Blackwell cold compiles)
@@ -75,14 +92,9 @@ services:
       - "0.0.0.0:8443"
       - "--data-dir"
       - "/var/lib/rayflock/manager"
-      - "--cas-dir"
-      - "/var/cache/rayflock/cas"
     ports:
       - "8443:8443"
     volumes:
       - type: bind
         source: "${RAYFLOCK_MANAGER_DATA_HOST:-/var/lib/rayflock/manager}"
         target: "/var/lib/rayflock/manager"
-      - type: bind
-        source: "${RAYFLOCK_CAS_HOST:-/var/cache/rayflock/cas}"
-        target: "/var/cache/rayflock/cas"

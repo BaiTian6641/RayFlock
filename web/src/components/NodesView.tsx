@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import React, { useMemo, useState } from 'react';
+import { errorMessage } from '../lib/api';
 import { countActiveHours, normalizeScheduleGrid } from '../lib/schedule';
 import type { WorkerPolicy, WorkerRecord, WorkerStatus } from '../lib/types';
 import { AlertIcon, CalendarIcon, PauseIcon, PlayIcon } from './Icons';
@@ -56,6 +57,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
   onUpdatePolicy,
   onJumpToSession,
 }) => {
+  const [actionError, setActionError] = useState<string | null>(null);
   const [filterStatus, setFilterStatus] = useState<'all' | WorkerStatus>('all');
   const [search, setSearch] = useState('');
   const [editingWorkerId, setEditingWorkerId] = useState<string | null>(null);
@@ -108,9 +110,12 @@ export const NodesView: React.FC<NodesViewProps> = ({
   const applyQuickPolicy = async (workerId: string, policy: WorkerPolicy, label: string) => {
     setBusyWorkerId(workerId);
     setFeedback(null);
+    setActionError(null);
     try {
       await onUpdatePolicy(workerId, policy);
       setFeedback(`Updated ${workerId}: ${label}`);
+    } catch (err) {
+      setActionError(errorMessage(err));
     } finally {
       setBusyWorkerId(null);
     }
@@ -118,6 +123,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
 
   return (
     <>
+      {actionError && <div role="alert" className="api-error">{actionError}</div>}
       <div className="kpi-grid">
         <div className="kpi-card">
           <div className="kpi-label">Ready Workers</div>

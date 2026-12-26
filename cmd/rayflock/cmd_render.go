@@ -79,7 +79,7 @@ func newRenderCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			hc, err := buildHTTPClient(conn.CACertPath, tlsFP, conn.InsecureTLS, 5*time.Minute)
+			hc, err := conn.httpClient(baseURL, tlsFP, 5*time.Minute)
 			if err != nil {
 				return err
 			}
@@ -322,7 +322,7 @@ func newLiveCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			hc, err := buildHTTPClient(conn.CACertPath, tlsFP, conn.InsecureTLS, 60*time.Second)
+			hc, err := conn.httpClient(baseURL, tlsFP, 60*time.Second)
 			if err != nil {
 				return err
 			}
@@ -618,10 +618,54 @@ func buildLiveDiff(
 }
 
 type localBlobUpload struct {
-	virtualPath string
-	localPath   string
-	sha256      string
-	size        int64
+	root      *os.Root
+	localPath string
+	sha256    string
+	size      int64
+}
+
+func (b localBlobUpload) open() (*os.File, error) {
+	if b.root != nil {
+		return b.root.Open(b.localPath)
+	}
+	return os.Open(b.localPath)
+}
+
+// ValidateManifest has already checked the digest syntax and virtual paths.
+// Keep both verification and upload confined to the selected staging root.
+func resolveManifestBlob(root *os.Root, entry protocol.ManifestEntry) (localBlobUpload, error) {
+	sha := entry.SHA256
+	for _, path := range []string{
+		filepath.Join("blobs", sha[:2], sha),
+		filepath.Join("blobs", sha[:2], sha[2:4], sha),
+		filepath.FromSlash(entry.VirtualPath),
+	} {
+		st, err := root.Stat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return localBlobUpload{}, err
+		}
+		if !st.Mode().IsRegular() {
+			return localBlobUpload{}, fmt.Errorf("%q is not a regular file", path)
+		}
+		blob := localBlobUpload{root: root, localPath: path, sha256: sha, size: entry.SizeBytes}
+		f, err := blob.open()
+		if err != nil {
+			return localBlobUpload{}, err
+		}
+		got, size, err := hashFile(f)
+		_ = f.Close()
+		if err != nil {
+			return localBlobUpload{}, err
+		}
+		if got != sha || size != entry.SizeBytes {
+			return localBlobUpload{}, fmt.Errorf("SHA-256 or size mismatch for %q: got %s (%d bytes), expected %s (%d bytes)", path, got, size, sha, entry.SizeBytes)
+		}
+		return blob, nil
+	}
+	return localBlobUpload{}, fmt.Errorf("missing blob %s under %q", sha, root.Name())
 }
 
 func prepareAndUploadCAS(
@@ -660,16 +704,17 @@ func prepareAndUploadCAS(
 		if baseDir == "" {
 			baseDir = filepath.Dir(inputPath)
 		}
+		root, err := os.OpenRoot(baseDir)
+		if err != nil {
+			return protocol.Manifest{}, "", nil, 0, err
+		}
+		defer func() { _ = root.Close() }()
 		for _, e := range manifest.Entries {
-			cand := filepath.Join(baseDir, filepath.FromSlash(e.VirtualPath))
-			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
-				localBySHA[e.SHA256] = localBlobUpload{
-					virtualPath: e.VirtualPath,
-					localPath:   cand,
-					sha256:      e.SHA256,
-					size:        st.Size(),
-				}
+			blob, err := resolveManifestBlob(root, e)
+			if err != nil {
+				return protocol.Manifest{}, "", nil, 0, fmt.Errorf("manifest entry %q: %w", e.VirtualPath, err)
 			}
+			localBySHA[e.SHA256] = blob
 		}
 	} else {
 		// Single .blend file + optional --asset virtual=local extras.
@@ -695,10 +740,9 @@ func prepareAndUploadCAS(
 			},
 		}
 		localBySHA[mainSHA] = localBlobUpload{
-			virtualPath: mainVirtual,
-			localPath:   inputPath,
-			sha256:      mainSHA,
-			size:        mainSize,
+			localPath: inputPath,
+			sha256:    mainSHA,
+			size:      mainSize,
 		}
 
 		for _, spec := range extraAssets {
@@ -722,10 +766,9 @@ func prepareAndUploadCAS(
 				Category:    "cache",
 			})
 			localBySHA[sha] = localBlobUpload{
-				virtualPath: vpath,
-				localPath:   lpath,
-				sha256:      sha,
-				size:        sz,
+				localPath: lpath,
+				sha256:    sha,
+				size:      sz,
 			}
 		}
 
@@ -780,11 +823,11 @@ func prepareAndUploadCAS(
 			return protocol.Manifest{}, "", nil, 0, fmt.Errorf("missing CAS blob %s not available locally (pass --base-dir)", h)
 		}
 		if item.size > chunkThreshold {
-			if err := uploadFileChunkedZstd(ctx, hc, baseURL, token, item.localPath, item.sha256, item.size, chunkSize); err != nil {
+			if err := uploadFileChunkedZstd(ctx, hc, baseURL, token, item, chunkSize); err != nil {
 				return protocol.Manifest{}, "", nil, 0, err
 			}
 		} else {
-			if err := uploadFileSingleZstd(ctx, hc, baseURL, token, item.localPath, item.sha256, item.size); err != nil {
+			if err := uploadFileSingleZstd(ctx, hc, baseURL, token, item); err != nil {
 				return protocol.Manifest{}, "", nil, 0, err
 			}
 		}
@@ -801,8 +844,9 @@ func prepareAndUploadCAS(
 	return manifest, manifestHash, allHashes, uploadedCount, nil
 }
 
-func uploadFileSingleZstd(ctx context.Context, hc *http.Client, baseURL, token, localPath, sha string, size int64) error {
-	f, err := os.Open(localPath)
+func uploadFileSingleZstd(ctx context.Context, hc *http.Client, baseURL, token string, blob localBlobUpload) error {
+	sha, size := blob.sha256, blob.size
+	f, err := blob.open()
 	if err != nil {
 		return err
 	}
@@ -888,7 +932,8 @@ func uploadBytesSingleZstd(ctx context.Context, hc *http.Client, baseURL, token 
 	return nil
 }
 
-func uploadFileChunkedZstd(ctx context.Context, hc *http.Client, baseURL, token, localPath, targetSHA string, totalSize, chunkSize int64) error {
+func uploadFileChunkedZstd(ctx context.Context, hc *http.Client, baseURL, token string, blob localBlobUpload, chunkSize int64) error {
+	targetSHA, totalSize := blob.sha256, blob.size
 	initReq := protocol.InitUploadRequest{
 		TargetSHA256: targetSHA,
 		TotalSize:    totalSize,
@@ -912,7 +957,7 @@ func uploadFileChunkedZstd(ctx context.Context, hc *http.Client, baseURL, token,
 		received[idx] = true
 	}
 
-	f, err := os.Open(localPath)
+	f, err := blob.open()
 	if err != nil {
 		return err
 	}
@@ -1126,6 +1171,10 @@ func sha256File(path string) (string, int64, error) {
 		return "", 0, err
 	}
 	defer func() { _ = f.Close() }()
+	return hashFile(f)
+}
+
+func hashFile(f *os.File) (string, int64, error) {
 	h := sha256.New()
 	n, err := io.Copy(h, f)
 	if err != nil {

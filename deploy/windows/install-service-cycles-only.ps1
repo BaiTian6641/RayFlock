@@ -4,6 +4,9 @@
     Installs an OPTIONAL Windows Session 0 Service for RayFlock Worker (Cycles-only).
 
 .DESCRIPTION
+    Install NSSM in an administrator-controlled directory and pass -NssmPath
+    or put nssm.exe on PATH. NSSM owns the Windows service lifecycle and starts
+    the console worker. Extract the GPL runtime into C:\Program Files\RayFlock.
     WARNING — SESSION 0 LIMITATION:
     Windows Session 0 isolates services from the interactive WDDM desktop graphics
     session. RayFlock automatically detects Session 0 (ProcessIdToSessionId == 0)
@@ -26,6 +29,9 @@ param(
     [string]$BinaryPath = "",
     [string]$ManagerUrl = "",
     [string]$JoinToken = "",
+    [string]$Pin = "",
+    [string]$NssmPath = "nssm.exe",
+    [string]$BlenderScriptsDir = "$env:ProgramFiles\RayFlock\blender",
     [string]$BlenderPath = "",
     [string]$DataDir = "$env:ProgramData\RayFlock\worker",
     [string]$OptixCachePath = "$env:ProgramData\RayFlock\optix_cache",
@@ -112,6 +118,17 @@ if (-not $resolvedBin) {
     throw "rayflock.exe not found. Pass -BinaryPath C:\Program Files\RayFlock\rayflock.exe."
 }
 
+$nssm = (Get-Command $NssmPath -CommandType Application -ErrorAction Stop).Source
+if (-not (Test-Path -LiteralPath (Join-Path $BlenderScriptsDir "runtime\probe_node.py"))) {
+    throw "Extract the GPL runtime and specify -BlenderScriptsDir."
+}
+$BlenderScriptsDir = (Resolve-Path -LiteralPath $BlenderScriptsDir).Path
+if ($Pin -and $JoinToken) { throw "Specify either -Pin or -JoinToken." }
+$existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+if ($existing -and $existing.Status -ne "Stopped") {
+    Stop-Service -Name $ServiceName -ErrorAction Stop
+}
+
 # Copy binary into Program Files if currently under a user profile path so LocalSystem can execute it reliably
 $installDir = Join-Path $env:ProgramFiles "RayFlock"
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
@@ -124,46 +141,42 @@ if ((Resolve-Path -LiteralPath $resolvedBin).Path -ne $serviceBin) {
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 New-Item -ItemType Directory -Force -Path $OptixCachePath | Out-Null
 
-# Persist Machine-level OPTIX_CACHE_PATH so Session 0 LocalSystem service reuses compiled OptiX kernels
-Write-Info "Setting Machine-scope OPTIX_CACHE_PATH=$OptixCachePath..."
-[Environment]::SetEnvironmentVariable("OPTIX_CACHE_PATH", $OptixCachePath, "Machine")
-$env:OPTIX_CACHE_PATH = $OptixCachePath
-
-if ($JoinToken) {
-    $joinArgs = @("worker", "join", "--data-dir", $DataDir, "--join-token", $JoinToken)
+# Restrict enrollment and TOFU state to administrators and the service identity.
+& icacls.exe $DataDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Could not protect the service data directory." }
+$tokenFile = Join-Path $DataDir "worker.token"
+if ($JoinToken -or $Pin) {
+    $joinArgs = @("worker", "join", "--data-dir", $DataDir, "--token-file", $tokenFile)
     if ($ManagerUrl) { $joinArgs += @("--manager", $ManagerUrl) }
-    Write-Info "Exchanging single-use join token..."
+    if ($Pin) { $joinArgs += @("--pin", $Pin) }
+    if ($JoinToken) { $joinArgs += @("--join-token", $JoinToken) }
     & $serviceBin @joinArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "rayflock worker join failed with exit code $LASTEXITCODE."
-    }
-    Write-Ok "Worker joined cluster; credentials persisted in $DataDir."
+    if ($LASTEXITCODE -ne 0) { throw "rayflock worker join failed." }
+}
+if (-not (Test-Path -LiteralPath $tokenFile -PathType Leaf)) {
+    throw "Enroll the worker using -Pin or -JoinToken."
 }
 
-# Build service command line
-$binCmd = "`"$serviceBin`" worker --service --cycles-only --data-dir `"$DataDir`" --vram-reserve-mb $VramReserveMB"
-if ($ManagerUrl)  { $binCmd += " --manager `"$ManagerUrl`"" }
-if ($BlenderPath) { $binCmd += " --blender `"$BlenderPath`"" }
-
-$existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-if ($null -ne $existing) {
-    Write-Info "Updating existing service '$ServiceName'..."
-    Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
-    & sc.exe config $ServiceName binPath= $binCmd start= auto | Out-Null
+# Only NSSM implements the Service Control Manager protocol. Store the quoted
+# argument string directly as REG_SZ to preserve spaces on Windows PowerShell 5.
+if ($existing) {
+    & sc.exe config $ServiceName binPath= ("`"$nssm`"") start= auto | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Cannot configure NSSM service wrapper." }
 } else {
-    Write-Info "Creating Windows Service '$ServiceName'..."
-    New-Service `
-        -Name $ServiceName `
-        -BinaryPathName $binCmd `
-        -DisplayName "RayFlock Render Worker (Session 0 — Cycles Only)" `
-        -Description "RayFlock distributed Blender worker running in Session 0 (EEVEE/Vulkan auto-masked; Cycles OptiX/CUDA/CPU only)." `
-        -StartupType Automatic | Out-Null
+    & $nssm install $ServiceName $serviceBin
+    if ($LASTEXITCODE -ne 0) { throw "NSSM installation failed." }
 }
 
-# Configure automatic restart on failure
-& sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/15000/restart/30000 | Out-Null
-
-Write-Info "Starting service '$ServiceName'..."
+$workerArgs = "worker --cycles-only --idle-only=false --data-dir `"$DataDir`" --token-file `"$tokenFile`" --blender-scripts-dir `"$BlenderScriptsDir`" --vram-reserve-mb $VramReserveMB"
+if ($ManagerUrl) { $workerArgs += " --manager `"$ManagerUrl`"" }
+if ($BlenderPath) { $workerArgs += " --blender `"$BlenderPath`"" }
+$params = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName\Parameters"
+if (-not (Test-Path $params)) { New-Item -Path $params | Out-Null }
+Set-ItemProperty -Path $params -Name Application -Value $serviceBin
+Set-ItemProperty -Path $params -Name AppDirectory -Value $DataDir
+Set-ItemProperty -Path $params -Name AppParameters -Value $workerArgs
+New-ItemProperty -Path $params -Name AppEnvironmentExtra -PropertyType MultiString `
+    -Value @("OPTIX_CACHE_PATH=$OptixCachePath") -Force | Out-Null
+Set-Service -Name $ServiceName -StartupType Automatic
 Start-Service -Name $ServiceName
-$svcState = (Get-Service -Name $ServiceName).Status
-Write-Ok "Service '$ServiceName' is $svcState (Cycles-only; Win11 EcoQoS auto-disabled + Job Object supervision active)."
+Write-Ok "NSSM started $ServiceName with the Cycles-only worker."
