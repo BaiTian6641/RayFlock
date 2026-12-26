@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: Apache-2.0
+"""RayFlock pure-Python stdlib client SDK (Apache-2.0, zero third-party deps)."""
+
+from .client import (
+    RayFlockAPIError,
+    RayFlockClient,
+    TLSVerificationError,
+    normalize_tls_fingerprint,
+    verify_cert_der_fingerprint,
+)
+from .rfvf import (
+    FRAME_CODEC_PNG_SDR8,
+    FRAME_CODEC_RGBA8_RAW,
+    FRAME_CODEC_RGBA16F_ZSTD,
+    FRAME_CODEC_WEBP_SDR8,
+    FRAME_FLAG_DENOISED,
+    FRAME_FLAG_DISPLAY_REFERRED,
+    FRAME_FLAG_FINAL,
+    FRAME_FLAG_HAS_ALPHA,
+    MAX_FRAME_PAYLOAD_BYTES,
+    RFVF_HEADER_SIZE,
+    RFVF_MAGIC,
+    RFVF_VERSION,
+    RFVFError,
+    RFVFFrame,
+    RFVFHeader,
+    RFVFRevisionGuard,
+    decode_rfvf,
+    encode_rfvf,
+    peek_rfvf_revision,
+)
+
+__all__ = [
+    "RayFlockClient",
+    "RayFlockAPIError",
+    "TLSVerificationError",
+    "normalize_tls_fingerprint",
+    "verify_cert_der_fingerprint",
+    "RFVF_MAGIC",
+    "RFVF_VERSION",
+    "RFVF_HEADER_SIZE",
+    "MAX_FRAME_PAYLOAD_BYTES",
+    "FRAME_CODEC_WEBP_SDR8",
+    "FRAME_CODEC_RGBA8_RAW",
+    "FRAME_CODEC_RGBA16F_ZSTD",
+    "FRAME_CODEC_PNG_SDR8",
+    "FRAME_FLAG_FINAL",
+    "FRAME_FLAG_DENOISED",
+    "FRAME_FLAG_HAS_ALPHA",
+    "FRAME_FLAG_DISPLAY_REFERRED",
+    "RFVFError",
+    "RFVFHeader",
+    "RFVFFrame",
+    "RFVFRevisionGuard",
+    "encode_rfvf",
+    "decode_rfvf",
+    "peek_rfvf_revision",
+]
