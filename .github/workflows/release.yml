@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: Apache-2.0
+name: RayFlock Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (e.g. v0.1.0-rc1)"
+        required: true
+        default: "v0.1.0-rc1"
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: Build 5-Platform Static Binaries & Blender Extension
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Determine release version
+        id: meta
+        run: |
+          VER="${{ inputs.version || github.ref_name }}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Verify license boundary
+        run: make license-check
+
+      - name: Build offline RayFlock Monitor SPA
+        working-directory: web
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm test
+          npm run build
+
+      - name: Cross-compile 5-platform static binaries (CGO_ENABLED=0)
+        run: |
+          mkdir -p dist
+          LDFLAGS="-s -w -X github.com/BaiTian6641/RayFlock/cmd/rayflock/version.Version=${{ steps.meta.outputs.version }} -X github.com/BaiTian6641/RayFlock/cmd/rayflock/version.Commit=${{ steps.meta.outputs.commit }} -X github.com/BaiTian6641/RayFlock/cmd/rayflock/version.BuildDate=${{ steps.meta.outputs.date }}"
+          for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            EXT=""
+            [ "$GOOS" = "windows" ] && EXT=".exe"
+            GOOS="$GOOS" GOARCH="$GOARCH" CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" -o "dist/rayflock_${GOOS}_${GOARCH}${EXT}" ./cmd/rayflock
+          done
+
+      - name: Package universal pure-Python RayFlock Blender Extension
+        run: |
+          python3 - <<'PY'
+          import os, zipfile
+          src = "blender/extension"
+          out = "dist/rayflock_blender_extension.zip"
+          exclude = {"tests", "__pycache__"}
+          with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for root, dirs, files in os.walk(src):
+                  dirs[:] = [d for d in sorted(dirs) if d not in exclude]
+                  for fn in sorted(files):
+                      if fn.endswith(".pyc"):
+                          continue
+                      full = os.path.join(root, fn)
+                      arc = os.path.relpath(full, src)
+                      zf.write(full, arc)
+          print("Built", out)
+          PY
+
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: sha256sum rayflock_* rayflock_blender_extension.zip > SHA256SUMS
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rayflock-release-${{ steps.meta.outputs.version }}
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') }}
+          generate_release_notes: true
+          files: dist/*

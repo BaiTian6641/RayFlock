@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: Apache-2.0
+name: RayFlock CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  license-and-sdk:
+    name: Dual-License Boundary & Python SDK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Verify GPL-3.0 bpy boundary
+        run: make license-check
+      - name: Validate deployment shell scripts
+        run: bash -n deploy/macos/*.sh deploy/linux/*.sh
+      - name: Run Apache-2.0 Python SDK unit tests
+        run: PYTHONPATH=sdk/python python3 -m unittest discover -s sdk/python/tests -v
+
+  web-monitor:
+    name: RayFlock Monitor SPA (TS + Vitest + Vite)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install, Typecheck, Test & Build SPA
+        working-directory: web
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm test
+          npm run build
+      - name: Upload built web/dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+  go-qa:
+    name: Go Race Tests, Chaos, Fuzz, Lint & VulnCheck
+    needs: [web-monitor]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Download built web/dist
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+      - name: Go race tests (incl. 64-goroutine SQLite WAL & Chaos C1-C6)
+        run: go test -race -count=1 ./...
+      - name: Pure zero-CGO unit tests
+        run: CGO_ENABLED=0 go test -count=1 ./...
+      - name: Go Fuzz smoke (5s per fuzzer)
+        run: |
+          go test -fuzz=FuzzSanitizeVirtualPath -fuzztime=5s ./internal/chaos/...
+          go test -fuzz=FuzzBinaryFrameDecode -fuzztime=5s ./internal/chaos/...
+          go test -fuzz=FuzzManifestValidate -fuzztime=5s ./internal/chaos/...
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: latest
+      - name: govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          "$(go env GOPATH)/bin/govulncheck" ./...
+      - name: Verify 5-platform CGO_ENABLED=0 cross-compilation
+        run: |
+          for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            EXT=""
+            [ "$GOOS" = "windows" ] && EXT=".exe"
+            echo "Building rayflock_${GOOS}_${GOARCH}${EXT}..."
+            GOOS="$GOOS" GOARCH="$GOARCH" CGO_ENABLED=0 go build -o "dist/rayflock_${GOOS}_${GOARCH}${EXT}" ./cmd/rayflock
+          done
