@@ -934,6 +934,13 @@ func workerCredential(ctx context.Context, hc *http.Client, baseURL, tlsFP, work
 
 type cyclesOnlyExecutor struct{ contracts.BlenderExecutor }
 
+func (e cyclesOnlyExecutor) MeasuredFreeVRAM() map[string]int64 {
+	if rep, ok := e.BlenderExecutor.(interface{ MeasuredFreeVRAM() map[string]int64 }); ok {
+		return rep.MeasuredFreeVRAM()
+	}
+	return nil
+}
+
 func (e cyclesOnlyExecutor) Probe(ctx context.Context) (protocol.NodeCapabilities, error) {
 	caps, err := e.BlenderExecutor.Probe(ctx)
 	caps.Verified.EEVEEVerified = false

@@ -20,9 +20,11 @@ import (
 
 	"github.com/BaiTian6641/RayFlock/internal/auth"
 	"github.com/BaiTian6641/RayFlock/internal/companion"
+	"github.com/BaiTian6641/RayFlock/internal/contracts"
 	"github.com/BaiTian6641/RayFlock/internal/manager"
 	"github.com/BaiTian6641/RayFlock/internal/protocol"
 	"github.com/BaiTian6641/RayFlock/internal/testutil"
+	"github.com/BaiTian6641/RayFlock/internal/worker"
 )
 
 func checkPrivateFile(t *testing.T, path string) []byte {
@@ -482,5 +484,47 @@ func TestTransferClientDeadlines(t *testing.T) {
 	cc := commitClient(control)
 	if cc.Timeout != 0 || cc.Transport.(*http.Transport).ResponseHeaderTimeout < 10*time.Minute {
 		t.Fatalf("commitClient limits too strict: timeout=%v header=%v", cc.Timeout, cc.Transport.(*http.Transport).ResponseHeaderTimeout)
+	}
+}
+
+type mixedGPUZeroFreeStub struct{ contracts.BlenderExecutor }
+
+func (mixedGPUZeroFreeStub) Probe(context.Context) (protocol.NodeCapabilities, error) {
+	return protocol.NodeCapabilities{
+		WorkerID:          "mixed",
+		AdmissionBudgetMB: 3000,
+		GPUDevices: []protocol.GPUDeviceInfo{
+			{UUID: "gpu-24g-full", Backend: "OPTIX", Vendor: "NVIDIA", Enabled: true, TotalVRAMMB: 24000, FreeVRAMMB: 0},
+			{UUID: "gpu-8g-free", Backend: "OPTIX", Vendor: "NVIDIA", Enabled: true, TotalVRAMMB: 8000, FreeVRAMMB: 3000},
+		},
+		Verified: protocol.VerifiedCapabilities{CyclesVerified: true, EEVEEVerified: true},
+	}, nil
+}
+
+func (mixedGPUZeroFreeStub) MeasuredFreeVRAM() map[string]int64 {
+	return map[string]int64{"gpu-24g-full": 0, "gpu-8g-free": 3000}
+}
+
+func TestCyclesOnlyForwardsMixedGPUZeroFreeVRAM(t *testing.T) {
+	wrapped := cyclesOnlyExecutor{mixedGPUZeroFreeStub{}}
+	measured := wrapped.MeasuredFreeVRAM()
+	if len(measured) != 2 || measured["gpu-24g-full"] != 0 || measured["gpu-8g-free"] != 3000 {
+		t.Fatalf("cyclesOnlyExecutor dropped MeasuredFreeVRAM: %+v", measured)
+	}
+	agent, err := worker.NewWorkerAgent(worker.WorkerAgentConfig{
+		WorkerID:   "mixed",
+		ManagerURL: "http://127.0.0.1:1",
+		CacheDir:   t.TempDir(),
+		Executor:   wrapped,
+		Policy:     worker.NewLocalPolicyEngine(worker.OwnerPolicyConfig{VRAMReservedUserMB: 2000}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_ = agent.Run(ctx)
+	if got := agent.Capabilities().AdmissionBudgetMB; got != 3000 {
+		t.Fatalf("mixed-GPU AdmissionBudgetMB = %d, want 3000 (full 24GB GPU must not report 22000)", got)
 	}
 }
