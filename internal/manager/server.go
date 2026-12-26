@@ -166,6 +166,12 @@ func (wc *workerConn) getActiveSession() string {
 	return wc.activeSession
 }
 
+func (wc *workerConn) isLiveBusy() bool {
+	wc.mu.RLock()
+	defer wc.mu.RUnlock()
+	return wc.activeSession != "" || wc.pendingSession != "" || len(wc.drainingSessions) > 0
+}
+
 // Server is the RayFlock Manager control plane exposing REST, WebSockets,
 // self-signed ECDSA P-256 TLS, mDNS advertisement, background maintenance loops,
 // and the embedded zero-CDN RayFlock Monitor SPA.
@@ -198,8 +204,9 @@ type Server struct {
 	wg   sync.WaitGroup
 	wsWG sync.WaitGroup
 
-	adminKeysMu sync.Mutex
-	workerMu    sync.RWMutex
+	adminKeysMu   sync.Mutex
+	lastAdminKeys string
+	workerMu      sync.RWMutex
 	nextConnGen uint64
 	workers     map[string]*workerConn
 }
@@ -275,6 +282,7 @@ func NewServer(cfg Config) (*Server, error) {
 			scheduler.WithClock(cfg.Clock),
 			scheduler.WithInterval(cfg.SchedulerInterval),
 			scheduler.WithEvents(s.onSchedulerEvent),
+			scheduler.WithWorkerBusy(s.isWorkerLiveBusy),
 		)
 	}
 
@@ -655,6 +663,9 @@ func (s *Server) runMaintenanceOnce(ctx context.Context) {
 			"reclaimed_bytes": reclaimed,
 		})
 	}
+
+	// 4. Push updated Admin Ed25519 trust set to connected workers when natural token expiry occurs.
+	s.refreshAdminKeysIfChanged(ctx)
 }
 
 func (s *Server) now() time.Time {
@@ -739,9 +750,9 @@ func (s *Server) registerWorkerConn(ctx context.Context, rec protocol.WorkerReco
 
 func (s *Server) unregisterWorkerConn(workerID string, connGen uint64) bool {
 	s.workerMu.Lock()
-	defer s.workerMu.Unlock()
 	wc := s.workers[workerID]
 	if wc == nil || wc.connGen != connGen {
+		s.workerMu.Unlock()
 		return false
 	}
 	delete(s.workers, workerID)
@@ -752,7 +763,42 @@ func (s *Server) unregisterWorkerConn(workerID string, connGen uint64) bool {
 	} else {
 		s.scheduler.OnWorkerDisconnected(ctx, workerID)
 	}
+	s.workerMu.Unlock()
+
+	// Release orphaned live sessions owned by the disconnected worker outside workerMu
+	// so viewers receive a terminal closed event and lease renewals cannot retain dead reservations.
+	s.closeWorkerSessionsOnDisconnect(ctx, workerID)
 	return true
+}
+
+func (s *Server) closeWorkerSessionsOnDisconnect(ctx context.Context, workerID string) {
+	if s.sessions == nil || workerID == "" {
+		return
+	}
+	active, err := s.store.ListActiveSessions(ctx)
+	if err != nil {
+		return
+	}
+	for _, sess := range active {
+		if sess.AssignedWorkerID != workerID {
+			continue
+		}
+		if cerr := s.sessions.CloseSession(ctx, sess.SessionID, "assigned worker disconnected"); cerr != nil {
+			s.logger.Warn("close session on worker disconnect", "worker_id", workerID, "session_id", sess.SessionID, "error", cerr)
+		} else {
+			s.recordAuditEvent(ctx, "session", sess.SessionID, "session_closed", map[string]any{
+				"worker_id": workerID,
+				"reason":    "assigned worker disconnected",
+			})
+		}
+	}
+}
+
+func (s *Server) isWorkerLiveBusy(workerID string) bool {
+	s.workerMu.RLock()
+	wc := s.workers[workerID]
+	s.workerMu.RUnlock()
+	return wc != nil && wc.isLiveBusy()
 }
 
 // RFVF carries no session ID. Recheck the authoritative assignment even for
@@ -797,6 +843,9 @@ func (s *Server) pushToWorker(workerID string, msg protocol.WorkerServerMsg) err
 		msg.Timestamp = s.now()
 	}
 
+	if msg.Type == "assign_task" && wc.isLiveBusy() {
+		return fmt.Errorf("%w: worker %s live session active or draining", protocol.ErrConflict, workerID)
+	}
 	if msg.Type == "start_session" || msg.Type == "session_resync" {
 		if msg.Session == nil || !s.workerOwnsSession(context.Background(), workerID, msg.Session.SessionID) {
 			return protocol.ErrForbidden
@@ -806,19 +855,56 @@ func (s *Server) pushToWorker(workerID string, msg protocol.WorkerServerMsg) err
 }
 
 // Serialize snapshot and delivery so a racing hello cannot undo a revocation.
-// A nil target refreshes every connected worker.
+// A nil target refreshes every connected worker; a non-nil target may be enqueued
+// directly before registerWorkerConn so hello_ack always precedes assign_task.
 func (s *Server) pushAdminKeys(ctx context.Context, target *workerConn) {
 	s.adminKeysMu.Lock()
 	defer s.adminKeysMu.Unlock()
-	msg := protocol.WorkerServerMsg{Type: "hello_ack", AdminPublicKeys: s.activeAdminPublicKeys(ctx), Timestamp: s.now()}
+	keys, expiries, sig := s.activeAdminKeysWithExpiry(ctx)
+	s.lastAdminKeys = sig
+	msg := protocol.WorkerServerMsg{
+		Type:             "hello_ack",
+		AdminPublicKeys:  keys,
+		AdminKeyExpiries: expiries,
+		Timestamp:        s.now(),
+	}
+	if target != nil {
+		if err := target.enqueue(msg); err != nil {
+			target.cancel()
+		}
+		return
+	}
 	s.workerMu.RLock()
 	defer s.workerMu.RUnlock()
 	for _, wc := range s.workers {
-		if target == nil || target == wc {
-			if err := wc.enqueue(msg); err != nil {
-				// Force a fresh hello rather than leave a stale trust set in use.
-				wc.cancel()
-			}
+		if err := wc.enqueue(msg); err != nil {
+			// Force a fresh hello rather than leave a stale trust set in use.
+			wc.cancel()
+		}
+	}
+}
+
+func (s *Server) refreshAdminKeysIfChanged(ctx context.Context) {
+	s.adminKeysMu.Lock()
+	keys, expiries, sig := s.activeAdminKeysWithExpiry(ctx)
+	if sig == s.lastAdminKeys {
+		s.adminKeysMu.Unlock()
+		return
+	}
+	s.lastAdminKeys = sig
+	msg := protocol.WorkerServerMsg{
+		Type:             "hello_ack",
+		AdminPublicKeys:  keys,
+		AdminKeyExpiries: expiries,
+		Timestamp:        s.now(),
+	}
+	s.adminKeysMu.Unlock()
+
+	s.workerMu.RLock()
+	defer s.workerMu.RUnlock()
+	for _, wc := range s.workers {
+		if err := wc.enqueue(msg); err != nil {
+			wc.cancel()
 		}
 	}
 }

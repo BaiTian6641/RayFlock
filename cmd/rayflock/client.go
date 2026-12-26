@@ -206,11 +206,31 @@ func transferClient(control *http.Client) *http.Client {
 	return &stream
 }
 
+// commitClient extends ResponseHeaderTimeout for server-side chunked CAS commit
+// verification and zstd recompression of multi-GB blobs while preserving TLS pins.
+func commitClient(control *http.Client) *http.Client {
+	c := transferClient(control)
+	if base, ok := c.Transport.(*http.Transport); ok {
+		tr := base.Clone()
+		if tr.ResponseHeaderTimeout < 10*time.Minute {
+			tr.ResponseHeaderTimeout = 10 * time.Minute
+		}
+		c.Transport = tr
+	}
+	return c
+}
+
 // Companion accepts one client for both JSON calls and streaming requests.
-// Keep the control client's total deadline off blob bodies and WS upgrades.
-type companionTransport struct{ control *http.Client }
+// Keep the control client's total deadline off blob bodies, chunk commits, and WS upgrades.
+type companionTransport struct {
+	control *http.Client
+	commit  http.RoundTripper
+}
 
 func (t companionTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if strings.Contains(req.URL.Path, "/cas/uploads/") {
+		return t.commit.RoundTrip(req)
+	}
 	if req.Method == http.MethodPut || req.Header.Get("Upgrade") != "" || strings.Contains(req.URL.Path, "/cas/blobs/") {
 		return t.control.Transport.RoundTrip(req)
 	}
@@ -219,7 +239,7 @@ func (t companionTransport) RoundTrip(req *http.Request) (*http.Response, error)
 
 func companionClient(control *http.Client) *http.Client {
 	stream := transferClient(control)
-	stream.Transport = companionTransport{control}
+	stream.Transport = companionTransport{control: control, commit: commitClient(control).Transport}
 	return stream
 }
 

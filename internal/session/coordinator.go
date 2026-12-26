@@ -251,11 +251,14 @@ func (c *Coordinator) CloseSession(ctx context.Context, id, reason string) error
 	if s.State == protocol.SessionClosed || s.State == protocol.SessionExpired {
 		return c.endStream(ctx, s, protocol.SessionEvent{Type: "closed", Rev: s.LatestRev, Message: reason})
 	}
+	// Signal stop_session BEFORE clearing the SQLite active_session_id so the
+	// Manager WS drain barrier is armed with zero gap before batch claims resume.
+	stopErr := c.send(s, "stop_session", nil)
 	s.State = protocol.SessionClosed
 	if err = c.store.UpdateSessionState(ctx, id, protocol.SessionPatch{State: &s.State}); err != nil {
-		return err
+		return errors.Join(stopErr, err)
 	}
-	return c.finish(ctx, s, reason)
+	return errors.Join(stopErr, c.endStream(ctx, s, protocol.SessionEvent{Type: "closed", Rev: s.LatestRev, Message: reason}))
 }
 
 func (c *Coordinator) finish(ctx context.Context, s protocol.WarmSession, reason string) error {

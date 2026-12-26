@@ -215,25 +215,54 @@ type createTokenResponse struct {
 	Record      protocol.AuthTokenRecord `json:"record"`
 }
 
-func (s *Server) activeAdminPublicKeys(ctx context.Context) [][]byte {
+func (s *Server) activeAdminKeysWithExpiry(ctx context.Context) ([][]byte, []int64, string) {
 	tokens, err := s.store.ListTokens(ctx)
 	if err != nil {
 		s.logger.Warn("list admin signing keys", "error", err)
-		return [][]byte{}
+		return [][]byte{}, []int64{}, ""
 	}
 	now := s.now()
-	keys := make([][]byte, 0)
-	seen := make(map[string]bool)
+	// Track the latest expiry per unique Ed25519 public key (0 = non-expiring).
+	type keyInfo struct {
+		key      []byte
+		expiryNS int64 // 0 means never expires
+	}
+	byKey := make(map[string]keyInfo)
+	order := make([]string, 0)
 	for _, t := range tokens {
 		key := t.PubKeyEd25519
 		if t.Role != protocol.RoleAdmin || t.RevokedAt != nil ||
 			(t.ExpiresAt != nil && !now.Before(*t.ExpiresAt)) ||
-			len(key) != ed25519.PublicKeySize || seen[string(key)] {
+			len(key) != ed25519.PublicKeySize {
 			continue
 		}
-		seen[string(key)] = true
-		keys = append(keys, key)
+		var exp int64
+		if t.ExpiresAt != nil {
+			exp = t.ExpiresAt.UTC().UnixNano()
+		}
+		k := string(key)
+		if prev, exists := byKey[k]; !exists {
+			order = append(order, k)
+			byKey[k] = keyInfo{key: key, expiryNS: exp}
+		} else if prev.expiryNS != 0 && (exp == 0 || exp > prev.expiryNS) {
+			prev.expiryNS = exp
+			byKey[k] = prev
+		}
 	}
+	keys := make([][]byte, 0, len(order))
+	expiries := make([]int64, 0, len(order))
+	var sig strings.Builder
+	for _, k := range order {
+		info := byKey[k]
+		keys = append(keys, info.key)
+		expiries = append(expiries, info.expiryNS)
+		_, _ = fmt.Fprintf(&sig, "%x:%d;", info.key, info.expiryNS)
+	}
+	return keys, expiries, sig.String()
+}
+
+func (s *Server) activeAdminPublicKeys(ctx context.Context) [][]byte {
+	keys, _, _ := s.activeAdminKeysWithExpiry(ctx)
 	return keys
 }
 
@@ -395,6 +424,7 @@ type nodeJoinRequest struct {
 
 type nodeJoinResponse struct {
 	AdminPublicKeys      [][]byte `json:"admin_public_keys,omitempty"`
+	AdminKeyExpiries     []int64  `json:"admin_key_expiries,omitempty"`
 	WorkerID             string   `json:"worker_id"`
 	WorkerToken          string   `json:"worker_token"`
 	Token                string   `json:"token"`
@@ -455,8 +485,10 @@ func (s *Server) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 		"hostname":  req.Hostname,
 	})
 
+	adminKeys, adminExpiries, _ := s.activeAdminKeysWithExpiry(r.Context())
 	writeJSON(w, http.StatusOK, nodeJoinResponse{
-		AdminPublicKeys:      s.activeAdminPublicKeys(r.Context()),
+		AdminPublicKeys:      adminKeys,
+		AdminKeyExpiries:     adminExpiries,
 		WorkerID:             workerID,
 		WorkerToken:          workerToken,
 		Token:                workerToken,
@@ -528,13 +560,15 @@ func (s *Server) handleUpdateNodePolicy(w http.ResponseWriter, r *http.Request) 
 		}
 		policy = patch.WorkerPolicy
 		switch policy.Status {
-		case "", protocol.WorkerReady, protocol.WorkerIdlePaused, protocol.WorkerDraining, protocol.WorkerOffline:
+		case "", protocol.WorkerReady, protocol.WorkerIdlePaused, protocol.WorkerDraining, protocol.WorkerDrained, protocol.WorkerOffline:
 		case "READY":
 			policy.Status = protocol.WorkerReady
 		case "PAUSED_BY_USER":
 			policy.Status = protocol.WorkerIdlePaused
 		case "DRAINING":
 			policy.Status = protocol.WorkerDraining
+		case "DRAINED":
+			policy.Status = protocol.WorkerDrained
 		case "OFFLINE":
 			policy.Status = protocol.WorkerOffline
 		default:

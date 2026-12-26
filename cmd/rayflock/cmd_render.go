@@ -1111,7 +1111,7 @@ func uploadFileChunkedZstd(ctx context.Context, hc *http.Client, baseURL, token 
 	}
 
 	commitPath := fmt.Sprintf("/api/v1/cas/uploads/%s/commit", url.PathEscape(upload.UploadID))
-	if _, _, err := doJSONRequest(ctx, hc, baseURL, token, http.MethodPost, commitPath, nil, nil); err != nil {
+	if _, _, err := doJSONRequest(ctx, commitClient(hc), baseURL, token, http.MethodPost, commitPath, nil, nil); err != nil {
 		return fmt.Errorf("commit chunked upload: %w", err)
 	}
 	return nil

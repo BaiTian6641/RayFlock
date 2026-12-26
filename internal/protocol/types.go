@@ -521,6 +521,7 @@ type SampleContribution struct {
 	SampleCount     int       `json:"sample_count"`
 	TaskID          string    `json:"task_id"`
 	LeaseGeneration int64     `json:"lease_generation"`
+	LeaseToken      string    `json:"lease_token,omitempty"`
 	WorkerID        string    `json:"worker_id"`
 	EXRBlobSHA256   string    `json:"exr_blob_sha256"`
 	Passes          []string  `json:"passes"`
@@ -774,9 +775,10 @@ type WorkerServerMsg struct {
 	Session         *WarmSession         `json:"session,omitempty"`
 	SessionCodec    string               `json:"session_codec,omitempty"`
 	Diff            *SessionDiff         `json:"diff,omitempty"`
-	Policy          *WorkerPolicy        `json:"policy,omitempty"`
-	AdminPublicKeys [][]byte             `json:"admin_public_keys,omitempty"`
-	Timestamp       time.Time            `json:"timestamp"`
+	Policy           *WorkerPolicy        `json:"policy,omitempty"`
+	AdminPublicKeys  [][]byte             `json:"admin_public_keys,omitempty"`
+	AdminKeyExpiries []int64              `json:"admin_key_expiries,omitempty"` // unix nano parallel to AdminPublicKeys; 0 = no expiry
+	Timestamp        time.Time            `json:"timestamp"`
 }
 
 type WorkerClientMsg struct {

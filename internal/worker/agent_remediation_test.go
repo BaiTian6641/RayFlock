@@ -577,43 +577,52 @@ func TestProvisioningQueueEventsAndCancel(t *testing.T) {
 }
 
 func TestRunDrainsTasksAndProvisioning(t *testing.T) {
-	f := newSceneFixture(t)
-	ex := &testExecutor{MockBlenderExecutor: NewMockBlenderExecutor(MockExecutorConfig{})}
-	started := make(chan string, 2)
-	release := make(chan struct{})
-	stopping := make(chan struct{}, 2)
-	block := func(ctx context.Context, dir string) {
-		started <- dir
-		<-ctx.Done()
-		stopping <- struct{}{}
-		<-release
-	}
-	ex.task = func(ctx context.Context, s protocol.TaskExecSpec) (protocol.TaskExecResult, error) {
-		block(ctx, s.SandboxDir)
-		return protocol.TaskExecResult{}, ctx.Err()
-	}
-	ex.warm = func(ctx context.Context, s protocol.WarmSessionStartSpec) (contracts.WarmSessionHandle, error) {
-		block(ctx, s.SandboxDir)
-		return nil, ctx.Err()
-	}
-	link := connectTestAgent(t, ex, f.serveBlob)
-	link.agent.handleServerMessage(t.Context(), protocol.WorkerServerMsg{Type: "start_session", Session: &protocol.WarmSession{SessionID: "live", ManifestHash: f.hash}})
-	link.agent.assignTask(t.Context(), protocol.Task{TaskID: "render"}, protocol.Job{ManifestHash: f.hash}, nil)
-	dirs := []string{awaitValue(t, started), awaitValue(t, started)}
-	link.cancel()
-	awaitValue(t, stopping)
-	awaitValue(t, stopping)
-	select {
-	case <-link.done:
-		t.Error("Run returned before shutdown finished")
-	default:
-	}
-	close(release)
-	awaitValue(t, link.done)
-	for _, dir := range dirs {
-		if _, err := os.Stat(dir); !os.IsNotExist(err) {
-			t.Errorf("sandbox not removed %s", dir)
-		}
+	for _, mode := range []string{"task", "provisioning"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newSceneFixture(t)
+			ex := &testExecutor{MockBlenderExecutor: NewMockBlenderExecutor(MockExecutorConfig{})}
+			started := make(chan string, 1)
+			release := make(chan struct{})
+			stopping := make(chan struct{}, 1)
+			block := func(ctx context.Context, dir string) {
+				started <- dir
+				<-ctx.Done()
+				stopping <- struct{}{}
+				<-release
+			}
+			ex.task = func(ctx context.Context, s protocol.TaskExecSpec) (protocol.TaskExecResult, error) {
+				block(ctx, s.SandboxDir)
+				return protocol.TaskExecResult{}, ctx.Err()
+			}
+			ex.warm = func(ctx context.Context, s protocol.WarmSessionStartSpec) (contracts.WarmSessionHandle, error) {
+				block(ctx, s.SandboxDir)
+				return nil, ctx.Err()
+			}
+			link := connectTestAgent(t, ex, f.serveBlob)
+			if mode == "provisioning" {
+				link.agent.handleServerMessage(t.Context(), protocol.WorkerServerMsg{Type: "start_session", Session: &protocol.WarmSession{SessionID: "live", ManifestHash: f.hash}})
+				// A batch task arriving while a live session is active must yield, never overlap on the GPU.
+				link.agent.assignTask(t.Context(), protocol.Task{TaskID: "blocked-batch"}, protocol.Job{ManifestHash: f.hash}, nil)
+				if failed := link.next(t, "task_failed"); failed.Failure == nil || failed.Failure.ErrorClass != protocol.ErrClassUserYield {
+					t.Fatalf("expected USER_YIELD for batch task during live session, got %+v", failed)
+				}
+			} else {
+				link.agent.assignTask(t.Context(), protocol.Task{TaskID: "render"}, protocol.Job{ManifestHash: f.hash}, nil)
+			}
+			dir := awaitValue(t, started)
+			link.cancel()
+			awaitValue(t, stopping)
+			select {
+			case <-link.done:
+				t.Error("Run returned before shutdown finished")
+			default:
+			}
+			close(release)
+			awaitValue(t, link.done)
+			if _, err := os.Stat(dir); !os.IsNotExist(err) {
+				t.Errorf("sandbox not removed %s", dir)
+			}
+		})
 	}
 }
 
@@ -705,4 +714,56 @@ func TestAdmissionTracksPolicyAndTelemetry(t *testing.T) {
 	reserve = 50000
 	a.applyPolicy(protocol.WorkerPolicy{VRAMReservedUserMB: &reserve})
 	check(0)
+
+	// Explicitly measured 0 MB free VRAM must yield 0 admission budget (not fall back to TotalVRAMMB).
+	a.caps.UnifiedMemory = false
+	reserve = 0
+	a.applyPolicy(protocol.WorkerPolicy{VRAMReservedUserMB: &reserve, EnabledGPUUUIDs: []string{"small"}})
+	check(3000)
+	a.telemetry = NewTelemetryCollector(TelemetryConfig{Runner: func(context.Context, string, ...string) ([]byte, error) {
+		return []byte("NVIDIA RTX, small, 580, 8000, 0, 70, 70, Active, Not Active, 0, 43, 12.0"), nil
+	}})
+	a.refreshTelemetry(t.Context())
+	check(0)
+}
+
+func TestAutoexecKeyExpiryAndLiveSessionBatchGuard(t *testing.T) {
+	pub, priv, err := auth.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	hash := strings.Repeat("a", 64)
+	sig := auth.SignAutoexecGrant(priv, hash)
+	job := protocol.Job{AllowAutoexec: true, ManifestHash: hash, AutoexecGrantSig: sig}
+	a := &WorkerAgent{
+		policy:    NewLocalPolicyEngine(OwnerPolicyConfig{AllowAutoexec: true}),
+		adminKeys: buildTrustedAdminKeys([]ed25519.PublicKey{pub}, []int64{now.Add(time.Minute).UnixNano()}),
+	}
+	a.cfg.NowFunc = func() time.Time { return now }
+	if !a.autoexecAllowed(job) {
+		t.Fatal("unexpired admin key should allow autoexec")
+	}
+	now = now.Add(time.Minute)
+	if a.autoexecAllowed(job) {
+		t.Fatal("expired admin key must fail closed on autoexec")
+	}
+
+	// Active live session yields batch task; draining live session blocks until done closes.
+	active := &activeWarmSession{done: make(chan struct{})}
+	a.activeSession = active
+	if err := a.waitOrYieldForLiveSession(t.Context()); err == nil {
+		t.Fatal("expected USER_YIELD while live session is active")
+	}
+	active.stopping = true
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		a.mu.Lock()
+		a.activeSession = nil
+		a.mu.Unlock()
+		close(active.done)
+	}()
+	if err := a.waitOrYieldForLiveSession(t.Context()); err != nil {
+		t.Fatalf("expected waitOrYieldForLiveSession to unblock after drain: %v", err)
+	}
 }

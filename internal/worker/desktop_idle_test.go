@@ -49,23 +49,30 @@ func TestDesktopIdleProviders(t *testing.T) {
 }
 
 func TestUnsupportedIdleStillHonorsOwnerLimits(t *testing.T) {
+	// Explicit idle_only MUST fail safe (pause/yield) when desktop idle cannot be measured.
 	p := NewLocalPolicyEngine(OwnerPolicyConfig{LocalOverrideMode: "idle_only", PauseOnBattery: true})
 	snap := PolicySnapshot{ProbedOK: true, ActiveTasks: 1, IdleSeconds: IdleUnsupported}
-	if d := p.Evaluate(snap); !d.CanAcceptTasks || d.YieldActiveTask || !strings.Contains(d.Reason, "unavailable") {
-		t.Fatalf("missing idle provider: %+v", d)
+	if d := p.Evaluate(snap); d.CanAcceptTasks || !d.YieldActiveTask || d.Status != protocol.WorkerIdlePaused || !strings.Contains(d.Reason, "unavailable") {
+		t.Fatalf("missing idle provider in idle_only must pause fail-safe: %+v", d)
 	}
 	snap.IdleSeconds = 0
 	if d := p.Evaluate(snap); d.CanAcceptTasks || !d.YieldActiveTask {
 		t.Fatalf("recent activity: %+v", d)
 	}
+	// Normal scheduled mode (not idle_only) still runs when idle telemetry is unsupported,
+	// while still honoring battery and schedule constraints.
+	sched := NewLocalPolicyEngine(OwnerPolicyConfig{LocalOverrideMode: "none", PauseOnBattery: true})
 	snap.IdleSeconds = IdleUnsupported
+	if d := sched.Evaluate(snap); !d.CanAcceptTasks || d.YieldActiveTask {
+		t.Fatalf("scheduled mode should accept with unsupported idle: %+v", d)
+	}
 	snap.OnBattery = true
-	if d := p.Evaluate(snap); d.CanAcceptTasks || !d.YieldActiveTask {
+	if d := sched.Evaluate(snap); d.CanAcceptTasks || !d.YieldActiveTask {
 		t.Fatalf("battery: %+v", d)
 	}
 	snap.OnBattery = false
-	p.ApplyManagerPolicy(protocol.WorkerPolicy{ScheduleGrid: protocol.ScheduleGrid{"mon": make([]bool, 48)}})
-	if d := p.Evaluate(snap); d.CanAcceptTasks || !d.YieldActiveTask {
+	sched.ApplyManagerPolicy(protocol.WorkerPolicy{ScheduleGrid: protocol.ScheduleGrid{"mon": make([]bool, 48)}})
+	if d := sched.Evaluate(snap); d.CanAcceptTasks || !d.YieldActiveTask {
 		t.Fatalf("schedule: %+v", d)
 	}
 }

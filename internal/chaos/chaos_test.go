@@ -532,7 +532,9 @@ func TestChaosC1_DisconnectLeaseExpiryAndZombieFencing(t *testing.T) {
 		m.Completion == nil || len(m.Completion.Contributions) != 1 || !errors.Is(late.err, protocol.ErrStaleLease) {
 		t.Fatalf("zombie completion: %+v, err %v", m, late.err)
 	}
-	covered, err := c.db.RecordSampleContribution(ctx, m.Completion.Contributions[0])
+	zombieContrib := m.Completion.Contributions[0]
+	zombieContrib.LeaseToken = m.LeaseToken
+	covered, err := c.db.RecordSampleContribution(ctx, zombieContrib)
 	if covered || !errors.Is(err, protocol.ErrStaleLease) {
 		t.Fatalf("zombie contribution: covered=%v, err=%v", covered, err)
 	}

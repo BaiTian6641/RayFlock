@@ -214,15 +214,22 @@ func newUpCmd() *cobra.Command {
 							}
 						}
 
+						var agent *worker.WorkerAgent
 						agent, aerr := worker.NewWorkerAgent(worker.WorkerAgentConfig{
 							AdminPublicKeys: creds.AdminPublicKeys,
-							WorkerID:        wid,
-							ManagerURL:      baseURL,
-							BearerToken:     workerTok,
-							CacheDir:        cacheDir,
-							Executor:        execImpl,
-							Policy:          ctrl.PolicyEngine(),
-							HTTPClient:      transferClient(hc),
+							OnConnected: func(cctx context.Context) {
+								if agent != nil {
+									ctrl.SetKnownGPUs(agent.Capabilities().GPUDevices)
+								}
+								_ = ctrl.SyncToManagerWithRetry(cctx)
+							},
+							WorkerID:    wid,
+							ManagerURL:  baseURL,
+							BearerToken: workerTok,
+							CacheDir:    cacheDir,
+							Executor:    execImpl,
+							Policy:      ctrl.PolicyEngine(),
+							HTTPClient:  transferClient(hc),
 						})
 						if aerr != nil {
 							return fmt.Errorf("worker agent init error: %w", aerr)
@@ -448,15 +455,23 @@ func newWorkerCmd() *cobra.Command {
 			if cyclesOnly {
 				execImpl = cyclesOnlyExecutor{execImpl}
 			}
-			agent, err := worker.NewWorkerAgent(worker.WorkerAgentConfig{
-				AdminPublicKeys: enrollment.AdminPublicKeys,
-				WorkerID:        workerID,
-				ManagerURL:      baseURL,
-				BearerToken:     bearerToken,
-				CacheDir:        cacheDir,
-				Executor:        execImpl,
-				Policy:          ctrl.PolicyEngine(),
-				HTTPClient:      transferClient(hc),
+			var agent *worker.WorkerAgent
+			agent, err = worker.NewWorkerAgent(worker.WorkerAgentConfig{
+				AdminPublicKeys:  enrollment.AdminPublicKeys,
+				AdminKeyExpiries: enrollment.AdminKeyExpiries,
+				OnConnected: func(cctx context.Context) {
+					if agent != nil {
+						ctrl.SetKnownGPUs(agent.Capabilities().GPUDevices)
+					}
+					_ = ctrl.SyncToManagerWithRetry(cctx)
+				},
+				WorkerID:    workerID,
+				ManagerURL:  baseURL,
+				BearerToken: bearerToken,
+				CacheDir:    cacheDir,
+				Executor:    execImpl,
+				Policy:      ctrl.PolicyEngine(),
+				HTTPClient:  transferClient(hc),
 			})
 			if err != nil {
 				return err
@@ -755,6 +770,7 @@ type workerEnrollment struct {
 	ManagerURL           string              `json:"manager_url"`
 	TLSFingerprintSHA256 string              `json:"tls_fingerprint_sha256"`
 	AdminPublicKeys      []ed25519.PublicKey `json:"admin_public_keys"`
+	AdminKeyExpiries     []int64             `json:"admin_key_expiries,omitempty"`
 	EnrolledAt           time.Time           `json:"enrolled_at"`
 }
 
@@ -886,6 +902,7 @@ func workerCredential(ctx context.Context, hc *http.Client, baseURL, tlsFP, work
 		Token                string              `json:"token"`
 		TLSFingerprintSHA256 string              `json:"tls_fingerprint_sha256"`
 		AdminPublicKeys      []ed25519.PublicKey `json:"admin_public_keys"`
+		AdminKeyExpiries     []int64             `json:"admin_key_expiries"`
 	}
 	if _, _, err := doJSONRequest(ctx, hc, baseURL, joinToken, http.MethodPost, "/api/v1/nodes/join", payload, &resp); err != nil {
 		return workerEnrollment{}, fmt.Errorf("worker join exchange failed: %w", err)
@@ -905,6 +922,7 @@ func workerCredential(ctx context.Context, hc *http.Client, baseURL, tlsFP, work
 		e.WorkerToken = resp.Token
 	}
 	e.AdminPublicKeys = resp.AdminPublicKeys
+	e.AdminKeyExpiries = resp.AdminKeyExpiries
 	if err := e.validate(); err != nil {
 		return workerEnrollment{}, err
 	}

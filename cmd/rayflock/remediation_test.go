@@ -478,4 +478,9 @@ func TestTransferClientDeadlines(t *testing.T) {
 	if err := downloadJobArtifact(ctx, control, ts.URL, "", "job", "image", path); !errors.Is(err, context.Canceled) {
 		t.Fatal("ignored cancellation", err)
 	}
+	// Chunked CAS commit client must allow extended server-side verification/recompression (>60s).
+	cc := commitClient(control)
+	if cc.Timeout != 0 || cc.Transport.(*http.Transport).ResponseHeaderTimeout < 10*time.Minute {
+		t.Fatalf("commitClient limits too strict: timeout=%v header=%v", cc.Timeout, cc.Transport.(*http.Transport).ResponseHeaderTimeout)
+	}
 }

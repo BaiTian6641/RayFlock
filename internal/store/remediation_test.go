@@ -54,7 +54,7 @@ func checkPins(t *testing.T, db *store.SQLiteStore, sha string, count int) {
 
 func sample(t p.Task, hash string) p.SampleContribution {
 	return p.SampleContribution{JobID: t.JobID, TaskID: t.TaskID, WorkerID: t.AssignedWorkerID, LeaseGeneration: t.LeaseGeneration,
-		FrameNum: t.FrameNum, SampleStart: t.SampleStart, SampleCount: t.SampleCount, EXRBlobSHA256: hash}
+		LeaseToken: t.LeaseToken, FrameNum: t.FrameNum, SampleStart: t.SampleStart, SampleCount: t.SampleCount, EXRBlobSHA256: hash}
 }
 
 func TestWinnerRetiresAllSiblingsAndPreventsReclaim(t *testing.T) {
@@ -573,6 +573,17 @@ func TestSampleCompletionRequiresExactContribution(t *testing.T) {
 	check(t, err)
 	if len(rows) != 0 {
 		t.Fatal(rows)
+	}
+	// Missing or mismatched lease token must fail closed on standalone contribution API.
+	noTok := c
+	noTok.LeaseToken = ""
+	if _, err := db.RecordSampleContribution(ctx, noTok); !errors.Is(err, p.ErrStaleLease) {
+		t.Fatalf("missing token accepted: %v", err)
+	}
+	wrongTok := c
+	wrongTok.LeaseToken = "wrong-token"
+	if _, err := db.RecordSampleContribution(ctx, wrongTok); !errors.Is(err, p.ErrStaleLease) {
+		t.Fatalf("wrong token accepted: %v", err)
 	}
 	_, err = db.RecordSampleContribution(ctx, c)
 	check(t, err)

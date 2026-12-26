@@ -228,7 +228,8 @@ func (s *Scheduler) tick(ctx context.Context) ([]protocol.Task, error) {
 		s.linksMu.RLock()
 		q := s.links[w.WorkerID]
 		s.linksMu.RUnlock()
-		if q != nil && (cap(q) == 0 || len(q) < cap(q)) && !busy[w.WorkerID] && w.ActiveTasks == 0 && w.ActiveSessionID == "" {
+		if q != nil && (cap(q) == 0 || len(q) < cap(q)) && !busy[w.WorkerID] && w.ActiveTasks == 0 && w.ActiveSessionID == "" &&
+			(s.workerBusy == nil || !s.workerBusy(w.WorkerID)) {
 			idle = append(idle, w)
 		}
 	}
@@ -293,6 +294,23 @@ func (s *Scheduler) claim(ctx context.Context, w protocol.WorkerRecord, j protoc
 	if v == nil || t.AssignedWorkerID != w.WorkerID || !active(*t) || t.LeaseToken == "" || t.LeaseGeneration <= 0 ||
 		!v.allowed(*t) || !s.qualified(w, v.job, t.Kind, now) {
 		return nil, s.release(ctx, *t)
+	}
+	// Revalidate autoexec signer authorization right before dispatch so a grant
+	// whose Admin signer expired or was revoked while queued can never run.
+	if v.job.AllowAutoexec {
+		signerID := v.job.Spec.Tags["_autoexec_signer_id"]
+		if s.auth == nil || len(v.job.AutoexecGrantSig) == 0 || signerID == "" ||
+			s.auth.VerifyAutoexecGrant(ctx, v.job.ManifestHash, v.job.AutoexecGrantSig, signerID) != nil {
+			failErr := errors.Join(
+				s.release(ctx, *t),
+				s.store.UpdateJobState(ctx, t.JobID, protocol.JobFailed, protocol.JobStatePatch{}),
+				s.store.ReleasePins(ctx, "job", t.JobID),
+			)
+			v.job.State = protocol.JobFailed
+			delete(s.strikes, t.JobID)
+			s.emit(t.JobID, "autoexec_grant_expired", map[string]string{"signer_id": signerID})
+			return nil, failErr
+		}
 	}
 	if v.job.State == protocol.JobQueued {
 		if err := s.store.UpdateJobState(ctx, t.JobID, protocol.JobRunning, protocol.JobStatePatch{}); err != nil {

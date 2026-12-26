@@ -130,10 +130,14 @@ func (e *SubprocessBlenderExecutor) probe(ctx context.Context, discovered []prot
 
 	// 1. Collect GPU hardware telemetry (Blackwell 70W SwPowerCap healthy, ECC/thermal checks).
 	gpuReports, _ := e.telemetry.QueryGPUs(ctx)
+	measuredFree := make(map[string]int64, len(gpuReports))
 	hasBlackwell := false
 	hasNvidia := false
 	policy := launchOptionsFrom(ctx).policy
 	for _, r := range gpuReports {
+		if r.Device.UUID != "" && r.FreeVRAMMeasured {
+			measuredFree[r.Device.UUID] = r.Device.FreeVRAMMB
+		}
 		if e.cfg.CPUOnly || !policy.allowsGPU(r.Device.UUID) {
 			r.Device.Enabled = false
 		}
@@ -325,7 +329,7 @@ func (e *SubprocessBlenderExecutor) probe(ctx context.Context, discovered []prot
 	}
 
 	policy.VRAMReservedUserMB = max(policy.VRAMReservedUserMB, e.cfg.UserReserveMB)
-	caps.AdmissionBudgetMB = admissionBudget(caps, policy)
+	caps.AdmissionBudgetMB = admissionBudget(caps, policy, measuredFree)
 
 	// Ensure AffinityFingerprint is populated.
 	if caps.Verified.AffinityFingerprint == "" {

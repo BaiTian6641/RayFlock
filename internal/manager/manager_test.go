@@ -1308,6 +1308,7 @@ func (s *recordingSessions) SubscribeFrames(context.Context, string) (<-chan []b
 func (s *recordingSessions) HandleWorkerFrame(id string, b []byte) {
 	s.frames <- id + ":" + string(b[protocol.RFVFHeaderSize:])
 }
+func (s *recordingSessions) CloseSession(context.Context, string, string) error { return nil }
 
 func dialHandler(t *testing.T, ts *httptest.Server, token, route string) *websocket.Conn {
 	t.Helper()
@@ -1683,4 +1684,59 @@ func TestManagerAdminKeyProvisioningAndRotation(t *testing.T) {
 	check(second)
 	revoke(two)
 	check()
+}
+
+func TestWorkerDisconnectClosesSessionAndSelfPolicyAllowsDrained(t *testing.T) {
+	srv, admin, ts := newHandlerManager(t, manager.Config{})
+	hc := ts.Client()
+	api := ts.URL + "/api/v1"
+	ctx := t.Context()
+
+	var tokResp struct {
+		Token string `json:"token"`
+	}
+	if st := doJSON(t, hc, "POST", api+"/tokens", admin, map[string]any{
+		"role": "worker", "subject_id": "wrk-live-disc",
+	}, &tokResp); st != http.StatusCreated {
+		t.Fatalf("mint worker token: %d", st)
+	}
+	c := dialHandler(t, ts, tokResp.Token, "worker")
+	sendWorkerJSON(t, c, protocol.WorkerClientMsg{
+		Type: "hello",
+		Capabilities: &protocol.NodeCapabilities{
+			WorkerID: "wrk-live-disc", Hostname: "disc.local", OS: "linux", Arch: "amd64",
+			AdmissionBudgetMB: 16384,
+			BlenderRuntimes:   []protocol.BlenderRuntimeInfo{{Version: "5.3.1", BinaryPath: "/usr/bin/blender", SupportedBackends: []string{"OPTIX"}}},
+			Verified:          protocol.VerifiedCapabilities{CyclesVerified: true, EEVEEVerified: true},
+		},
+		Heartbeat: &protocol.WorkerHeartbeat{Status: protocol.WorkerReady, AdmissionBudgetMB: 16384},
+	})
+	_ = readWorkerCommand(t, c, "hello_ack")
+
+	// Worker self-policy endpoint must accept legitimate "drained" status.
+	var polOut protocol.WorkerRecord
+	if st := doJSON(t, hc, "PUT", api+"/nodes/wrk-live-disc/policy", tokResp.Token, map[string]any{
+		"status": "drained", "local_override_mode": "drain",
+	}, &polOut); st != http.StatusOK || polOut.Status != protocol.WorkerDrained {
+		t.Fatalf("self-policy drained failed: status=%d rec=%+v", st, polOut)
+	}
+	if st := doJSON(t, hc, "PUT", api+"/nodes/wrk-live-disc/policy", tokResp.Token, map[string]any{
+		"status": "ready", "local_override_mode": "none",
+	}, &polOut); st != http.StatusOK || polOut.Status != protocol.WorkerReady {
+		t.Fatalf("self-policy ready failed: status=%d rec=%+v", st, polOut)
+	}
+
+	// Create an active session owned by wrk-live-disc, then forcefully disconnect the worker.
+	if err := srv.Store().CreateSessionWithPins(ctx, protocol.WarmSession{
+		SessionID: "sess-orphan", AssignedWorkerID: "wrk-live-disc",
+		State: protocol.SessionWarm, Engine: protocol.EngineCycles,
+		BlenderVersion: "5.3.1", LeaseExpiresAt: time.Now().Add(time.Minute),
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.CloseNow()
+	waitForCondition(t, 2*time.Second, "orphaned session closed on worker disconnect", func() bool {
+		s, err := srv.Store().GetSession(ctx, "sess-orphan")
+		return err == nil && s.State == protocol.SessionClosed
+	})
 }

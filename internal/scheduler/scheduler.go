@@ -34,6 +34,9 @@ func WithCAS(blobs contracts.BlobStore) Option {
 func WithClock(now func() time.Time) Option             { return func(s *Scheduler) { s.now = now } }
 func WithEvents(fn func(protocol.AuditEvent)) Option    { return func(s *Scheduler) { s.events = fn } }
 func WithScoutPolicy(fn func(protocol.Job) bool) Option { return func(s *Scheduler) { s.scout = fn } }
+func WithWorkerBusy(fn func(workerID string) bool) Option {
+	return func(s *Scheduler) { s.workerBusy = fn }
+}
 func WithLeaseTTL(d time.Duration) Option {
 	return func(s *Scheduler) {
 		if d > 0 {
@@ -56,6 +59,7 @@ type Scheduler struct {
 	now           func() time.Time
 	interval, ttl time.Duration
 	scout         func(protocol.Job) bool
+	workerBusy    func(workerID string) bool
 	events        func(protocol.AuditEvent)
 	wake          chan struct{}
 
@@ -82,6 +86,9 @@ func New(store contracts.Store, auth contracts.Authenticator, opts ...Option) *S
 	}
 	return s
 }
+
+// Signal wakes the background dispatch loop (e.g. after a live session finishes draining).
+func (s *Scheduler) Signal() { s.signal() }
 
 func (s *Scheduler) emit(id, kind string, payload any) {
 	if s.events == nil {

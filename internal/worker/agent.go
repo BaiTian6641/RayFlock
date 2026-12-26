@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -42,7 +43,9 @@ type WorkerAgentConfig struct {
 	HTTPClient         *http.Client
 	LeaseRenewInterval time.Duration // Default 15s, independent of device telemetry.
 	AdminPublicKeys    []ed25519.PublicKey
-	WarmCodec          string        // RFVF codec, defaults to WEBP_SDR8.
+	AdminKeyExpiries   []int64               // Optional unix-nano expiry parallel to AdminPublicKeys (0 = no expiry).
+	OnConnected        func(context.Context) // Optional hook invoked after hello_ack registration on each connection.
+	WarmCodec          string                // RFVF codec, defaults to WEBP_SDR8.
 	HeartbeatInterval  time.Duration // Default 5s
 	PolicyPollInterval time.Duration // Default 100ms for <500ms Idle-Only yield
 	ReconnectBackoff   time.Duration // Default 1s
@@ -67,6 +70,11 @@ type yieldInfo struct {
 	detail   string
 }
 
+type trustedAdminKey struct {
+	pub       ed25519.PublicKey
+	expiresAt time.Time // zero = no expiry
+}
+
 // WorkerAgent connects to Manager over WebSocket (/api/v1/ws/worker), executes
 // capability probing before advertising ready, runs leased render/finalize tasks,
 // honors owner-first local policies, and hosts warm live-viewport sessions.
@@ -78,18 +86,19 @@ type WorkerAgent struct {
 	telemetry *TelemetryCollector
 	cacheDir  string
 
-	mu            sync.Mutex
-	adminKeys     []ed25519.PublicKey
-	execWG        sync.WaitGroup
-	wsConn        *websocket.Conn
-	wsWriteMu     sync.Mutex
-	probedOK      bool
-	caps          protocol.NodeCapabilities
-	probedGPUs    []protocol.GPUDeviceInfo
-	activeTasks   map[string]*runningTask
-	activeSession *activeWarmSession
-	sessionMu     sync.Mutex // serialize replacement while the old pump drains
-	lastStatus    protocol.WorkerStatus
+	mu               sync.Mutex
+	adminKeys        []trustedAdminKey
+	measuredFreeVRAM map[string]int64
+	execWG           sync.WaitGroup
+	wsConn           *websocket.Conn
+	wsWriteMu        sync.Mutex
+	probedOK         bool
+	caps             protocol.NodeCapabilities
+	probedGPUs       []protocol.GPUDeviceInfo
+	activeTasks      map[string]*runningTask
+	activeSession    *activeWarmSession
+	sessionMu        sync.Mutex // serialize replacement while the old pump drains
+	lastStatus       protocol.WorkerStatus
 }
 
 // NewWorkerAgent creates a WorkerAgent with safe defaults.
@@ -144,16 +153,18 @@ func NewWorkerAgent(cfg WorkerAgentConfig) (*WorkerAgent, error) {
 	}
 
 	cfg.AdminPublicKeys = copyAdminKeys(cfg.AdminPublicKeys)
+	initialKeys := buildTrustedAdminKeys(cfg.AdminPublicKeys, cfg.AdminKeyExpiries)
 	return &WorkerAgent{
-		cfg:         cfg,
-		client:      client,
-		casClient:   newCASClient(client),
-		adminKeys:   cfg.AdminPublicKeys,
-		policy:      policy,
-		telemetry:   tel,
-		cacheDir:    cacheDir,
-		activeTasks: make(map[string]*runningTask),
-		lastStatus:  protocol.WorkerDetected,
+		cfg:              cfg,
+		client:           client,
+		casClient:        newCASClient(client),
+		adminKeys:        initialKeys,
+		measuredFreeVRAM: make(map[string]int64),
+		policy:           policy,
+		telemetry:        tel,
+		cacheDir:         cacheDir,
+		activeTasks:      make(map[string]*runningTask),
+		lastStatus:       protocol.WorkerDetected,
 	}, nil
 }
 
@@ -189,6 +200,11 @@ func (a *WorkerAgent) CurrentStatus() protocol.WorkerStatus {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.lastStatus
+}
+
+// Capabilities returns the worker's current probed capabilities after applying local policy.
+func (a *WorkerAgent) Capabilities() protocol.NodeCapabilities {
+	return a.currentCapabilities(a.policy.Config())
 }
 
 // Run probes the node, connects to Manager /api/v1/ws/worker, and runs until ctx is canceled.
@@ -277,7 +293,7 @@ func (a *WorkerAgent) runSessionOnce(ctx context.Context) error {
 		if a.wsConn == conn {
 			a.wsConn = nil
 			// Delivered keys are scoped to this Manager connection.
-			a.adminKeys = a.cfg.AdminPublicKeys
+			a.adminKeys = buildTrustedAdminKeys(a.cfg.AdminPublicKeys, a.cfg.AdminKeyExpiries)
 		}
 		a.mu.Unlock()
 		_ = conn.Close(websocket.StatusNormalClosure, "worker disconnecting")
@@ -397,10 +413,14 @@ func (a *WorkerAgent) handleServerMessage(ctx context.Context, msg protocol.Work
 		// A hello replaces the previous connection's trust set, including
 		// when the Manager omits an empty list. Policy deltas may omit keys.
 		if msg.Type == "hello_ack" || msg.AdminPublicKeys != nil {
-			keys := copyAdminKeys(msg.AdminPublicKeys)
+			keys := buildTrustedAdminKeys(msg.AdminPublicKeys, msg.AdminKeyExpiries)
 			a.mu.Lock()
 			a.adminKeys = keys
 			a.mu.Unlock()
+		}
+		if msg.Type == "hello_ack" && a.cfg.OnConnected != nil {
+			cb := a.cfg.OnConnected
+			a.execWG.Go(func() { cb(ctx) })
 		}
 		if msg.Policy != nil {
 			a.applyPolicy(*msg.Policy)
@@ -492,6 +512,12 @@ func (a *WorkerAgent) executeAssignedTask(
 	job protocol.Job,
 	contributions []protocol.SampleContribution,
 ) {
+	// Never overlap batch Blender execution with an active or draining live session.
+	if err := a.waitOrYieldForLiveSession(taskCtx); err != nil {
+		a.handleTaskError(parentCtx, rt, err)
+		return
+	}
+
 	// Gate task admission against probe readiness and local owner policy.
 	_, decision := a.buildHeartbeat(parentCtx)
 	if !decision.CanAcceptTasks {
@@ -945,11 +971,44 @@ func (a *WorkerAgent) applyPolicy(policy protocol.WorkerPolicy) {
 	a.recalculateBudgetLocked(a.policy.Config())
 }
 
-func (a *WorkerAgent) recalculateBudgetLocked(policy OwnerPolicyConfig) {
-	a.caps.AdmissionBudgetMB = admissionBudget(a.caps, policy)
+func (a *WorkerAgent) waitOrYieldForLiveSession(ctx context.Context) error {
+	for {
+		a.mu.Lock()
+		s := a.activeSession
+		stopping := s != nil && s.stopping
+		var done <-chan struct{}
+		if s != nil {
+			done = s.done
+		}
+		a.mu.Unlock()
+		if s == nil {
+			return nil
+		}
+		if !stopping {
+			return &TaskExecError{
+				Class:    protocol.ErrClassUserYield,
+				Detail:   "worker busy with active live session",
+				NoStrike: true,
+			}
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return &TaskExecError{
+				Class:    protocol.ErrClassCanceled,
+				Detail:   "canceled while waiting for live session drain",
+				NoStrike: true,
+				Cause:    ctx.Err(),
+			}
+		}
+	}
 }
 
-func admissionBudget(caps protocol.NodeCapabilities, policy OwnerPolicyConfig) int64 {
+func (a *WorkerAgent) recalculateBudgetLocked(policy OwnerPolicyConfig) {
+	a.caps.AdmissionBudgetMB = admissionBudget(a.caps, policy, a.measuredFreeVRAM)
+}
+
+func admissionBudget(caps protocol.NodeCapabilities, policy OwnerPolicyConfig, measuredFree map[string]int64) int64 {
 	reserve := max(int64(0), policy.VRAMReservedUserMB)
 	if caps.UnifiedMemory {
 		return conservativeUMABudgetMB(caps.SystemRAMMB, reserve)
@@ -958,12 +1017,14 @@ func admissionBudget(caps protocol.NodeCapabilities, policy OwnerPolicyConfig) i
 		return max(0, caps.SystemRAMMB-reserve)
 	}
 	// VRAM is not pooled. Keep the probe's largest-device rule, bounded by
-	// currently available memory when the provider reports it.
+	// currently available memory when telemetry measured it (including explicit 0 MB).
 	var best int64
 	for _, gpu := range caps.GPUDevices {
 		if gpu.Enabled && policy.allowsGPU(gpu.UUID) {
-			available := gpu.TotalVRAMMB - reserve
-			if gpu.FreeVRAMMB > 0 {
+			available := max(int64(0), gpu.TotalVRAMMB-reserve)
+			if measured, ok := measuredFree[gpu.UUID]; ok {
+				available = min(available, max(int64(0), measured))
+			} else if gpu.FreeVRAMMB > 0 {
 				available = min(available, gpu.FreeVRAMMB)
 			}
 			best = max(best, available)
@@ -975,9 +1036,10 @@ func admissionBudget(caps protocol.NodeCapabilities, policy OwnerPolicyConfig) i
 func (a *WorkerAgent) currentCapabilities(policy OwnerPolicyConfig) protocol.NodeCapabilities {
 	a.mu.Lock()
 	caps := a.caps
+	measured := maps.Clone(a.measuredFreeVRAM)
 	a.mu.Unlock()
 	caps.GPUDevices = effectiveGPUs(caps.GPUDevices, policy)
-	caps.AdmissionBudgetMB = admissionBudget(caps, policy)
+	caps.AdmissionBudgetMB = admissionBudget(caps, policy, measured)
 	if policy.EnabledGPUUUIDsSet && primaryBackend(caps) == "CPU" {
 		caps.Verified.EEVEEVerified = false
 	}
@@ -1033,6 +1095,14 @@ func (a *WorkerAgent) refreshTelemetry(ctx context.Context) {
 			}
 		}
 	}
+	if a.measuredFreeVRAM == nil {
+		a.measuredFreeVRAM = make(map[string]int64)
+	}
+	for _, r := range reports {
+		if r.Device.UUID != "" && r.FreeVRAMMeasured {
+			a.measuredFreeVRAM[r.Device.UUID] = r.Device.FreeVRAMMB
+		}
+	}
 	a.caps.GPUDevices = devices
 }
 
@@ -1042,6 +1112,24 @@ func copyAdminKeys[T ~[]byte](keys []T) []ed25519.PublicKey {
 		if len(key) == ed25519.PublicKeySize {
 			out = append(out, ed25519.PublicKey(slices.Clone(key)))
 		}
+	}
+	return out
+}
+
+func buildTrustedAdminKeys[T ~[]byte](keys []T, expiries []int64) []trustedAdminKey {
+	out := make([]trustedAdminKey, 0, len(keys))
+	for i, key := range keys {
+		if len(key) != ed25519.PublicKeySize {
+			continue
+		}
+		var exp time.Time
+		if i < len(expiries) && expiries[i] > 0 {
+			exp = time.Unix(0, expiries[i]).UTC()
+		}
+		out = append(out, trustedAdminKey{
+			pub:       ed25519.PublicKey(slices.Clone(key)),
+			expiresAt: exp,
+		})
 	}
 	return out
 }
@@ -1063,9 +1151,16 @@ func (a *WorkerAgent) autoexecAllowed(job protocol.Job) bool {
 	if len(keys) == 0 || !a.policy.Config().AllowAutoexec {
 		return false
 	}
+	now := a.now()
 	payload := []byte(auth.AutoexecGrantDomain + strings.ToLower(job.ManifestHash))
-	for _, key := range keys {
-		if len(key) == ed25519.PublicKeySize && ed25519.Verify(key, payload, job.AutoexecGrantSig) {
+	for _, k := range keys {
+		if len(k.pub) != ed25519.PublicKeySize {
+			continue
+		}
+		if !k.expiresAt.IsZero() && !now.Before(k.expiresAt) {
+			continue
+		}
+		if ed25519.Verify(k.pub, payload, job.AutoexecGrantSig) {
 			return true
 		}
 	}

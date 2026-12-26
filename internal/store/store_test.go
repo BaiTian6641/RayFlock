@@ -518,7 +518,7 @@ func TestFencingTokenStaleLeaseAndSampleContributions(t *testing.T) {
 	}
 	if _, err := st.RecordSampleContribution(ctx, protocol.SampleContribution{
 		JobID: job.JobID, FrameNum: 1, SampleStart: 0, SampleCount: 64,
-		TaskID: tA.TaskID, LeaseGeneration: tA.LeaseGeneration, WorkerID: "w-a", EXRBlobSHA256: exr1, Passes: []string{"Combined"},
+		TaskID: tA.TaskID, LeaseGeneration: tA.LeaseGeneration, LeaseToken: tA.LeaseToken, WorkerID: "w-a", EXRBlobSHA256: exr1, Passes: []string{"Combined"},
 	}); !errors.Is(err, protocol.ErrStaleLease) {
 		t.Fatalf("zombie RecordSampleContribution expected ErrStaleLease, got %v", err)
 	}
@@ -532,7 +532,7 @@ func TestFencingTokenStaleLeaseAndSampleContributions(t *testing.T) {
 	// Worker B records [0,64) contribution (idempotent retry also succeeds) and completes t-s1.
 	c1 := protocol.SampleContribution{
 		JobID: job.JobID, FrameNum: 1, SampleStart: 0, SampleCount: 64,
-		TaskID: tB.TaskID, LeaseGeneration: tB.LeaseGeneration, WorkerID: "w-b", EXRBlobSHA256: exr1, Passes: []string{"Combined", "Denoising Normal"},
+		TaskID: tB.TaskID, LeaseGeneration: tB.LeaseGeneration, LeaseToken: tB.LeaseToken, WorkerID: "w-b", EXRBlobSHA256: exr1, Passes: []string{"Combined", "Denoising Normal"},
 	}
 	covered, err := st.RecordSampleContribution(ctx, c1)
 	if err != nil || covered {
@@ -564,7 +564,7 @@ func TestFencingTokenStaleLeaseAndSampleContributions(t *testing.T) {
 	}
 	if _, err := st.RecordSampleContribution(ctx, protocol.SampleContribution{
 		JobID: job.JobID, FrameNum: 1, SampleStart: 32, SampleCount: 64,
-		TaskID: tB2.TaskID, LeaseGeneration: tB2.LeaseGeneration, WorkerID: "w-b", EXRBlobSHA256: exr2, Passes: []string{"Combined"},
+		TaskID: tB2.TaskID, LeaseGeneration: tB2.LeaseGeneration, LeaseToken: tB2.LeaseToken, WorkerID: "w-b", EXRBlobSHA256: exr2, Passes: []string{"Combined"},
 	}); !errors.Is(err, protocol.ErrInvalidRequest) {
 		t.Fatalf("out-of-lease range expected ErrInvalidRequest, got %v", err)
 	}

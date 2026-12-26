@@ -54,9 +54,11 @@ func repoRoot(t *testing.T) string {
 
 func resolveBlenderBinary(t *testing.T) string {
 	t.Helper()
-	candidates := []string{
-		"/Applications/Blender.app/Contents/MacOS/Blender",
+	var candidates []string
+	if envBin := strings.TrimSpace(os.Getenv("BLENDER_EXE")); envBin != "" {
+		candidates = append(candidates, envBin)
 	}
+	candidates = append(candidates, "/Applications/Blender.app/Contents/MacOS/Blender")
 	if p, err := exec.LookPath("blender"); err == nil {
 		candidates = append(candidates, p)
 	}
@@ -64,6 +66,9 @@ func resolveBlenderBinary(t *testing.T) string {
 		if fi, err := os.Stat(c); err == nil && !fi.IsDir() {
 			return c
 		}
+	}
+	if os.Getenv("RAYFLOCK_REQUIRE_BLENDER") == "1" {
+		t.Fatal("RAYFLOCK_REQUIRE_BLENDER=1 but Blender binary was not found")
 	}
 	t.Skip("Blender binary not installed; skipping real Blender autoexec penetration test")
 	return ""

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/BaiTian6641/RayFlock/internal/auth"
 	"github.com/BaiTian6641/RayFlock/internal/cas"
 	p "github.com/BaiTian6641/RayFlock/internal/protocol"
 	"github.com/BaiTian6641/RayFlock/internal/store"
@@ -150,5 +151,54 @@ func TestWorkerCancelExpiresBeforeStoreWrite(t *testing.T) {
 	must(t, err)
 	if got.State != p.TaskQueued || got.Attempt != 0 || got.AssignedWorkerID != "" {
 		t.Fatal("scheduler failed to release expired assignment", got)
+	}
+}
+
+func TestDispatchRejectsExpiredAutoexecAndRespectsWorkerBusy(t *testing.T) {
+	ctx := t.Context()
+	clock := testutil.NewFakeClock(time.Time{})
+	db, err := store.Open(filepath.Join(t.TempDir(), "autoexec.db"), store.WithClock(clock.Now))
+	must(t, err)
+	defer func() { _ = db.Close() }()
+	authn := auth.NewService(db, auth.WithClock(clock.Now))
+	pub, priv, err := auth.GenerateEd25519Keypair()
+	must(t, err)
+	_, _, err = authn.MintTokenWithPubKey(ctx, p.RoleAdmin, "expiring-admin", []string{"*"}, time.Minute, false, pub)
+	must(t, err)
+
+	busyFlag := true
+	s := New(db, authn, WithClock(clock.Now), WithWorkerBusy(func(id string) bool { return id == "w" && busyFlag }))
+	w := worker("w", 24000, 10)
+	w.AllowAutoexec = true
+	ch := connect(t, s, w)
+	r := request()
+	r.Spec.CASHashes = nil
+	r.AllowAutoexec = true
+	r.AutoexecSignerID = "expiring-admin"
+	r.AutoexecGrantSig = auth.SignAutoexecGrant(priv, r.ManifestHash)
+	must(t, db.RecordBlob(ctx, p.BlobMeta{SHA256: r.ManifestHash, Codec: p.CodecIdentity}))
+	j := submit(t, s, r)
+
+	// While worker is marked live-busy (draining), scheduler must not claim batch tasks.
+	must(t, s.Tick(ctx))
+	select {
+	case msg := <-ch:
+		t.Fatalf("unexpected dispatch while worker live-busy: %+v", msg)
+	default:
+	}
+
+	// Expire the Admin signer before freeing the worker -> dispatch MUST fail the job, never send assign_task!
+	clock.Advance(2 * time.Minute)
+	busyFlag = false
+	must(t, s.Tick(ctx))
+	select {
+	case msg := <-ch:
+		t.Fatalf("expired autoexec job must never dispatch: %+v", msg)
+	default:
+	}
+	got, err := db.GetJob(ctx, j.JobID)
+	must(t, err)
+	if got.State != p.JobFailed {
+		t.Fatalf("expected expired autoexec job to fail, got %s", got.State)
 	}
 }

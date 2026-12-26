@@ -82,6 +82,7 @@ blender-smoke:
 
 blender-integration: export BLENDER_EXE := $(BLENDER)
 blender-integration: extension blender-smoke
+	RAYFLOCK_REQUIRE_BLENDER=1 BLENDER_EXE="$(BLENDER)" go test -race -count=1 ./tests/security
 	python3 blender/tests/test_stream_e.py
 	python3 blender/asset_tracer/test_tracer.py
 	python3 blender/live_session/test_warm_worker.py

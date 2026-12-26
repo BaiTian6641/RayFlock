@@ -269,7 +269,17 @@ func (e *LocalPolicyEngine) Evaluate(snap PolicySnapshot) PolicyDecision {
 			Reason:          "workstation owner force_paused",
 		}
 	case idleOnly:
-		if snap.IdleSeconds != IdleUnsupported && snap.IdleSeconds < cfg.IdleThresholdSec {
+		if snap.IdleSeconds == IdleUnsupported {
+			return PolicyDecision{
+				Status:          protocol.WorkerIdlePaused,
+				CanAcceptTasks:  false,
+				YieldActiveTask: snap.ActiveTasks > 0,
+				YieldErrorClass: protocol.ErrClassUserYield,
+				YieldNoStrike:   true,
+				Reason:          "idle_only: desktop idle detection unavailable (paused fail-safe)",
+			}
+		}
+		if snap.IdleSeconds < cfg.IdleThresholdSec {
 			return PolicyDecision{
 				Status:          protocol.WorkerIdlePaused,
 				CanAcceptTasks:  false,
@@ -326,14 +336,10 @@ func (e *LocalPolicyEngine) Evaluate(snap PolicySnapshot) PolicyDecision {
 		}
 	}
 
-	reason := "ready"
-	if idleOnly && snap.IdleSeconds == IdleUnsupported {
-		reason = "ready within schedule (idle detection unavailable)"
-	}
 	return PolicyDecision{
 		Status:         protocol.WorkerReady,
 		CanAcceptTasks: true,
-		Reason:         reason,
+		Reason:         "ready",
 	}
 }
 

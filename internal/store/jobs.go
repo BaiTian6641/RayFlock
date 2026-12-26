@@ -692,13 +692,12 @@ func leasedTaskTx(ctx context.Context, conn *sql.Conn, id string, gen int64, tok
 	return t, nil
 }
 
-// The standalone contract has no token. Fence it by the active generation
-// and assigned worker. Completion must still present the exact contribution.
+// Enforce full (lease_generation, lease_token) fencing on standalone contribution writes.
 func (s *SQLiteStore) RecordSampleContribution(ctx context.Context, contrib protocol.SampleContribution) (bool, error) {
 	var allCovered bool
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
 		now := s.now()
-		t, err := taskForLeaseTx(ctx, conn, contrib.TaskID, contrib.LeaseGeneration, now, false)
+		t, err := leasedTaskTx(ctx, conn, contrib.TaskID, contrib.LeaseGeneration, contrib.LeaseToken, now, false)
 		if err != nil {
 			return err
 		}

@@ -414,6 +414,28 @@ func (c *TrayController) SyncToManager(ctx context.Context) error {
 	return nil
 }
 
+// SyncToManagerWithRetry retries transient policy push failures (e.g. racing worker registration).
+func (c *TrayController) SyncToManagerWithRetry(ctx context.Context) error {
+	var err error
+	backoff := 100 * time.Millisecond
+	for attempt := range 4 {
+		if attempt > 0 {
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+			backoff *= 2
+		}
+		if err = c.SyncToManager(ctx); err == nil {
+			return nil
+		}
+	}
+	return err
+}
+
 // Snapshot gathers current policy, host telemetry, GPU status, and evaluated PolicyDecision.
 func (c *TrayController) Snapshot(ctx context.Context) TrayStateSnapshot {
 	if ctx == nil {

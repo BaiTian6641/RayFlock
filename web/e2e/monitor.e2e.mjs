@@ -450,7 +450,7 @@ describe('RayFlock Web Monitor E2E (live Go Manager + Mock Worker)', () => {
     assert.equal(updated.schedule_grid.fri[37], false);
     assert.equal(updated.schedule_grid.sat[20], true);
 
-    // Restore worker to always-active schedule so subsequent session test can claim it cleanly.
+    // Restore worker to always-active schedule and wait for worker heartbeat to converge back to ready.
     const restoreResp = await apiFetch(`/api/v1/nodes/${encodeURIComponent(WORKER_ID)}/policy`, {
       method: 'PUT',
       body: JSON.stringify({
@@ -461,6 +461,17 @@ describe('RayFlock Web Monitor E2E (live Go Manager + Mock Worker)', () => {
       }),
     });
     assert.equal(restoreResp.status, 200);
+    await waitFor(
+      async () => {
+        const r = await apiFetch('/api/v1/nodes');
+        if (r.status !== 200) return false;
+        const list = await r.json();
+        const cur = list.find((n) => n.worker_id === WORKER_ID);
+        return cur && cur.status === 'ready' && cur.local_override_mode === 'none';
+      },
+      5000,
+      'worker restored to ready after policy update',
+    );
   });
 
   test('/api/v1/jobs submit/pause/resume/cancel + WS /api/v1/ws/events live delivery', async () => {
@@ -604,18 +615,26 @@ describe('RayFlock Web Monitor E2E (live Go Manager + Mock Worker)', () => {
         ],
       }),
     );
-    const sessResp = await apiFetch('/api/v1/sessions', {
-      method: 'POST',
-      body: JSON.stringify({
-        name: 'e2e-live-viewport',
-        manifest_hash: manifestHash,
-        blender_version: '5.3.1',
-        engine: 'CYCLES',
-        preferred_worker: WORKER_ID,
-        resolution_x: 640,
-        resolution_y: 360,
-      }),
-    });
+    let sessResp;
+    await waitFor(
+      async () => {
+        sessResp = await apiFetch('/api/v1/sessions', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: 'e2e-live-viewport',
+            manifest_hash: manifestHash,
+            blender_version: '5.3.1',
+            engine: 'CYCLES',
+            preferred_worker: WORKER_ID,
+            resolution_x: 640,
+            resolution_y: 360,
+          }),
+        });
+        return sessResp.status === 201;
+      },
+      5000,
+      'POST /api/v1/sessions after worker policy convergence',
+    );
     assert.equal(sessResp.status, 201);
     const sess = await sessResp.json();
     assert.ok(sess.session_id);

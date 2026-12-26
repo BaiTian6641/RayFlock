@@ -120,8 +120,10 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 				} else {
 					rec.ActiveSessionID = ""
 				}
-				s.registerWorkerConn(connCtx, rec, wc)
+				// Queue initial hello_ack trust set BEFORE registering with Scheduler so
+				// admin key delivery strictly precedes any task assignment on wc.push.
 				s.pushAdminKeys(connCtx, wc)
+				s.registerWorkerConn(connCtx, rec, wc)
 				s.recordAuditEvent(connCtx, "worker", wid, "worker_connected", map[string]any{
 					"hostname": rec.Hostname,
 					"os":       rec.OS,
@@ -179,11 +181,16 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 
 func marshalWorkerMessage(msg protocol.WorkerServerMsg) ([]byte, error) {
 	if msg.Type == "hello_ack" {
-		// Override omitempty: revoking the last signer must explicitly send [].
+		// Override omitempty: revoking/expiring the last signer must explicitly send [].
+		expiries := msg.AdminKeyExpiries
+		if expiries == nil {
+			expiries = []int64{}
+		}
 		return json.Marshal(struct {
 			protocol.WorkerServerMsg
-			Keys [][]byte `json:"admin_public_keys"`
-		}{msg, msg.AdminPublicKeys})
+			Keys     [][]byte `json:"admin_public_keys"`
+			Expiries []int64  `json:"admin_key_expiries"`
+		}{msg, msg.AdminPublicKeys, expiries})
 	}
 	return json.Marshal(msg)
 }
@@ -231,6 +238,11 @@ func (s *Server) handleWorkerSessionEvent(ctx context.Context, wc *workerConn, e
 		// A fatal error stops routing, but only "closed" acknowledges a
 		// previously requested drain. Patch errors are recoverable.
 		wc.endSession(ev.SessionID, ev.Type == "closed")
+		if ev.Type == "closed" {
+			if sig, ok := s.scheduler.(interface{ Signal() }); ok {
+				sig.Signal()
+			}
+		}
 		// Older coordinators reject "closed" or only notify on error. Finish
 		// the lease, subscriber streams and pins through the coordinator.
 		if !ended && s.workerOwnsSession(ctx, wc.workerID, ev.SessionID) {

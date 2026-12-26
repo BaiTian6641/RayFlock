@@ -39,6 +39,7 @@ type GPUHealthReport struct {
 	IsBlackwell               bool                   `json:"is_blackwell"`
 	DriverMajor               int                    `json:"driver_major"`
 	SwPowerCapHealthyEnvelope bool                   `json:"sw_power_cap_healthy_envelope"`
+	FreeVRAMMeasured          bool                   `json:"free_vram_measured,omitempty"`
 	Advisories                []string               `json:"advisories,omitempty"`
 }
 
@@ -260,7 +261,7 @@ func ParseNvidiaSMICSV(csvText string, fields []string) []GPUHealthReport {
 		isBlackwell := isBlackwellGPU(name, computeCap)
 
 		totalVRAM := parseFloatAsInt64(row["memory.total"])
-		freeVRAM := parseFloatAsInt64(row["memory.free"])
+		freeVRAM, freeVRAMMeasured := parseFloatAsInt64OK(row["memory.free"])
 		powerDraw := parseFloatSafe(row["power.draw"])
 		powerLimit := parseFloatSafe(row["power.limit"])
 		tempC := parseFloatSafe(row["temperature.gpu"])
@@ -335,6 +336,7 @@ func ParseNvidiaSMICSV(csvText string, fields []string) []GPUHealthReport {
 			IsBlackwell:               isBlackwell,
 			DriverMajor:               driverMajor,
 			SwPowerCapHealthyEnvelope: swPowerCapHealthy,
+			FreeVRAMMeasured:          freeVRAMMeasured,
 			Advisories:                advisories,
 		})
 	}
@@ -414,7 +416,20 @@ func parseFloatSafe(s string) float64 {
 }
 
 func parseFloatAsInt64(s string) int64 {
-	return int64(parseFloatSafe(s))
+	v, _ := parseFloatAsInt64OK(s)
+	return v
+}
+
+func parseFloatAsInt64OK(s string) (int64, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" || strings.EqualFold(s, "n/a") || strings.HasPrefix(s, "[") {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || v < 0 {
+		return 0, false
+	}
+	return int64(v), true
 }
 
 func parseInt64Safe(s string) int64 {
