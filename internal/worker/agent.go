@@ -246,6 +246,10 @@ func (a *WorkerAgent) Run(ctx context.Context) error {
 	}
 }
 
+type freeVRAMReporter interface {
+	MeasuredFreeVRAM() map[string]int64
+}
+
 func (a *WorkerAgent) runProbe(ctx context.Context) {
 	caps, err := a.cfg.Executor.Probe(withLaunchOptions(ctx, launchOptions{policy: a.policy.Config()}))
 	if caps.WorkerID == "" {
@@ -255,14 +259,20 @@ func (a *WorkerAgent) runProbe(ctx context.Context) {
 		!caps.Verified.SoftwareRasterizer &&
 		(caps.Verified.CyclesVerified || caps.Verified.EEVEEVerified)
 
+	var probeMeasured map[string]int64
+	if rep, ok := a.cfg.Executor.(freeVRAMReporter); ok {
+		probeMeasured = rep.MeasuredFreeVRAM()
+	}
+
 	a.mu.Lock()
 	a.caps = caps
 	a.probedGPUs = caps.GPUDevices
 	if a.measuredFreeVRAM == nil {
 		a.measuredFreeVRAM = make(map[string]int64)
 	}
-	// Preserve probe-measured explicit 0 MB free VRAM across initial hello before first telemetry tick.
-	if !caps.UnifiedMemory && caps.AdmissionBudgetMB == 0 {
+	if len(probeMeasured) > 0 {
+		maps.Copy(a.measuredFreeVRAM, probeMeasured)
+	} else if !caps.UnifiedMemory && caps.AdmissionBudgetMB == 0 {
 		for _, g := range caps.GPUDevices {
 			if g.Enabled && g.UUID != "" && g.TotalVRAMMB > 0 && g.FreeVRAMMB == 0 {
 				a.measuredFreeVRAM[g.UUID] = 0

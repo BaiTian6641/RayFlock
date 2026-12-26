@@ -48,6 +48,10 @@ type workerConnDisconnector interface {
 	OnWorkerDisconnectedConn(ctx context.Context, id string, push chan<- protocol.WorkerServerMsg)
 }
 
+type workerLinkRegistrar interface {
+	RegisterWorkerLink(workerID string, push chan<- protocol.WorkerServerMsg)
+}
+
 type workerFrameSender interface {
 	HandleWorkerFrameFrom(workerID, sessionID string, rawFrame []byte) bool
 }
@@ -767,15 +771,17 @@ func (s *Server) resolveManifestHashes(ctx context.Context, manifestHash string)
 
 // --- Worker connection registry ---
 
-// Serialize admin key snapshot, registry insertion, and Scheduler registration under
-// the strict lock hierarchy adminKeysMu -> workerMu -> scheduler.mu:
-//   1. No concurrent token revocation can slip between snapshotting hello_ack and
+// Serialize admin key snapshot, single authoritative UpsertWorker, registry insertion,
+// and Scheduler link binding under the strict lock hierarchy adminKeysMu -> workerMu -> scheduler.mu:
+//   1. Worker record is written ONCE strictly before hello_ack is enqueued (so REST self-policy
+//      calls triggered by hello_ack find the row and are never overwritten by a duplicate upsert).
+//   2. No concurrent token revocation can slip between snapshotting hello_ack and
 //      inserting wc into s.workers.
-//   2. hello_ack is enqueued strictly before Scheduler sees wc.push (so keys always
-//      precede any assign_task).
+//   3. hello_ack is enqueued strictly before Scheduler sees wc.push (preceding any assign_task).
+//   4. Any live sessions held by a superseded connection that the replacement did not resume
+//      are captured before replacement and retired outside workerMu.
 func (s *Server) registerWorkerConn(ctx context.Context, rec protocol.WorkerRecord, wc *workerConn) {
 	s.adminKeysMu.Lock()
-	defer s.adminKeysMu.Unlock()
 	keys, expiries, sig := s.activeAdminKeysWithExpiry(ctx)
 	s.lastAdminKeys = sig
 	helloAck := protocol.WorkerServerMsg{
@@ -786,19 +792,45 @@ func (s *Server) registerWorkerConn(ctx context.Context, rec protocol.WorkerReco
 	}
 
 	s.workerMu.Lock()
-	defer s.workerMu.Unlock()
-	s.nextConnGen++
-	wc.connGen = s.nextConnGen
-	if prev := s.workers[rec.WorkerID]; prev != nil {
-		prev.cancel()
-	}
-	if err := wc.enqueue(helloAck); err != nil {
+	if err := s.store.UpsertWorker(ctx, rec); err != nil {
+		s.workerMu.Unlock()
+		s.adminKeysMu.Unlock()
+		s.logger.Error("register worker upsert failed", "worker_id", rec.WorkerID, "error", err)
 		wc.cancel()
 		return
 	}
+	if err := wc.enqueue(helloAck); err != nil {
+		s.workerMu.Unlock()
+		s.adminKeysMu.Unlock()
+		wc.cancel()
+		return
+	}
+	s.nextConnGen++
+	wc.connGen = s.nextConnGen
+	var superseded []string
+	if prev := s.workers[rec.WorkerID]; prev != nil {
+		for _, sid := range prev.snapshotSessionIDs() {
+			if sid != "" && sid != rec.ActiveSessionID {
+				superseded = append(superseded, sid)
+			}
+		}
+		prev.cancel()
+	}
 	s.workers[rec.WorkerID] = wc
 	s.workerConns.Store(rec.WorkerID, wc)
-	s.scheduler.OnWorkerConnected(ctx, rec, wc.push)
+	if linker, ok := s.scheduler.(workerLinkRegistrar); ok {
+		linker.RegisterWorkerLink(rec.WorkerID, wc.push)
+	} else {
+		s.scheduler.OnWorkerConnected(ctx, rec, wc.push)
+	}
+	s.workerMu.Unlock()
+	s.adminKeysMu.Unlock()
+
+	if len(superseded) > 0 {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		s.closeSessionIDsOnDisconnect(closeCtx, rec.WorkerID, superseded)
+	}
 }
 
 func (s *Server) unregisterWorkerConn(workerID string, connGen uint64) bool {

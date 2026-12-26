@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -57,6 +58,17 @@ type SubprocessExecutorConfig struct {
 type SubprocessBlenderExecutor struct {
 	cfg       SubprocessExecutorConfig
 	telemetry *TelemetryCollector
+
+	freeVRAMMu       sync.Mutex
+	measuredFreeVRAM map[string]int64
+}
+
+// MeasuredFreeVRAM returns a snapshot of the most recent probe-measured free VRAM per GPU UUID
+// (distinguishing an explicitly measured 0 MB from missing telemetry).
+func (e *SubprocessBlenderExecutor) MeasuredFreeVRAM() map[string]int64 {
+	e.freeVRAMMu.Lock()
+	defer e.freeVRAMMu.Unlock()
+	return maps.Clone(e.measuredFreeVRAM)
 }
 
 // NewSubprocessBlenderExecutor constructs a production Blender subprocess executor.
@@ -329,6 +341,9 @@ func (e *SubprocessBlenderExecutor) probe(ctx context.Context, discovered []prot
 	}
 
 	policy.VRAMReservedUserMB = max(policy.VRAMReservedUserMB, e.cfg.UserReserveMB)
+	e.freeVRAMMu.Lock()
+	e.measuredFreeVRAM = maps.Clone(measuredFree)
+	e.freeVRAMMu.Unlock()
 	caps.AdmissionBudgetMB = admissionBudget(caps, policy, measuredFree)
 
 	// Ensure AffinityFingerprint is populated.

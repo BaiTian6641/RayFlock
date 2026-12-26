@@ -141,6 +141,17 @@ func (s *Scheduler) OnWorkerConnected(ctx context.Context, w protocol.WorkerReco
 	s.signal()
 }
 
+// RegisterWorkerLink attaches an already-persisted worker's outbound push channel
+// without rewriting the worker record (prevents racing policy sync overwrites).
+func (s *Scheduler) RegisterWorkerLink(workerID string, push chan<- protocol.WorkerServerMsg) {
+	s.mu.Lock()
+	s.linksMu.Lock()
+	s.links[workerID] = push
+	s.linksMu.Unlock()
+	s.mu.Unlock()
+	s.signal()
+}
+
 func (s *Scheduler) OnWorkerDisconnected(ctx context.Context, id string) {
 	s.disconnect(ctx, id, nil, false)
 }
