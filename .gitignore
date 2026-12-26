@@ -23,7 +23,8 @@ __pycache__/
 
 # Web UI
 web/node_modules/
-web/dist/
+web/dist/*
+!web/dist/index.html
 
 # Worktrees (parallel multi-agent isolation)
 .worktrees/
