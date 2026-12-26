@@ -282,20 +282,19 @@ func (p TrayPolicy) ToOwnerPolicyConfig(knownGPUs []protocol.GPUDeviceInfo) work
 	}
 }
 
-// ToProtocolPolicy converts TrayPolicy into a wire-level protocol.WorkerPolicy for Manager sync.
+// ToProtocolPolicy sends only worker-owned fields. The schedule and shared
+// mount paths remain local and cannot be changed with a worker credential.
 func (p TrayPolicy) ToProtocolPolicy(status protocol.WorkerStatus, knownGPUs []protocol.GPUDeviceInfo) protocol.WorkerPolicy {
 	vram := p.VRAMReservedUserMB
 	cpu := p.CPUThreadLimit
 	autoexec := p.AllowAutoexec
 	return protocol.WorkerPolicy{
 		Status:             status,
-		ScheduleGrid:       cloneScheduleGrid(p.ScheduleGrid),
 		LocalOverrideMode:  p.EffectiveLocalOverrideMode(),
 		VRAMReservedUserMB: &vram,
 		CPUThreadLimit:     &cpu,
 		AllowAutoexec:      &autoexec,
 		EnabledGPUUUIDs:    p.EnabledGPUUUIDList(knownGPUs),
-		SharedMounts:       cloneStringMap(p.SharedMounts),
 	}
 }
 

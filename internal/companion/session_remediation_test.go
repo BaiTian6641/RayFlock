@@ -49,6 +49,12 @@ func TestHotMergeTargetsAndRevisionFence(t *testing.T) {
 	if old == nil || old.PayloadFilePath == "" {
 		t.Fatal("no cached frame")
 	}
+	if _, _, err = b.PushDiff(protocol.SessionDiff{Epoch: 1, Rev: 1, Class: protocol.DiffWarm}); !errors.Is(err, protocol.ErrConflict) {
+		t.Fatalf("duplicate revision: %v", err)
+	}
+	if b.LatestFrame() != old || len(b.pending) != 1 {
+		t.Fatal("rejected duplicate altered the published frame or queue")
+	}
 	if _, _, err = b.PushDiff(second); err != nil {
 		t.Fatal(err)
 	}

@@ -118,18 +118,36 @@ func TestProbeRequestsSelectedBackend(t *testing.T) {
 import os,json,sys
 def arg(k): return sys.argv[sys.argv.index(k)+1]
 assert arg("--device")==os.environ["EXPECTED_BACKEND"]
+if arg("--device") == "CPU":
+    assert "--gpu-uuids" not in sys.argv
+else:
+    assert arg("--gpu-uuids")==os.environ["EXPECTED_UUIDS"]
 with open(arg("--out"),"w") as out:
     json.dump({"device_backend":arg("--device"),"verified":{"cycles_verified":not os.getenv("FAIL_GPU"),"eevee_verified":True}},out)
 `)
 	tel := NewTelemetryCollector(TelemetryConfig{OptiXCacheDir: t.TempDir(), Runner: func(context.Context, string, ...string) ([]byte, error) {
-		return []byte("NVIDIA RTX, gpu, 580, 24000, 16000, 70, 70, Active, Not Active, 0, 43, 12.0"), nil
+		return []byte("NVIDIA RTX, gpu, 580, 24000, 16000, 70, 70, Active, Not Active, 0, 43, 12.0\nNVIDIA RTX, gpu2, 580, 12000, 8000, 70, 70, Active, Not Active, 0, 43, 12.0"), nil
 	}})
 	e := NewSubprocessBlenderExecutor(SubprocessExecutorConfig{BlenderBinary: bin, Telemetry: tel})
 	t.Setenv("EXPECTED_BACKEND", "OPTIX")
+	t.Setenv("EXPECTED_UUIDS", "gpu,gpu2")
 	t.Setenv("FAIL_GPU", "")
 	if caps, err := e.Probe(t.Context()); err != nil || primaryBackend(caps) != "OPTIX" {
 		t.Fatalf("GPU probe: %v", err)
 	}
+	t.Setenv("EXPECTED_UUIDS", "gpu2")
+	selected := func(id string) context.Context {
+		return withLaunchOptions(t.Context(), launchOptions{policy: OwnerPolicyConfig{
+			EnabledGPUUUIDsSet: true, EnabledGPUUUIDs: []string{id},
+		}})
+	}
+	if caps, err := e.Probe(selected("gpu2")); err != nil || caps.GPUDevices[0].Enabled || !caps.GPUDevices[1].Enabled {
+		t.Fatalf("filtered GPU probe: %v %+v", err, caps.GPUDevices)
+	}
+	if _, err := e.Probe(selected("absent")); err == nil || !strings.Contains(err.Error(), "absent") {
+		t.Fatalf("unavailable GPU: %v", err)
+	}
+	t.Setenv("EXPECTED_UUIDS", "gpu,gpu2")
 	t.Setenv("FAIL_GPU", "1")
 	if _, err := e.Probe(t.Context()); err == nil {
 		t.Fatal("EEVEE alone promoted failed GPU")

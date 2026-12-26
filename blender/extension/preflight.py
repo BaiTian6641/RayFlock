@@ -201,11 +201,11 @@ def _run_child(command, env):
 
 
 def _traced_request(folder, notes, tracer, report):
-    if not report["ok"]:
-        raise RuntimeError("RayFlock asset tracing failed")
-    missing = report["preflight"]["missing_files"]
+    missing = report.get("missing_assets") or report.get("preflight", {}).get("missing_files")
     if missing:
         raise ValueError("Resolve missing assets before submitting · " + ", ".join(missing))
+    if not report["ok"] or missing is None:
+        raise RuntimeError("RayFlock asset tracing failed")
 
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     tracer.validate_manifest(manifest)

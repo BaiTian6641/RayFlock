@@ -10,11 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -73,11 +73,13 @@ type yieldInfo struct {
 type WorkerAgent struct {
 	cfg       WorkerAgentConfig
 	client    *http.Client
+	casClient *http.Client
 	policy    *LocalPolicyEngine
 	telemetry *TelemetryCollector
 	cacheDir  string
 
 	mu            sync.Mutex
+	adminKeys     []ed25519.PublicKey
 	execWG        sync.WaitGroup
 	wsConn        *websocket.Conn
 	wsWriteMu     sync.Mutex
@@ -86,6 +88,7 @@ type WorkerAgent struct {
 	probedGPUs    []protocol.GPUDeviceInfo
 	activeTasks   map[string]*runningTask
 	activeSession *activeWarmSession
+	sessionMu     sync.Mutex // serialize replacement while the old pump drains
 	lastStatus    protocol.WorkerStatus
 }
 
@@ -111,7 +114,7 @@ func NewWorkerAgent(cfg WorkerAgentConfig) (*WorkerAgent, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{} // Large transfers are bounded by the assignment context.
+		client = &http.Client{Timeout: 60 * time.Second}
 	}
 	policy := cfg.Policy
 	if policy == nil {
@@ -140,15 +143,40 @@ func NewWorkerAgent(cfg WorkerAgentConfig) (*WorkerAgent, error) {
 		return nil, fmt.Errorf("create worker sandbox dir: %w", err)
 	}
 
+	cfg.AdminPublicKeys = copyAdminKeys(cfg.AdminPublicKeys)
 	return &WorkerAgent{
 		cfg:         cfg,
 		client:      client,
+		casClient:   newCASClient(client),
+		adminKeys:   cfg.AdminPublicKeys,
 		policy:      policy,
 		telemetry:   tel,
 		cacheDir:    cacheDir,
 		activeTasks: make(map[string]*runningTask),
 		lastStatus:  protocol.WorkerDetected,
 	}, nil
+}
+
+// Preserve caller TLS, authentication and proxy settings, but never apply a
+// control request's wall-clock timeout to a streaming CAS body.
+func newCASClient(control *http.Client) *http.Client {
+	client := *control
+	client.Timeout = 0
+	transport := client.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	if base, ok := transport.(*http.Transport); ok {
+		tr := base.Clone()
+		if tr.DialContext == nil {
+			tr.DialContext = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+		}
+		if tr.ResponseHeaderTimeout == 0 {
+			tr.ResponseHeaderTimeout = 60 * time.Second
+		}
+		client.Transport = tr
+	}
+	return &client
 }
 
 // Policy exposes the local owner policy engine (e.g. for Tray UI toggles).
@@ -213,6 +241,7 @@ func (a *WorkerAgent) runProbe(ctx context.Context) {
 	a.mu.Lock()
 	a.caps = caps
 	a.probedGPUs = caps.GPUDevices
+	a.recalculateBudgetLocked(a.policy.Config())
 	a.probedOK = verified
 	if !verified {
 		a.lastStatus = protocol.WorkerDetected
@@ -247,6 +276,8 @@ func (a *WorkerAgent) runSessionOnce(ctx context.Context) error {
 		a.mu.Lock()
 		if a.wsConn == conn {
 			a.wsConn = nil
+			// Delivered keys are scoped to this Manager connection.
+			a.adminKeys = a.cfg.AdminPublicKeys
 		}
 		a.mu.Unlock()
 		_ = conn.Close(websocket.StatusNormalClosure, "worker disconnecting")
@@ -348,11 +379,10 @@ func (a *WorkerAgent) readLoop(ctx context.Context, conn *websocket.Conn) error 
 		if msg.Type == "session_cancel" && msg.Session == nil && msg.Diff == nil && (msg.Rev != 0 || msg.Epoch != 0 || msg.SessionID != "") {
 			msg.Diff = &protocol.SessionDiff{SessionID: msg.SessionID, Epoch: msg.Epoch, Rev: msg.Rev}
 		}
-		msgCtx := ctx
-		if msg.Type == "start_session" || msg.Type == "session_resync" {
-			msgCtx = withLaunchOptions(ctx, launchOptions{Codec: sessionCodec(data, msg.Codec)})
+		if msg.SessionCodec == "" && (msg.Type == "start_session" || msg.Type == "session_resync") {
+			msg.SessionCodec = sessionCodec(data, msg.Codec)
 		}
-		a.handleServerMessage(msgCtx, msg.WorkerServerMsg)
+		a.handleServerMessage(ctx, msg.WorkerServerMsg)
 	}
 }
 
@@ -363,9 +393,17 @@ func (a *WorkerAgent) handleServerMessage(ctx context.Context, msg protocol.Work
 			Type:      "pong",
 			Timestamp: a.now(),
 		})
-	case "policy_update":
+	case "hello_ack", "policy_update":
+		// A hello replaces the previous connection's trust set, including
+		// when the Manager omits an empty list. Policy deltas may omit keys.
+		if msg.Type == "hello_ack" || msg.AdminPublicKeys != nil {
+			keys := copyAdminKeys(msg.AdminPublicKeys)
+			a.mu.Lock()
+			a.adminKeys = keys
+			a.mu.Unlock()
+		}
 		if msg.Policy != nil {
-			a.policy.ApplyManagerPolicy(*msg.Policy)
+			a.applyPolicy(*msg.Policy)
 			hb, decision := a.buildHeartbeat(ctx)
 			if decision.YieldActiveTask {
 				a.yieldAllActiveTasks(decision.YieldErrorClass, decision.YieldNoStrike, decision.Reason)
@@ -494,7 +532,7 @@ func (a *WorkerAgent) executeAssignedTask(
 		a.reportTaskFailure(parentCtx, rt, protocol.ErrClassUserYield, "EEVEE GPU disabled or unavailable", 0, true)
 		return
 	}
-	taskCtx = withLaunchOptions(taskCtx, launchOptions{EnvOverrides: env})
+	taskCtx = a.withSceneOptions(taskCtx, env, job)
 	if task.Kind == protocol.TaskFinalizeMerge {
 		a.executeFinalizeTask(parentCtx, taskCtx, rt, task, job, contributions, sandboxDir, blendPath, outputDir, caps)
 		return
@@ -534,13 +572,15 @@ func (a *WorkerAgent) executeAssignedTask(
 
 	completion := protocol.TaskCompletion{PeakVRAMMB: res.PeakVRAMMB, DurationMS: res.DurationMS}
 	if task.Kind != protocol.TaskScoutFrame {
-		art, err := a.uploadArtifact(taskCtx, task, job.JobID, res.OutputPath, 0)
+		var auxiliary []string
+		if task.Kind == protocol.TaskRenderFrame {
+			auxiliary = res.FileOutputPaths
+		}
+		err := a.uploadOutputs(taskCtx, task, job.JobID, outputDir, res.OutputPath, auxiliary, &completion)
 		if err != nil {
 			a.handleTaskError(parentCtx, rt, err)
 			return
 		}
-		completion.OutputBlobSHA256 = art.BlobSHA256
-		completion.Artifacts = []protocol.Artifact{art}
 		completion.SamplesPerSec = res.SamplesPerSec
 	}
 	if task.Kind == protocol.TaskRenderSampleRange {
@@ -625,28 +665,9 @@ func (a *WorkerAgent) executeFinalizeTask(
 		finalPath = finRes.MergedEXRPath
 	}
 	completion := protocol.TaskCompletion{DurationMS: finRes.DurationMS}
-	// Scheduler and store both select the last FINAL_OUTPUT as primary.
-	paths := append(slices.Clone(finRes.FileOutputPaths), finalPath)
-	names := make(map[string]int, len(paths))
-	for _, path := range paths {
-		names[filepath.Base(path)]++
-	}
-	for i, path := range paths {
-		if err := verifyOutput(path, outputDir); err != nil {
-			a.handleTaskError(parentCtx, rt, err)
-			return
-		}
-		art, err := a.uploadArtifact(taskCtx, task, job.JobID, path, i)
-		if err != nil {
-			a.handleTaskError(parentCtx, rt, err)
-			return
-		}
-		if i == len(paths)-1 {
-			completion.OutputBlobSHA256 = art.BlobSHA256
-		} else if names[art.Name] > 1 {
-			art.Name = fmt.Sprintf("file_%d_%s", i, art.Name)
-		}
-		completion.Artifacts = append(completion.Artifacts, art)
+	if err := a.uploadOutputs(taskCtx, task, job.JobID, outputDir, finalPath, finRes.FileOutputPaths, &completion); err != nil {
+		a.handleTaskError(parentCtx, rt, err)
+		return
 	}
 	if taskCtx.Err() != nil {
 		a.handleTaskError(parentCtx, rt, taskCtx.Err())
@@ -660,6 +681,39 @@ func (a *WorkerAgent) executeFinalizeTask(
 		Completion: &completion,
 		Timestamp:  a.now(),
 	})
+}
+
+// The frozen protocol and store support FRAME_OUTPUT for rendered files and
+// FINAL_OUTPUT for replay files. The scheduler selects the first frame or last
+// final, so retain the primary's name, hash and position even on collisions.
+func (a *WorkerAgent) uploadOutputs(ctx context.Context, task protocol.Task, jobID, dir, primary string, auxiliary []string, completion *protocol.TaskCompletion) error {
+	mainIndex := 0
+	if task.Kind == protocol.TaskFinalizeMerge {
+		mainIndex = len(auxiliary)
+	}
+	paths := slices.Insert(slices.Clone(auxiliary), mainIndex, primary)
+	names := map[string]bool{filepath.Base(primary): true}
+	for _, path := range paths {
+		if err := verifyOutput(path, dir); err != nil {
+			return err
+		}
+	}
+	for i, path := range paths {
+		art, err := a.uploadArtifact(ctx, task, jobID, path, i)
+		if err != nil {
+			return err
+		}
+		if i == mainIndex {
+			completion.OutputBlobSHA256 = art.BlobSHA256
+		} else {
+			for names[art.Name] {
+				art.Name = fmt.Sprintf("file_%d_%s", i, art.Name)
+			}
+			names[art.Name] = true
+		}
+		completion.Artifacts = append(completion.Artifacts, art)
+	}
+	return nil
 }
 
 func (a *WorkerAgent) uploadArtifact(ctx context.Context, task protocol.Task, jobID, path string, index int) (protocol.Artifact, error) {
@@ -795,10 +849,12 @@ func (a *WorkerAgent) buildHeartbeat(ctx context.Context) (protocol.WorkerHeartb
 	if a.activeSession != nil {
 		activeSessionID = a.activeSession.session.SessionID
 	}
+	// The tray can update the shared policy independently of Manager messages.
+	polCfg := a.policy.Config()
+	a.recalculateBudgetLocked(polCfg)
 	caps := a.caps
 	a.mu.Unlock()
 
-	polCfg := a.policy.Config()
 	caps.GPUDevices = effectiveGPUs(caps.GPUDevices, polCfg)
 	uma := a.readUMAPressure(ctx)
 	idleSec := a.readIdleSeconds(ctx)
@@ -882,11 +938,46 @@ func effectiveGPUs(devices []protocol.GPUDeviceInfo, policy OwnerPolicyConfig) [
 	return out
 }
 
+func (a *WorkerAgent) applyPolicy(policy protocol.WorkerPolicy) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.policy.ApplyManagerPolicy(policy)
+	a.recalculateBudgetLocked(a.policy.Config())
+}
+
+func (a *WorkerAgent) recalculateBudgetLocked(policy OwnerPolicyConfig) {
+	a.caps.AdmissionBudgetMB = admissionBudget(a.caps, policy)
+}
+
+func admissionBudget(caps protocol.NodeCapabilities, policy OwnerPolicyConfig) int64 {
+	reserve := max(int64(0), policy.VRAMReservedUserMB)
+	if caps.UnifiedMemory {
+		return conservativeUMABudgetMB(caps.SystemRAMMB, reserve)
+	}
+	if len(caps.GPUDevices) == 0 {
+		return max(0, caps.SystemRAMMB-reserve)
+	}
+	// VRAM is not pooled. Keep the probe's largest-device rule, bounded by
+	// currently available memory when the provider reports it.
+	var best int64
+	for _, gpu := range caps.GPUDevices {
+		if gpu.Enabled && policy.allowsGPU(gpu.UUID) {
+			available := gpu.TotalVRAMMB - reserve
+			if gpu.FreeVRAMMB > 0 {
+				available = min(available, gpu.FreeVRAMMB)
+			}
+			best = max(best, available)
+		}
+	}
+	return best
+}
+
 func (a *WorkerAgent) currentCapabilities(policy OwnerPolicyConfig) protocol.NodeCapabilities {
 	a.mu.Lock()
 	caps := a.caps
 	a.mu.Unlock()
 	caps.GPUDevices = effectiveGPUs(caps.GPUDevices, policy)
+	caps.AdmissionBudgetMB = admissionBudget(caps, policy)
 	if policy.EnabledGPUUUIDsSet && primaryBackend(caps) == "CPU" {
 		caps.Verified.EEVEEVerified = false
 	}
@@ -908,16 +999,21 @@ func selectedUUIDs(caps protocol.NodeCapabilities, backend string) []string {
 // Telemetry must never promote a device that did not pass the readiness probe.
 func (a *WorkerAgent) refreshTelemetry(ctx context.Context) {
 	reports, err := a.telemetry.QueryGPUs(ctx)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	defer func() { a.recalculateBudgetLocked(a.policy.Config()) }()
 	if err != nil || len(reports) == 0 {
 		return
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
 	devices := slices.Clone(a.probedGPUs)
 	if devices == nil {
 		devices = slices.Clone(a.caps.GPUDevices)
 	}
 	for i, old := range devices {
+		// A partial nvidia-smi result cannot certify a missing GPU.
+		if strings.EqualFold(old.Vendor, "NVIDIA") {
+			devices[i].Enabled = false
+		}
 		for _, r := range reports {
 			if old.UUID == r.Device.UUID {
 				updated := r.Device
@@ -931,15 +1027,35 @@ func (a *WorkerAgent) refreshTelemetry(ctx context.Context) {
 	a.caps.GPUDevices = devices
 }
 
+func copyAdminKeys[T ~[]byte](keys []T) []ed25519.PublicKey {
+	out := make([]ed25519.PublicKey, 0, len(keys))
+	for _, key := range keys {
+		if len(key) == ed25519.PublicKeySize {
+			out = append(out, ed25519.PublicKey(slices.Clone(key)))
+		}
+	}
+	return out
+}
+
+func (a *WorkerAgent) withSceneOptions(ctx context.Context, env map[string]string, job protocol.Job) context.Context {
+	return withLaunchOptions(ctx, launchOptions{
+		EnvOverrides:   env,
+		verifyAutoexec: func() bool { return a.autoexecAllowed(job) },
+	})
+}
+
 func (a *WorkerAgent) autoexecAllowed(job protocol.Job) bool {
-	if !job.AllowAutoexec || !a.policy.Config().AllowAutoexec || !protocol.IsValidSHA256Hex(job.ManifestHash) || len(job.AutoexecGrantSig) != ed25519.SignatureSize {
+	if !job.AllowAutoexec || !protocol.IsValidSHA256Hex(job.ManifestHash) || len(job.AutoexecGrantSig) != ed25519.SignatureSize {
 		return false
 	}
-	if len(a.cfg.AdminPublicKeys) == 0 {
-		return true
+	a.mu.Lock()
+	keys := a.adminKeys
+	a.mu.Unlock()
+	if len(keys) == 0 || !a.policy.Config().AllowAutoexec {
+		return false
 	}
 	payload := []byte(auth.AutoexecGrantDomain + strings.ToLower(job.ManifestHash))
-	for _, key := range a.cfg.AdminPublicKeys {
+	for _, key := range keys {
 		if len(key) == ed25519.PublicKeySize && ed25519.Verify(key, payload, job.AutoexecGrantSig) {
 			return true
 		}
@@ -956,7 +1072,7 @@ func (a *WorkerAgent) prepareScene(ctx context.Context, job *protocol.Job, dir s
 		if err != nil {
 			return "", nil, err
 		}
-		if inline != nil && !reflect.DeepEqual(*inline, m) {
+		if inline != nil && !protocol.ManifestsEqual(*inline, m) {
 			return "", nil, &TaskExecError{Class: protocol.ErrClassFatal, Detail: "inline manifest differs from Manager CAS"}
 		}
 		job.Spec.Manifest = &m
@@ -1057,12 +1173,8 @@ func (a *WorkerAgent) materializeManifest(ctx context.Context, manifest protocol
 			return "", err
 		}
 		// Check shared mount hint first before downloading over network.
-		if entry.SharedHint != "" {
-			if sharedPath, ok := resolveSharedMount(polCfg.SharedMounts, entry.SharedHint); ok {
-				if err := copyVerified(ctx, sharedPath, dst, entry.SHA256); err == nil {
-					continue
-				}
-			}
+		if entry.SharedHint != "" && copySharedMount(ctx, polCfg.SharedMounts, entry.SharedHint, dst, entry.SHA256) == nil {
+			continue
 		}
 		if err := a.ensureLocalBlob(ctx, entry.SHA256); err != nil {
 			return "", err
@@ -1191,7 +1303,7 @@ func (a *WorkerAgent) openManagerBlobHTTP(ctx context.Context, sha string) (io.R
 	}
 	req.Header.Set("Accept-Encoding", "zstd")
 
-	resp, err := a.client.Do(req)
+	resp, err := a.casClient.Do(req)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1248,7 +1360,7 @@ func (a *WorkerAgent) uploadFileToManagerCAS(ctx context.Context, filePath strin
 		_ = writer.CloseWithError(err)
 		done <- err
 	}()
-	resp, err := a.client.Do(req)
+	resp, err := a.casClient.Do(req)
 	_ = reader.Close()
 	streamErr := <-done
 	if err != nil {
@@ -1350,27 +1462,31 @@ func selectBlenderBinary(caps protocol.NodeCapabilities, requestedVersion string
 	return ""
 }
 
-func resolveSharedMount(mounts map[string]string, hint string) (string, bool) {
-	if len(mounts) == 0 || hint == "" {
-		return "", false
-	}
+func copySharedMount(ctx context.Context, mounts map[string]string, hint, dst, sha string) error {
 	prefix, rel, ok := strings.Cut(hint, ":")
-	if !ok {
-		return "", false
-	}
-	base, exists := mounts[prefix]
-	if !exists || base == "" {
-		return "", false
+	base := mounts[prefix]
+	if !ok || base == "" {
+		return protocol.ErrInvalidPath
 	}
 	cleanRel, err := protocol.SanitizeVirtualPath(strings.TrimLeft(rel, "/"))
 	if err != nil {
-		return "", false
+		return err
 	}
-	candidate := filepath.Join(base, filepath.FromSlash(cleanRel))
-	if _, err := os.Stat(candidate); err == nil {
-		return candidate, true
+	// Open relative to the mount and verify that same descriptor. Never
+	// resolve a hint to a pathname and reopen it outside the root.
+	in, err := os.OpenInRoot(base, filepath.FromSlash(cleanRel))
+	if err != nil {
+		return err
 	}
-	return "", false
+	defer func() { _ = in.Close() }()
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return protocol.ErrInvalidPath
+	}
+	return installVerified(ctx, in, dst, sha)
 }
 
 func sanitizeFileToken(s string) string {

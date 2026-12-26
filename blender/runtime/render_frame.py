@@ -65,14 +65,18 @@ def main():
         samples = scene.eevee.taa_render_samples
     fmt = spec.get("output_format") or "PNG"
     path = common.output_path(spec, "scout" if scout else f"frame_{scene.frame_current:04}", fmt)
-    compat.redirect_file_output_nodes(scene, path.parent / "file_outputs")
+    file_outputs = Path(spec.get("output_dir") or path.parent).absolute() / "file_outputs"
+    output_dirs = compat.redirect_file_output_nodes(scene, file_outputs)
     if scout or spec.get("raw"):
         scene.render.use_compositing = False
     compat.set_image_format(scene.render.image_settings, fmt, spec.get("color_depth"),
                             spec.get("exr_codec"), spec.get("quality"))
     with common.atomic_path(path) as temp:
         common.render(scene, temp)
-    return {"output_path": str(path), "device_backend": backend, "scout": scout,
+    auxiliary = sorted(str(p) for directory in output_dirs for p in Path(directory).rglob("*")
+                       if not p.is_symlink() and p.is_file() and p.stat().st_size > 0)
+    return {"output_path": str(path), "file_output_paths": auxiliary,
+            "device_backend": backend, "scout": scout,
             "peak_memory_mb": peak_rss_mb(), "peak_vram_mb": estimate_vram_mb(scene, backend),
             "vram_is_estimate": True, "samples_per_sec": samples / (time.perf_counter() - start),
             "duration_ms": common.elapsed_ms(start)}

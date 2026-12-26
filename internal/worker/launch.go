@@ -15,9 +15,9 @@ import (
 // Launch-only options missing from the frozen finalize and warm executor DTOs.
 // Keep them scoped to one invocation, never the parent process environment.
 type launchOptions struct {
-	EnvOverrides map[string]string
-	Codec        string
-	policy       OwnerPolicyConfig
+	EnvOverrides   map[string]string
+	verifyAutoexec func() bool
+	policy         OwnerPolicyConfig
 }
 type launchKey struct{}
 
@@ -111,6 +111,9 @@ func resolvedFile(path string, roots ...string) (string, error) {
 }
 
 func verifyOutput(path string, roots ...string) error {
+	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
+		return &TaskExecError{Class: protocol.ErrClassFatal, Detail: fmt.Sprintf("missing or non-regular render output %q", path), Cause: err}
+	}
 	if _, err := resolvedFile(path, roots...); err != nil {
 		return &TaskExecError{Class: protocol.ErrClassFatal, Detail: err.Error(), Cause: err}
 	}

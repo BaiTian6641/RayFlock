@@ -8,6 +8,7 @@ IsValidSHA256Hex, ValidateManifest) and internal/cas/sandbox.go (.rayflock_tx gu
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import posixpath
@@ -165,6 +166,26 @@ def check_case_collisions(paths: Iterable[str]) -> dict[str, str]:
             )
         seen_lower[low] = vp
     return seen_lower
+
+
+def canonical_manifest_bytes(manifest: dict[str, Any]) -> bytes:
+    """Match encoding/json.Marshal on protocol.Manifest as used for CAS upload."""
+    # The CLI re-encodes structs in declared field order and omits empty optionals.
+    payload = {key: manifest[key] for key in ("schema_version", "main_blend_path", "blender_version")}
+    if manifest.get("ocio_config_path"):
+        payload["ocio_config_path"] = manifest["ocio_config_path"]
+    entries = []
+    for item in manifest["entries"]:
+        entry = {key: item[key] for key in ("virtual_path", "sha256", "size_bytes", "category")}
+        if item.get("shared_hint"):
+            entry["shared_hint"] = item["shared_hint"]
+        entries.append(entry)
+    payload["entries"] = entries
+    if manifest.get("preflight_notes"):
+        payload["preflight_notes"] = manifest["preflight_notes"]
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    escapes = {ord(c): f"\\u{ord(c):04x}" for c in "<>&\u2028\u2029"}
+    return raw.translate(escapes).encode("utf-8")
 
 
 def validate_manifest(manifest: dict[str, Any], *, reject_reserved_tx_dir: bool = True) -> None:

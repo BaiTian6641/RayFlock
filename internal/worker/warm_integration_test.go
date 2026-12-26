@@ -19,6 +19,9 @@ func TestBlenderWarmSessionSmoke(t *testing.T) {
 		var err error
 		bin, err = exec.LookPath("blender")
 		if err != nil {
+			if os.Getenv("RAYFLOCK_REQUIRE_BLENDER") == "1" {
+				t.Fatalf("RAYFLOCK_REQUIRE_BLENDER=1 but Blender is unavailable: %v", err)
+			}
 			t.Skip("Blender not installed")
 		}
 	}
@@ -36,11 +39,10 @@ func TestBlenderWarmSessionSmoke(t *testing.T) {
 		t.Fatalf("create Blender fixture: %v\n%s", err, out)
 	}
 	executor := NewSubprocessBlenderExecutor(SubprocessExecutorConfig{BlenderBinary: bin, ScriptsDir: scripts, WarmFrameStdout: true})
-	ctx = withLaunchOptions(ctx, launchOptions{Codec: "PNG_SDR8"})
 	h, err := executor.StartWarmSession(ctx, protocol.WarmSessionStartSpec{
 		BlendPath: filepath.Join(dir, "scene_gate4a_alpha.blend"), SandboxDir: dir,
 		Session:     protocol.WarmSession{SessionID: "smoke", Epoch: 2, Engine: protocol.EngineCycles},
-		ResolutionX: 32, ResolutionY: 24, DeviceBackend: "CPU",
+		ResolutionX: 32, ResolutionY: 24, DeviceBackend: "CPU", Codec: "png_sdr8",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -114,7 +116,9 @@ light=N(type="LIGHT",data=N(energy=1))
 scene=N(objects={"Key":light},render=N(resolution_x=40,resolution_y=24,engine="CYCLES",use_persistent_data=True))
 worker.__init__.__globals__["load_snapshot"]=lambda cfg: scene
 spec=ns["common"].read_spec()
+assert spec["codec"] == "RGBA16F_ZSTD"
 sess=worker(spec)
+assert sess.codec == 3
 sess.event("ready")
 for line in sys.stdin:
     cmd=json.loads(line)
@@ -137,7 +141,7 @@ for line in sys.stdin:
 		t.Fatal(err)
 	}
 	ex := NewSubprocessBlenderExecutor(SubprocessExecutorConfig{BlenderBinary: bin, ScriptsDir: scripts, WarmFrameStdout: true, WarmReadyTimeout: 5 * time.Second})
-	h, err := ex.StartWarmSession(t.Context(), protocol.WarmSessionStartSpec{Session: protocol.WarmSession{SessionID: "wire", Epoch: 4}, SandboxDir: dir, BlendPath: blend})
+	h, err := ex.StartWarmSession(t.Context(), protocol.WarmSessionStartSpec{Session: protocol.WarmSession{SessionID: "wire", Epoch: 4}, Codec: "rgba16f_zstd", SandboxDir: dir, BlendPath: blend})
 	if err != nil {
 		t.Fatal(err)
 	}

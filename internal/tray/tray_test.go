@@ -354,7 +354,13 @@ func TestManagerPolicySync(t *testing.T) {
 		mu.Lock()
 		receivedAuth = r.Header.Get("Authorization")
 		receivedPath = r.URL.Path
-		_ = json.NewDecoder(r.Body).Decode(&receivedPol)
+		receivedPol = protocol.WorkerPolicy{}
+		if err := json.NewDecoder(r.Body).Decode(&receivedPol); err != nil {
+			t.Error(err)
+		}
+		if r.Method != http.MethodPut || receivedPol.ScheduleGrid != nil || receivedPol.SharedMounts != nil {
+			t.Errorf("worker policy contains restricted fields: %+v", receivedPol)
+		}
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -380,12 +386,12 @@ func TestManagerPolicySync(t *testing.T) {
 	if _, err := ctrl.UpdatePolicy(context.Background(), TrayPolicyPatch{
 		VRAMReservedUserMB: &vram,
 		CPUThreadLimit:     &cpu,
+		SharedMounts:       map[string]string{"private": t.TempDir()},
 	}); err != nil {
 		t.Fatalf("UpdatePolicy: %v", err)
 	}
 
 	mu.Lock()
-	defer mu.Unlock()
 	if receivedPath != "/api/v1/nodes/wrk-blackwell-01/policy" {
 		t.Fatalf("sync path = %q, want /api/v1/nodes/wrk-blackwell-01/policy", receivedPath)
 	}
@@ -403,6 +409,15 @@ func TestManagerPolicySync(t *testing.T) {
 	}
 	if len(receivedPol.EnabledGPUUUIDs) != 1 || receivedPol.EnabledGPUUUIDs[0] != "GPU-bw-01" {
 		t.Fatalf("sync EnabledGPUUUIDs = %v", receivedPol.EnabledGPUUUIDs)
+	}
+	mu.Unlock()
+	if _, err := ctrl.ToggleGPU(t.Context(), "GPU-bw-01", false); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if receivedPol.EnabledGPUUUIDs == nil || len(receivedPol.EnabledGPUUUIDs) != 0 {
+		t.Fatalf("expected explicit empty allowlist, got %#v", receivedPol.EnabledGPUUUIDs)
 	}
 
 	snap := ctrl.Snapshot(context.Background())

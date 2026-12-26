@@ -12,6 +12,7 @@ Runnable BOTH ways:
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -36,6 +37,7 @@ from asset_tracer.path_utils import (
     ManifestValidationError,
     blender_relative_path,
     build_cas_vpath,
+    canonical_manifest_bytes,
     check_case_collisions,
     is_valid_sha256_hex,
     sanitize_filename,
@@ -63,6 +65,16 @@ BLENDER_EXE = os.environ.get("BLENDER_EXE", "/Applications/Blender.app/Contents/
 
 class TestPathUtilsAndWave0Parity(unittest.TestCase):
     """Exact parity checks against Go's internal/protocol/validate.go & protocol_test.go."""
+
+    def test_canonical_manifest_bytes(self):
+        entry = dict(category="blend", size_bytes=7, sha256="a" * 64, virtual_path="main.blend")
+        manifest = dict(entries=[entry], preflight_notes=["光<&>\u2028\u2029"], blender_version="5.3.1",
+                        main_blend_path="main.blend", schema_version=1)
+        expected = ('{"schema_version":1,"main_blend_path":"main.blend","blender_version":"5.3.1",'
+                    '"entries":[{"virtual_path":"main.blend","sha256":"' + "a" * 64 +
+                    '","size_bytes":7,"category":"blend"}],'
+                    '"preflight_notes":["光\\u003c\\u0026\\u003e\\u2028\\u2029"]}')
+        self.assertEqual(canonical_manifest_bytes(manifest), expected.encode("utf-8"))
 
     def test_sanitize_virtual_path_valid_vectors(self):
         valid = [
@@ -1013,8 +1025,35 @@ def _run_blender_e2e_suite() -> None:
         assert len(trace_lines) == 1 and trace_lines[0]["ok"] is True, cli_proc.stdout
         unpacked_types = {u["datablock_type"] for u in trace_lines[0]["preflight"]["unpacked_assets"]}
         assert {"sound", "font"}.issubset(unpacked_types), unpacked_types
-        cli_manifest = json.loads(Path(trace_lines[0]["manifest_path"]).read_text(encoding="utf-8"))
+        raw_manifest = Path(trace_lines[0]["manifest_path"]).read_bytes()
+        cli_manifest = json.loads(raw_manifest)
         validate_manifest(cli_manifest)
+        assert raw_manifest == canonical_manifest_bytes(trace_lines[0]["manifest"])
+        assert hashlib.sha256(raw_manifest).hexdigest() == trace_lines[0]["manifest_sha256"] == trace_lines[0]["manifest_hash"]
+
+        # Remove part of the dependency closure, then exercise both CLI modes.
+        mc_1.unlink()
+        mc_2.unlink()
+        for diagnostic in (False, True):
+            stage = root / ("inspection" if diagnostic else "rejected")
+            reply = root / "result.json"
+            args = [*cli_proc.args, "--output-dir", str(stage), "--json-out", str(reply)]
+            if diagnostic:
+                args.append("--allow-missing")
+            attempt = subprocess.run(args, env=env_cli, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, text=True, timeout=120)
+            assert (attempt.returncode == 0) == diagnostic, attempt.stdout
+            report = json.loads(reply.read_bytes())
+            assert report == next(json.loads(line[len(tracer.TRACE_JSON_MARKER):])
+                                  for line in attempt.stdout.splitlines()
+                                  if line.startswith(tracer.TRACE_JSON_MARKER))
+            assert report["ok"] is diagnostic and report["missing_assets"], report
+            assert any("clip_0001.png" in item for item in report["missing_assets"]), report
+            if diagnostic:
+                assert any(note.startswith("MISSING:") for note in report["manifest"]["preflight_notes"])
+            else:
+                assert report["error_code"] == "INCOMPLETE_CLOSURE"
+                assert "manifest_path" not in report and not (stage / "manifest.json").exists()
 
         # Delete source and verify relocated CLI sandbox opens with MovieClip + unpacked audio & font!
         shutil.rmtree(cli_src)

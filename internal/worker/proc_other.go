@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 func startUnixPlatformHelpers(_ int, _ ProcessSupervisionOpts) (func() error, error) {
@@ -65,13 +66,13 @@ func detectLinuxSessionType() string {
 			return "docker"
 		}
 	}
+	if os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "" {
+		return "interactive"
+	}
 	if os.Getenv("INVOCATION_ID") != "" {
 		return "headless_systemd"
 	}
-	if os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
-		return "headless"
-	}
-	return "interactive"
+	return "headless"
 }
 
 // ReadUMAPressure derives memory pressure from Linux /proc/meminfo.
@@ -80,9 +81,13 @@ func ReadUMAPressure(_ context.Context) UMAPressure {
 	return pressure
 }
 
-// ReadUserIdleSeconds returns 0 on headless Linux nodes (overrideable via policy hooks).
-func ReadUserIdleSeconds(_ context.Context) int {
-	return 0
+// ReadUserIdleSeconds reports desktop inactivity or IdleUnsupported.
+func ReadUserIdleSeconds(ctx context.Context) int {
+	x11, wayland := os.Getenv("DISPLAY") != "", os.Getenv("WAYLAND_DISPLAY") != ""
+	if !x11 && !wayland {
+		return IdleUnsupported
+	}
+	return desktopIdleSeconds(ctx, defaultCommandRunner, x11, wayland, os.Getenv("XDG_SESSION_ID"), time.Now())
 }
 
 // IsOnBattery inspects Linux /sys/class/power_supply/*/status for discharging batteries.

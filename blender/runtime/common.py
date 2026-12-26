@@ -30,6 +30,7 @@ def arguments(probe=False):
     parser.add_argument("--frame-mode", default="", help="optional frame transport mode (stdout|tcp|file)")
     parser.add_argument("--device", help="override device_backend, e.g. CPU")
     if probe:
+        parser.add_argument("--gpu-uuids", help="comma-separated Cycles device IDs or GPU UUIDs")
         parser.add_argument("--require-hw-gpu", action="store_true")
         parser.add_argument("--graphics-child", action="store_true", help=argparse.SUPPRESS)
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []

@@ -49,11 +49,12 @@ func (e *SubprocessBlenderExecutor) StartWarmSession(
 	}
 
 	specPath := filepath.Join(sessionDir, "warm_session_spec.json")
-	wire := struct {
-		protocol.WarmSessionStartSpec
-		Codec string `json:"codec,omitempty"`
-	}{spec, opts.Codec}
-	specBytes, err := json.MarshalIndent(wire, "", "  ")
+	codec, ok := protocol.NormalizeFrameCodecName(spec.Codec)
+	if !ok {
+		return nil, fmt.Errorf("unsupported RFVF codec %q", spec.Codec)
+	}
+	spec.Codec = codec
+	specBytes, err := json.MarshalIndent(spec, "", "  ")
 	if err != nil {
 		return nil, err
 	}

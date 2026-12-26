@@ -8,6 +8,8 @@ CLI usage:
         [--smart-unpack] [--smart-unpack-min-bytes 1048576] \
         [--ocio-config /path/to/config.ocio] [--dirty-map /path/to/dirty.json]
 
+Use --allow-missing only for diagnostic inspection of incomplete closures.
+
 Also importable inside Blender via `trace_current_blend(...)` and
 `trace_blend_file(...)`.
 """
@@ -43,6 +45,7 @@ from .path_utils import (
     TX_CACHE_DIR_NAME,
     blender_relative_path,
     build_cas_vpath,
+    canonical_manifest_bytes,
     check_case_collisions,
     sanitize_filename,
     sanitize_segment,
@@ -1083,6 +1086,7 @@ def trace_blend_file(
     ocio_config: Optional[str | Path] = None,
     dirty_map: Optional[dict[str, dict[str, Any]]] = None,
     already_snapshot: bool = False,
+    allow_missing: bool = False,
 ) -> dict[str, Any]:
     """Execute the full 4-step Pre-Open CAS Closure on an isolated snapshot copy.
 
@@ -1323,6 +1327,16 @@ def trace_blend_file(
         for miss in preflight.missing_files:
             preflight.add_note("MISSING: " + miss)
 
+        missing = sorted({note.strip().split(":", 1)[1].strip() for note in preflight.notes
+                          if note.strip().upper().startswith("MISSING:")})
+        if missing and not allow_missing:
+            return {
+                "ok": False,
+                "error_code": "INCOMPLETE_CLOSURE",
+                "error": "Missing asset dependencies",
+                "missing_assets": missing,
+            }
+
         entries = stage.manifest_entries()
         # Validate zero cross-OS case-insensitive collisions across all manifest entries.
         check_case_collisions([e["virtual_path"] for e in entries])
@@ -1344,7 +1358,8 @@ def trace_blend_file(
         # Step 4: Integrity verification of every staged CAS blob against manifest SHA-256 & size.
         stage.verify_integrity()
 
-        manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=False) + "\n").encode("utf-8")
+        # Use one byte string for the CAS object, on-disk manifest and signature.
+        manifest_bytes = canonical_manifest_bytes(manifest)
         manifest_hash = sha256_bytes(manifest_bytes)
         manifest_path = out_root / "manifest.json"
         fd, tmp_m = tempfile.mkstemp(prefix=".rf_manifest_", dir=str(out_root))
@@ -1361,6 +1376,8 @@ def trace_blend_file(
             "manifest_path": str(manifest_path),
             "blobs_dir": str(stage.blobs_dir),
             "manifest_hash": manifest_hash,
+            "manifest_sha256": manifest_hash,
+            "missing_assets": missing,
             "manifest": manifest,
             "files": stage.staged_files_list(),
             "preflight": {
@@ -1474,21 +1491,30 @@ def _trace_steps(output_dir, smart_unpack, smart_unpack_min_bytes, ocio_config,
             cmd.extend(["--ocio-config", str(ocio_config)])
 
         env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
-        if background_runner is not None:
-            yield from background_runner(cmd, env)
-            return json.loads(report_json.read_text(encoding="utf-8"))
-        proc = subprocess.run(
-            cmd,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=300,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"background asset_tracer subprocess failed (exit {proc.returncode}):\n{proc.stdout}"
+        try:
+            if background_runner is not None:
+                yield from background_runner(cmd, env)
+                return json.loads(report_json.read_text(encoding="utf-8"))
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=300,
             )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"background asset_tracer subprocess failed (exit {proc.returncode}):\n{proc.stdout}"
+                )
+        except RuntimeError:
+            # Both runners signal non-zero exits. Preserve structured failures
+            # for the extension without accepting success from a failed child.
+            if report_json.is_file():
+                report = json.loads(report_json.read_text(encoding="utf-8"))
+                if report.get("ok") is False:
+                    return report
+            raise
         if report_json.is_file():
             return json.loads(report_json.read_text(encoding="utf-8"))
         for line in proc.stdout.splitlines():
@@ -1559,6 +1585,8 @@ def _parse_cli_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--ocio-config", default=None, help="Explicit custom config.ocio path")
     parser.add_argument("--dirty-map", default=None, help="JSON map of Step-1 extracted dirty images")
     parser.add_argument("--json-out", default=None, help="Optional file path to write JSON result")
+    parser.add_argument("--allow-missing", action="store_true",
+                        help="Diagnostic only: write an incomplete manifest for inspection")
     parser.add_argument("--already-snapshot", action="store_true", help=argparse.SUPPRESS)
     return parser.parse_args(argv)
 
@@ -1584,6 +1612,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             ocio_config=args.ocio_config,
             dirty_map=dirty_map,
             already_snapshot=args.already_snapshot,
+            allow_missing=args.allow_missing,
         )
     except Exception as exc:
         import traceback
@@ -1599,7 +1628,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         Path(args.json_out).write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     print(TRACE_JSON_MARKER + json.dumps(report), flush=True)
-    return 0
+    return 0 if report["ok"] else 1
 
 
 if __name__ == "__main__":

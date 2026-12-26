@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -98,6 +99,13 @@ func StartSupervisedCommand(ctx context.Context, cmd *exec.Cmd, opts ProcessSupe
 
 	configureCmdPlatform(cmd, opts)
 
+	// OptiX warmup or an EXR merge may have outlived the original grant.
+	// Abort on revocation: both argv and the serialized scene spec opt in.
+	if ctx != nil && slices.Contains(cmd.Args, "--enable-autoexec") {
+		if verify := launchOptionsFrom(ctx).verifyAutoexec; verify != nil && !verify() {
+			return nil, errors.New("autoexec grant revoked before Blender launch")
+		}
+	}
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
