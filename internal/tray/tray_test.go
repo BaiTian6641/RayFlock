@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -31,8 +33,8 @@ func TestPolicyPersistenceAndPermissions(t *testing.T) {
 	if existed {
 		t.Fatalf("expected existed=false for missing file")
 	}
-	if def.Mode != ModeIdleOnly {
-		t.Fatalf("default mode = %q, want %q", def.Mode, ModeIdleOnly)
+	if def.Mode != defaultHostMode() {
+		t.Fatalf("default mode = %q, want %q", def.Mode, defaultHostMode())
 	}
 	if def.AllowAutoexec {
 		t.Fatalf("default AllowAutoexec must be false")
@@ -185,7 +187,10 @@ func TestIdleOnlyYieldAndDrainModes(t *testing.T) {
 		t.Fatalf("NewTrayController: %v", err)
 	}
 
-	// Default mode is idle_only (threshold 120s).
+	if _, err := ctrl.SetMode(ctx, ModeIdleOnly); err != nil {
+		t.Fatal(err)
+	}
+	// Idle-only mode (threshold 120s).
 	// User moves mouse (IdleSeconds=2) while task is active -> immediate USER_YIELD with 0-strike!
 	activeSnap := worker.PolicySnapshot{
 		Now:         time.Date(2026, 4, 15, 14, 0, 0, 0, time.UTC),
@@ -345,7 +350,7 @@ func TestManagerPolicySync(t *testing.T) {
 	var receivedPath string
 	var receivedPol protocol.WorkerPolicy
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		receivedAuth = r.Header.Get("Authorization")
 		receivedPath = r.URL.Path
@@ -355,11 +360,12 @@ func TestManagerPolicySync(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
-	defer srv.Close()
+	client := srv.Client()
 
 	ctrl, err := NewTrayController(TrayControllerConfig{
 		WorkerID:     "wrk-blackwell-01",
 		ManagerURL:   srv.URL,
+		HTTPClient:   client,
 		ManagerToken: "rf_wrk_testtoken12345678",
 		KnownGPUs: []protocol.GPUDeviceInfo{
 			{UUID: "GPU-bw-01", Name: "RTX PRO 4000 Blackwell", Enabled: true},
@@ -438,12 +444,16 @@ func TestTrayHTTPServerAndConcurrency(t *testing.T) {
 	defer cancel()
 
 	baseURL, err := srv.Start(ctx)
-	if err != nil {
-		t.Fatalf("Start: %v", err)
+	client := &http.Client{Timeout: 5 * time.Second}
+	if errors.Is(err, syscall.EPERM) {
+		t.Log("loopback bind denied, exercising tray HTTP over in-memory transport")
+		ts := httptest.NewTestServer(t, srv.securityMiddleware(srv.buildMux()))
+		client = ts.Client()
+		baseURL = ts.URL
+	} else if err != nil {
+		t.Fatal(err)
 	}
 	defer func() { _ = srv.Close() }()
-
-	client := &http.Client{Timeout: 5 * time.Second}
 
 	// 1. HTML dashboard served at /.
 	resp, err := client.Get(baseURL + "/")
@@ -578,4 +588,52 @@ func TestTrayHTTPServerAndConcurrency(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestHeadlessDefaultsAndOwnerIntersection(t *testing.T) {
+	for _, kind := range []string{"headless_systemd", "docker", "headless"} {
+		if defaultModeForSession(kind) != ModeActive {
+			t.Fatalf("headless default for %s", kind)
+		}
+	}
+	if defaultModeForSession("interactive") != ModeIdleOnly {
+		t.Fatal("desktop default")
+	}
+	initial := DefaultPolicy()
+	initial.Mode = ModeIdleOnly
+	initial.ScheduleGrid["mon"][0] = false
+	initial.GPUEnabled = map[string]bool{"A": false, "B": true}
+	ctrl, err := NewTrayController(TrayControllerConfig{InitialPolicy: &initial})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ctrl.SetMode(t.Context(), ModeIdleOnly); err != nil {
+		t.Fatal(err)
+	}
+	remote := DefaultScheduleGrid()
+	remote["mon"][1] = false
+	ctrl.ApplyManagerPolicy(protocol.WorkerPolicy{LocalOverrideMode: "force_active", ScheduleGrid: remote, EnabledGPUUUIDs: []string{"A", "C"}})
+	cfg := ctrl.PolicyEngine().Config()
+	if !cfg.EnabledGPUUUIDsSet || len(cfg.EnabledGPUUUIDs) != 0 || cfg.LocalOverrideMode != "idle_only" {
+		t.Fatalf("Manager relaxed owner policy %+v", cfg)
+	}
+	for i := range 3 {
+		snap := worker.PolicySnapshot{ProbedOK: true, IdleSeconds: 600, Now: time.Date(2026, 4, 6, 0, i*30, 0, 0, time.UTC)}
+		if ctrl.Evaluate(snap).CanAcceptTasks != (i == 2) {
+			t.Fatalf("slot %d", i)
+		}
+	}
+	ctrl.ApplyManagerPolicy(protocol.WorkerPolicy{EnabledGPUUUIDs: []string{"A", "B"}})
+	if got := ctrl.PolicyEngine().Config().EnabledGPUUUIDs; len(got) != 1 || got[0] != "B" {
+		t.Fatalf("remote update lost owner baseline %v", got)
+	}
+	if _, err = ctrl.ToggleGPU(t.Context(), "B", false); err != nil {
+		t.Fatal(err)
+	}
+	if got := ctrl.PolicyEngine().Config(); !got.EnabledGPUUUIDsSet || len(got.EnabledGPUUUIDs) > 0 {
+		t.Fatal("empty list enabled all")
+	}
+	if DefaultPolicy().ToOwnerPolicyConfig(nil).EnabledGPUUUIDsSet {
+		t.Fatal("unset policy disabled all")
+	}
 }

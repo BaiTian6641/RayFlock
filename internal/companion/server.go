@@ -44,7 +44,8 @@ type Config struct {
 	// FrameCacheDir stores optional atomic latest-frame files for Blender Image Editor reload.
 	FrameCacheDir string
 	// HTTPClient is an optional custom HTTP client for talking to Manager (e.g. self-signed TLS).
-	HTTPClient *http.Client
+	HTTPClient        *http.Client
+	KeepaliveInterval time.Duration // Defaults to 15 seconds of WS inactivity.
 }
 
 // EndpointInfo describes how the local Blender Extension connects to CompanionServer.
@@ -92,6 +93,7 @@ type CompanionServer struct {
 	server    *http.Server
 	endpoint  EndpointInfo
 	sessions  map[string]*SessionBridge
+	closed    bool
 	closeOnce sync.Once
 }
 
@@ -237,6 +239,7 @@ func (s *CompanionServer) Close() error {
 	var firstErr error
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
+		s.closed = true
 		srv := s.server
 		sockPath := s.cfg.SocketPath
 		bridges := make([]*SessionBridge, 0, len(s.sessions))
@@ -248,6 +251,7 @@ func (s *CompanionServer) Close() error {
 
 		for _, b := range bridges {
 			_ = b.Close()
+			s.closeUpstream(b.sessionID)
 		}
 		if srv != nil {
 			sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -457,24 +461,38 @@ func (s *CompanionServer) handleSessionsStart(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	registered := false
+	defer func() {
+		if !registered {
+			s.closeUpstream(sess.SessionID)
+		}
+	}()
 	wsURL, err := buildWSURL(s.cfg.ManagerURL, "/api/v1/ws/sessions/"+url.PathEscape(sess.SessionID))
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "WS_URL_ERROR", err.Error())
 		return
 	}
 
-	bridge, err := NewSessionBridge(context.Background(), wsURL, s.cfg.ManagerToken, s.httpClient, sess, s.frameDir)
+	bridge, err := newSessionBridge(context.Background(), wsURL, s.cfg.ManagerToken, s.httpClient, sess, s.frameDir, s.cfg.KeepaliveInterval)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, "SESSION_WS_FAILED", err.Error())
 		return
 	}
 
 	s.mu.Lock()
-	if prev, exists := s.sessions[sess.SessionID]; exists {
+	if s.closed {
+		s.mu.Unlock()
+		_ = bridge.Close()
+		writeJSONError(w, http.StatusServiceUnavailable, "SESSION_CLOSED", "companion shutting down")
+		return
+	}
+	prev := s.sessions[sess.SessionID]
+	s.sessions[sess.SessionID] = bridge
+	registered = true
+	s.mu.Unlock()
+	if prev != nil {
 		_ = prev.Close()
 	}
-	s.sessions[sess.SessionID] = bridge
-	s.mu.Unlock()
 
 	writeJSON(w, http.StatusCreated, sess)
 }
@@ -495,6 +513,10 @@ func (s *CompanionServer) handleSessionDiff(w http.ResponseWriter, r *http.Reque
 
 	epoch, rev, err := bridge.PushDiff(diff)
 	if err != nil {
+		if errors.Is(err, protocol.ErrConflict) {
+			writeJSONError(w, http.StatusConflict, "OBSOLETE_REVISION", err.Error())
+			return
+		}
 		writeJSONError(w, http.StatusGone, "SESSION_CLOSED", err.Error())
 		return
 	}
@@ -561,6 +583,10 @@ func (s *CompanionServer) handleSessionFrame(w http.ResponseWriter, r *http.Requ
 	if r.URL.Query().Get("include_payload") != "false" {
 		resp.PayloadBase64 = base64.StdEncoding.EncodeToString(latest.Payload)
 	}
+	if bridge.LatestFrame() != latest {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -576,17 +602,24 @@ func (s *CompanionServer) handleSessionStop(w http.ResponseWriter, r *http.Reque
 		_ = bridge.Close()
 	}
 
-	// Best-effort upstream Manager session close.
-	if mreq, err := s.newManagerRequest(r.Context(), http.MethodDelete, "/api/v1/sessions/"+url.PathEscape(sessionID), nil); err == nil {
-		if mresp, err := s.httpClient.Do(mreq); err == nil {
-			_ = mresp.Body.Close()
-		}
-	}
+	s.closeUpstream(sessionID)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"session_id": sessionID,
 		"stopped":    true,
 	})
+}
+
+// Cleanup must outlive a disconnected IPC caller or a failed WebSocket dial.
+func (s *CompanionServer) closeUpstream(id string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := s.newManagerRequest(ctx, http.MethodDelete, "/api/v1/sessions/"+url.PathEscape(id), nil)
+	if err == nil {
+		if resp, err := s.httpClient.Do(req); err == nil {
+			_ = resp.Body.Close()
+		}
+	}
 }
 
 func (s *CompanionServer) getSession(id string) *SessionBridge {

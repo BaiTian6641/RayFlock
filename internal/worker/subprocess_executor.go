@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,15 +36,17 @@ const (
 
 // SubprocessExecutorConfig configures SubprocessBlenderExecutor.
 type SubprocessExecutorConfig struct {
-	WorkerID        string
-	BlenderBinary   string
-	ScriptsDir      string // Root directory containing runtime/, finalizer/, live_session/
-	WorkDir         string
-	OptiXCacheDir   string
-	UserReserveMB   int64
-	GraceTimeout    time.Duration
-	Telemetry       *TelemetryCollector
-	WarmFrameStdout bool // If true, read length-prefixed RFVF frames directly from stdout instead of TCP frame-addr
+	WorkerID         string
+	BlenderBinary    string
+	ScriptsDir       string // Root directory containing runtime/, finalizer/, live_session/
+	WorkDir          string
+	OptiXCacheDir    string
+	UserReserveMB    int64
+	GraceTimeout     time.Duration
+	Telemetry        *TelemetryCollector
+	CPUOnly          bool // Explicitly disable GPU probing and execution.
+	WarmReadyTimeout time.Duration
+	WarmFrameStdout  bool // If true, read length-prefixed RFVF frames directly from stdout instead of TCP frame-addr
 }
 
 // SubprocessBlenderExecutor executes real headless Blender subprocesses under
@@ -61,6 +62,9 @@ type SubprocessBlenderExecutor struct {
 func NewSubprocessBlenderExecutor(cfg SubprocessExecutorConfig) *SubprocessBlenderExecutor {
 	if cfg.GraceTimeout <= 0 {
 		cfg.GraceTimeout = defaultGraceTimeout
+	}
+	if cfg.WarmReadyTimeout <= 0 {
+		cfg.WarmReadyTimeout = OptiXFirstCompileTimeout
 	}
 	if cfg.WorkDir == "" {
 		cfg.WorkDir = filepath.Join(os.TempDir(), "rayflock-worker")
@@ -84,7 +88,7 @@ func NewSubprocessBlenderExecutor(cfg SubprocessExecutorConfig) *SubprocessBlend
 // --enable-autoexec since Blender 5.x --factory-startup disables autoexec by default).
 func BuildBlenderArgs(blendPath, scriptPath string, allowAutoexec bool, scriptArgs []string) []string {
 	args := make([]string, 0, 8+len(scriptArgs))
-	args = append(args, "--background", "--factory-startup")
+	args = append(args, "--background", "--factory-startup", "--python-exit-code", "1")
 	if allowAutoexec {
 		args = append(args, "--enable-autoexec")
 	} else {
@@ -106,6 +110,10 @@ func BuildBlenderArgs(blendPath, scriptPath string, allowAutoexec bool, scriptAr
 // Probe inspects host hardware, NVIDIA/Metal GPU telemetry, and executes
 // blender/runtime/probe_node.py to verify real Cycles/EEVEE readiness.
 func (e *SubprocessBlenderExecutor) Probe(ctx context.Context) (protocol.NodeCapabilities, error) {
+	return e.probe(ctx, "")
+}
+
+func (e *SubprocessBlenderExecutor) probe(ctx context.Context, discovered string) (protocol.NodeCapabilities, error) {
 	host := DetectHostSystemInfo(ctx, e.cfg.UserReserveMB)
 	caps := protocol.NodeCapabilities{
 		WorkerID:          e.cfg.WorkerID,
@@ -124,7 +132,11 @@ func (e *SubprocessBlenderExecutor) Probe(ctx context.Context) (protocol.NodeCap
 	hasBlackwell := false
 	hasNvidia := false
 	var maxGPUVRAM int64
+	policy := launchOptionsFrom(ctx).policy
 	for _, r := range gpuReports {
+		if e.cfg.CPUOnly || !policy.allowsGPU(r.Device.UUID) {
+			r.Device.Enabled = false
+		}
 		caps.GPUDevices = append(caps.GPUDevices, r.Device)
 		if r.IsBlackwell {
 			hasBlackwell = true
@@ -174,8 +186,12 @@ func (e *SubprocessBlenderExecutor) Probe(ctx context.Context) (protocol.NodeCap
 	stderrBuf.limit = MaxStderrCaptureBytes
 	stdoutBuf.limit = MaxStderrCaptureBytes
 
+	backend := primaryBackend(caps)
+	if discovered != "" {
+		backend = discovered
+	}
 	runProbe := func(runCtx context.Context) error {
-		args := BuildBlenderArgs("", probeScript, false, []string{"--out", probeOutPath, "--work-dir", probeDir})
+		args := BuildBlenderArgs("", probeScript, false, []string{"--out", probeOutPath, "--work-dir", probeDir, "--device", backend})
 		cmd := exec.Command(blenderBin, args...)
 		cmd.Stdout = &stdoutBuf
 		cmd.Stderr = &stderrBuf
@@ -257,10 +273,20 @@ func (e *SubprocessBlenderExecutor) Probe(ctx context.Context) (protocol.NodeCap
 	}
 
 	if len(caps.GPUDevices) == 0 && len(parsed.GPUDevices) > 0 {
-		caps.GPUDevices = parsed.GPUDevices
+		for _, gpu := range parsed.GPUDevices {
+			if strings.EqualFold(gpu.Backend, "CPU") {
+				continue
+			}
+			gpu.Enabled = gpu.Enabled && !e.cfg.CPUOnly && policy.allowsGPU(gpu.UUID)
+			caps.GPUDevices = append(caps.GPUDevices, gpu)
+		}
+		// Blender may be the first source of device data (e.g. HIP).
+		if selected := primaryBackend(caps); backend == "CPU" && selected != "CPU" {
+			return e.probe(ctx, selected)
+		}
 	}
 	caps.Verified.CyclesVerified = parsed.Verified.CyclesVerified
-	caps.Verified.EEVEEVerified = parsed.Verified.EEVEEVerified
+	caps.Verified.EEVEEVerified = parsed.Verified.EEVEEVerified && !e.cfg.CPUOnly
 	caps.Verified.SupportsOSL = parsed.Verified.SupportsOSL
 	caps.Verified.SupportsMetalRT = parsed.Verified.SupportsMetalRT
 	caps.Verified.SupportsOptiX = parsed.Verified.SupportsOptiX
@@ -286,23 +312,30 @@ func (e *SubprocessBlenderExecutor) Probe(ctx context.Context) (protocol.NodeCap
 		}
 	}
 
+	if (parsed.OK != nil && !*parsed.OK) || (parsed.DeviceBackend != "" && !strings.EqualFold(parsed.DeviceBackend, backend)) || (backend != "CPU" && !caps.Verified.CyclesVerified) {
+		return caps, &TaskExecError{Class: protocol.ErrClassFatal, Detail: "Cycles probe failed for selected backend " + backend}
+	}
+	for i, g := range caps.GPUDevices {
+		if !strings.EqualFold(g.Backend, backend) {
+			caps.GPUDevices[i].Enabled = false
+		}
+	}
+
 	// Ensure AffinityFingerprint is populated.
 	if caps.Verified.AffinityFingerprint == "" {
-		primaryBackend := "CPU"
-		if len(caps.GPUDevices) > 0 && caps.GPUDevices[0].Backend != "" {
-			primaryBackend = caps.GPUDevices[0].Backend
-		}
 		series := "unknown"
 		if len(caps.BlenderRuntimes) > 0 && caps.BlenderRuntimes[0].Version != "" {
 			series = caps.BlenderRuntimes[0].Version
 		}
-		caps.Verified.AffinityFingerprint = fmt.Sprintf("%s-%s-%s-%s", caps.OS, caps.Arch, primaryBackend, series)
+		caps.Verified.AffinityFingerprint = fmt.Sprintf("%s-%s-%s-%s", caps.OS, caps.Arch, backend, series)
 	}
 
 	return caps, nil
 }
 
 type probeScriptOutput struct {
+	OK                   *bool                         `json:"ok"`
+	DeviceBackend        string                        `json:"device_backend"`
 	BlenderVersion       string                        `json:"blender_version"`
 	SupportedBackends    []string                      `json:"supported_backends"`
 	SupportsSampleSubset bool                          `json:"supports_sample_subset"`
@@ -320,20 +353,23 @@ func (e *SubprocessBlenderExecutor) RunTask(
 	spec protocol.TaskExecSpec,
 	onProgress func(protocol.TaskProgress),
 ) (protocol.TaskExecResult, error) {
+	if err := requireBlendFile(spec.BlendPath); err != nil {
+		return protocol.TaskExecResult{}, err
+	}
 	var scriptRel string
 	switch spec.Task.Kind {
-	case protocol.TaskScoutFrame, protocol.TaskRenderSampleRange:
+	case protocol.TaskRenderSampleRange:
 		scriptRel = filepath.Join("runtime", "render_slice.py")
-	case protocol.TaskRenderFrame:
+	case protocol.TaskScoutFrame, protocol.TaskRenderFrame:
 		scriptRel = filepath.Join("runtime", "render_frame.py")
 	default:
 		return protocol.TaskExecResult{
-				ErrorClass:  protocol.ErrClassFatal,
-				ErrorDetail: fmt.Sprintf("unsupported task kind %q for RunTask", spec.Task.Kind),
-			}, &TaskExecError{
-				Class:  protocol.ErrClassFatal,
-				Detail: fmt.Sprintf("unsupported task kind %q for RunTask", spec.Task.Kind),
-			}
+			ErrorClass:  protocol.ErrClassFatal,
+			ErrorDetail: fmt.Sprintf("unsupported task kind %q for RunTask", spec.Task.Kind),
+		}, &TaskExecError{
+			Class:  protocol.ErrClassFatal,
+			Detail: fmt.Sprintf("unsupported task kind %q for RunTask", spec.Task.Kind),
+		}
 	}
 
 	blenderBin := e.resolveBlenderBinary(spec.BlenderBinary)
@@ -350,6 +386,9 @@ func (e *SubprocessBlenderExecutor) RunTask(
 
 	specPath := filepath.Join(spec.OutputDir, "task_spec.json")
 	resultPath := filepath.Join(spec.OutputDir, "task_result.json")
+	if err := clearResult(resultPath); err != nil {
+		return protocol.TaskExecResult{}, err
+	}
 	specBytes, err := json.MarshalIndent(spec, "", "  ")
 	if err != nil {
 		return protocol.TaskExecResult{}, err
@@ -377,6 +416,9 @@ func (e *SubprocessBlenderExecutor) RunTask(
 	var stdoutResultLine []byte
 
 	runOnce := func(runCtx context.Context) error {
+		if err := requireBlendFile(spec.BlendPath); err != nil {
+			return err
+		}
 		args := BuildBlenderArgs(spec.BlendPath, scriptPath, spec.AllowAutoexec, []string{
 			"--spec", specPath,
 			"--result", resultPath,
@@ -475,19 +517,11 @@ func (e *SubprocessBlenderExecutor) RunTask(
 		}
 	}
 
-	rawRes, err := os.ReadFile(resultPath)
-	if err != nil && len(stdoutResultLine) > 0 {
-		rawRes = stdoutResultLine
-		err = nil
+	if err := readResult(resultPath, stdoutResultLine, &res); err != nil {
+		return res, err
 	}
-	if err == nil && len(rawRes) > 0 {
-		if jerr := json.Unmarshal(rawRes, &res); jerr != nil {
-			return res, &TaskExecError{
-				Class:  protocol.ErrClassFatal,
-				Detail: fmt.Sprintf("invalid task_result.json: %v", jerr),
-				Cause:  jerr,
-			}
-		}
+	if err := verifyOutput(res.OutputPath, spec.OutputDir, spec.SandboxDir); err != nil {
+		return res, err
 	}
 	if res.DurationMS == 0 {
 		res.DurationMS = elapsedMS
@@ -499,6 +533,9 @@ func (e *SubprocessBlenderExecutor) RunTask(
 // 1. blender/finalizer/merge_exr_oiio.py (pass-aware multi-part FP64 OpenImageIO merge, always --disable-autoexec)
 // 2. blender/finalizer/replay_finalize.py (ReplayEngine compositor + AgX/OCIO + File Output redirection)
 func (e *SubprocessBlenderExecutor) RunFinalize(ctx context.Context, spec protocol.FinalizeExecSpec) (protocol.FinalizeResult, error) {
+	if err := requireBlendFile(spec.BlendPath); err != nil {
+		return protocol.FinalizeResult{}, err
+	}
 	if len(spec.Slices) == 0 {
 		return protocol.FinalizeResult{}, &TaskExecError{
 			Class:  protocol.ErrClassFatal,
@@ -521,6 +558,9 @@ func (e *SubprocessBlenderExecutor) RunFinalize(ctx context.Context, spec protoc
 	mergeSpecPath := filepath.Join(spec.OutputDir, "merge_spec.json")
 	mergeResPath := filepath.Join(spec.OutputDir, "merge_result.json")
 
+	if err := clearResult(mergedEXR); err != nil {
+		return protocol.FinalizeResult{}, err
+	}
 	mergePayload := map[string]any{
 		"slices":          spec.Slices,
 		"merged_exr_path": mergedEXR,
@@ -538,24 +578,27 @@ func (e *SubprocessBlenderExecutor) RunFinalize(ctx context.Context, spec protoc
 
 	// Stage 1: merge_exr_oiio.py (NEVER needs autoexec).
 	mergeScript := filepath.Join(e.cfg.ScriptsDir, "finalizer", "merge_exr_oiio.py")
-	if err := e.runSimpleBlenderScript(ctx, blenderBin, "", mergeScript, false, []string{
+	if _, err := e.runSimpleBlenderScript(ctx, blenderBin, "", mergeScript, false, []string{
 		"--spec", mergeSpecPath,
 		"--result", mergeResPath,
 	}); err != nil {
 		return protocol.FinalizeResult{}, err
 	}
 
-	res := protocol.FinalizeResult{
-		MergedEXRPath:   mergedEXR,
-		FinalOutputPath: mergedEXR,
-		FinalizerMethod: "LINEAR_OIIO",
+	if err := verifyOutput(mergedEXR, spec.OutputDir); err != nil {
+		return protocol.FinalizeResult{}, err
 	}
+	res := protocol.FinalizeResult{MergedEXRPath: mergedEXR}
 
 	// Stage 2: replay_finalize.py unless LINEAR_MASTER linear-EXR-only profile is requested.
 	if spec.Job.FinalizerProfile != protocol.FinalizerLinearMaster {
 		replaySpecPath := filepath.Join(spec.OutputDir, "replay_spec.json")
 		replayResPath := filepath.Join(spec.OutputDir, "replay_result.json")
+		if err := clearResult(replayResPath); err != nil {
+			return res, err
+		}
 		replayPayload := map[string]any{
+			"allow_autoexec":    spec.AllowAutoexec,
 			"merged_exr_path":   mergedEXR,
 			"output_dir":        spec.OutputDir,
 			"blend_path":        spec.BlendPath,
@@ -574,31 +617,36 @@ func (e *SubprocessBlenderExecutor) RunFinalize(ctx context.Context, spec protoc
 			return res, err
 		}
 		replayScript := filepath.Join(e.cfg.ScriptsDir, "finalizer", "replay_finalize.py")
-		if err := e.runSimpleBlenderScript(ctx, blenderBin, spec.BlendPath, replayScript, spec.AllowAutoexec, []string{
-			"--spec", replaySpecPath,
-			"--result", replayResPath,
-		}); err != nil {
+		if err := requireBlendFile(spec.BlendPath); err != nil {
 			return res, err
 		}
-		if raw, rerr := os.ReadFile(replayResPath); rerr == nil && len(raw) > 0 {
-			var parsed protocol.FinalizeResult
-			if json.Unmarshal(raw, &parsed) == nil {
-				if parsed.MergedEXRPath != "" {
-					res.MergedEXRPath = parsed.MergedEXRPath
-				}
-				if parsed.FinalOutputPath != "" {
-					res.FinalOutputPath = parsed.FinalOutputPath
-				}
-				res.FileOutputPaths = parsed.FileOutputPaths
-				if parsed.FinalizerMethod != "" {
-					res.FinalizerMethod = parsed.FinalizerMethod
-				} else {
-					res.FinalizerMethod = "REPLAY_ENGINE"
-				}
+		stdout, err := e.runSimpleBlenderScript(ctx, blenderBin, spec.BlendPath, replayScript, spec.AllowAutoexec, []string{"--spec", replaySpecPath, "--result", replayResPath})
+		if err != nil {
+			return res, err
+		}
+		if err := readResult(replayResPath, extractPrefixedJSON(stdout, "RAYFLOCK_FINALIZE_JSON:"), &res); err != nil {
+			return res, err
+		}
+		res.MergedEXRPath = mergedEXR
+		if err := verifyOutput(res.FinalOutputPath, spec.OutputDir); err != nil {
+			return res, err
+		}
+		final, _ := os.Stat(res.FinalOutputPath)
+		merged, _ := os.Stat(mergedEXR)
+		if final == nil || merged == nil || os.SameFile(final, merged) {
+			return res, errors.New("replay did not produce a distinct final output")
+		}
+		for _, file := range res.FileOutputPaths {
+			if err := verifyOutput(file, spec.OutputDir); err != nil {
+				return res, err
 			}
-		} else {
+		}
+		if res.FinalizerMethod == "" {
 			res.FinalizerMethod = "REPLAY_ENGINE"
 		}
+	} else {
+		res.FinalOutputPath = mergedEXR
+		res.FinalizerMethod = "LINEAR_OIIO"
 	}
 
 	res.DurationMS = time.Since(started).Milliseconds()
@@ -610,11 +658,13 @@ func (e *SubprocessBlenderExecutor) runSimpleBlenderScript(
 	blenderBin, blendPath, scriptPath string,
 	allowAutoexec bool,
 	scriptArgs []string,
-) error {
-	var stderrBuf tailBuffer
+) (string, error) {
+	var stderrBuf, stdoutBuf tailBuffer
+	stdoutBuf.limit = 4 << 20
 	stderrBuf.limit = MaxStderrCaptureBytes
 	args := BuildBlenderArgs(blendPath, scriptPath, allowAutoexec, scriptArgs)
 	cmd := exec.Command(blenderBin, args...)
+	cmd.Stdout = &stdoutBuf
 	cmd.Stderr = &stderrBuf
 
 	sp, err := StartSupervisedCommand(ctx, cmd, ProcessSupervisionOpts{
@@ -622,265 +672,19 @@ func (e *SubprocessBlenderExecutor) runSimpleBlenderScript(
 		DisableEcoQoS:  true,
 		PreventSleep:   true,
 		ScrubPythonEnv: true,
+		ExtraEnv:       launchOptionsFrom(ctx).EnvOverrides,
 	})
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer func() { _ = sp.Close() }()
 
 	if err := sp.Wait(); err != nil {
 		exitCode, sig := extractExitInfo(err)
 		cls, detail := ClassifyExecError(ctx.Err(), exitCode, stderrBuf.String(), sig, false, ReadUMAPressure(context.Background()))
-		return &TaskExecError{Class: cls, Detail: detail, Cause: err}
+		return "", &TaskExecError{Class: cls, Detail: detail, Cause: err}
 	}
-	return nil
-}
-
-// StartWarmSession launches blender/live_session/warm_session_worker.py with a
-// length-prefixed 36-byte RFVF binary frame reader and NDJSON stdin command pipe.
-func (e *SubprocessBlenderExecutor) StartWarmSession(
-	ctx context.Context,
-	spec protocol.WarmSessionStartSpec,
-) (contracts.WarmSessionHandle, error) {
-	blenderBin := e.resolveBlenderBinary(spec.BlenderBinary)
-	if blenderBin == "" {
-		return nil, &TaskExecError{Class: protocol.ErrClassFatal, Detail: "blender executable not found"}
-	}
-
-	sessionDir := spec.SandboxDir
-	if sessionDir == "" {
-		var err error
-		sessionDir, err = os.MkdirTemp("", "rayflock-warm-*")
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err := os.MkdirAll(sessionDir, 0o755); err != nil {
-		return nil, err
-	}
-
-	specPath := filepath.Join(sessionDir, "warm_session_spec.json")
-	specBytes, err := json.MarshalIndent(spec, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(specPath, specBytes, 0o600); err != nil {
-		return nil, err
-	}
-
-	scriptPath := filepath.Join(e.cfg.ScriptsDir, "live_session", "warm_session_worker.py")
-	scriptArgs := []string{"--spec", specPath}
-
-	var frameLn net.Listener
-	if !e.cfg.WarmFrameStdout {
-		var lerr error
-		frameLn, lerr = net.Listen("tcp", "127.0.0.1:0")
-		if lerr != nil {
-			return nil, fmt.Errorf("listen warm frame socket: %w", lerr)
-		}
-		scriptArgs = append(scriptArgs, "--frame-addr", frameLn.Addr().String())
-	} else {
-		scriptArgs = append(scriptArgs, "--frame-mode", "stdout")
-	}
-
-	args := BuildBlenderArgs(spec.BlendPath, scriptPath, spec.AllowAutoexec, scriptArgs)
-	cmd := exec.Command(blenderBin, args...)
-
-	stdinPipe, err := cmd.StdinPipe()
-	if err != nil {
-		if frameLn != nil {
-			_ = frameLn.Close()
-		}
-		return nil, err
-	}
-
-	var stdoutPipe io.ReadCloser
-	if e.cfg.WarmFrameStdout {
-		stdoutPipe, err = cmd.StdoutPipe()
-		if err != nil {
-			if frameLn != nil {
-				_ = frameLn.Close()
-			}
-			return nil, err
-		}
-	}
-
-	extraEnv := map[string]string{}
-	if strings.EqualFold(spec.DeviceBackend, "OPTIX") {
-		if cacheDir, cerr := e.telemetry.EnsureOptiXCacheDir(); cerr == nil {
-			extraEnv["OPTIX_CACHE_PATH"] = cacheDir
-		}
-	}
-
-	sp, err := StartSupervisedCommand(ctx, cmd, ProcessSupervisionOpts{
-		GraceTimeout:   e.cfg.GraceTimeout,
-		DisableEcoQoS:  true,
-		PreventSleep:   true,
-		ScrubPythonEnv: true,
-		ExtraEnv:       extraEnv,
-	})
-	if err != nil {
-		if frameLn != nil {
-			_ = frameLn.Close()
-		}
-		return nil, err
-	}
-
-	h := &subprocessWarmSessionHandle{
-		proc:         sp,
-		stdin:        stdinPipe,
-		frameLn:      frameLn,
-		graceTimeout: e.cfg.GraceTimeout,
-		frames:       make(chan []byte, 4),
-		closedCh:     make(chan struct{}),
-	}
-
-	h.wg.Add(1)
-	if e.cfg.WarmFrameStdout {
-		go h.readFrameLoop(stdoutPipe, true)
-	} else {
-		go h.acceptAndReadFrames()
-	}
-
-	// Reap subprocess once frame stream finishes or Close() triggers termination.
-	go func() {
-		h.wg.Wait()
-		_ = sp.Wait()
-		close(h.frames)
-	}()
-
-	return h, nil
-}
-
-type subprocessWarmSessionHandle struct {
-	proc         *SupervisedProcess
-	stdin        io.WriteCloser
-	frameLn      net.Listener
-	graceTimeout time.Duration
-
-	stdinMu   sync.Mutex
-	closeOnce sync.Once
-	closedCh  chan struct{}
-	frames    chan []byte
-	wg        sync.WaitGroup
-}
-
-type warmControlCmd struct {
-	Type  string                `json:"type"`
-	Diff  *protocol.SessionDiff `json:"diff,omitempty"`
-	Epoch uint64                `json:"epoch,omitempty"`
-	Rev   uint64                `json:"rev,omitempty"`
-}
-
-func (h *subprocessWarmSessionHandle) SendDiff(ctx context.Context, diff protocol.SessionDiff) error {
-	return h.writeControl(ctx, warmControlCmd{Type: "diff", Diff: &diff})
-}
-
-func (h *subprocessWarmSessionHandle) CancelRevision(ctx context.Context, epoch uint64, rev uint64) error {
-	return h.writeControl(ctx, warmControlCmd{Type: "cancel", Epoch: epoch, Rev: rev})
-}
-
-func (h *subprocessWarmSessionHandle) writeControl(ctx context.Context, msg warmControlCmd) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-h.closedCh:
-		return errors.New("warm session closed")
-	default:
-	}
-	raw, err := json.Marshal(msg)
-	if err != nil {
-		return err
-	}
-	raw = append(raw, '\n')
-
-	h.stdinMu.Lock()
-	defer h.stdinMu.Unlock()
-	if h.stdin == nil {
-		return errors.New("warm session stdin closed")
-	}
-	_, err = h.stdin.Write(raw)
-	return err
-}
-
-func (h *subprocessWarmSessionHandle) Frames() <-chan []byte {
-	return h.frames
-}
-
-func (h *subprocessWarmSessionHandle) Close() error {
-	var closeErr error
-	h.closeOnce.Do(func() {
-		close(h.closedCh)
-
-		h.stdinMu.Lock()
-		if h.stdin != nil {
-			_, _ = h.stdin.Write([]byte("{\"type\":\"shutdown\"}\n"))
-			_ = h.stdin.Close()
-			h.stdin = nil
-		}
-		h.stdinMu.Unlock()
-
-		if h.frameLn != nil {
-			_ = h.frameLn.Close()
-		}
-
-		// Ensure child process tree exits cleanly.
-		if err := h.proc.Terminate(h.graceTimeout); err != nil {
-			closeErr = err
-		}
-		h.wg.Wait()
-		_ = h.proc.Wait()
-		_ = h.proc.Close()
-	})
-	return closeErr
-}
-
-func (h *subprocessWarmSessionHandle) acceptAndReadFrames() {
-	defer h.wg.Done()
-	conn, err := h.frameLn.Accept()
-	if err != nil {
-		return
-	}
-	defer func() { _ = conn.Close() }()
-	go func() {
-		<-h.closedCh
-		_ = conn.Close()
-	}()
-	h.readFramesFromReader(conn)
-}
-
-func (h *subprocessWarmSessionHandle) readFrameLoop(r io.ReadCloser, closeOnDone bool) {
-	defer h.wg.Done()
-	if closeOnDone && r != nil {
-		defer func() { _ = r.Close() }()
-	}
-	h.readFramesFromReader(r)
-}
-
-func (h *subprocessWarmSessionHandle) readFramesFromReader(r io.Reader) {
-	br := bufio.NewReaderSize(r, 64*1024)
-	for {
-		frame, err := ReadLengthPrefixedRFVF(br)
-		if err != nil {
-			return
-		}
-		// Non-blocking latest-frame push (drop oldest queued frame if consumer lags).
-		select {
-		case h.frames <- frame:
-		case <-h.closedCh:
-			return
-		default:
-			select {
-			case <-h.frames:
-			default:
-			}
-			select {
-			case h.frames <- frame:
-			case <-h.closedCh:
-				return
-			}
-		}
-	}
+	return stdoutBuf.String(), nil
 }
 
 // WriteLengthPrefixedRFVF writes `[4-byte big-endian length][36B RFVF header + payload]`.

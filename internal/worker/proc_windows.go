@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -18,9 +19,9 @@ import (
 
 const (
 	// Win32 SetProcessInformation class & EcoQoS throttling flags.
-	processPowerThrottling                = 4
-	processPowerThrottlingCurrentVersion  = 1
-	processPowerThrottlingExecutionSpeed  = 0x1
+	processPowerThrottling               = 4
+	processPowerThrottlingCurrentVersion = 1
+	processPowerThrottlingExecutionSpeed = 0x1
 )
 
 type processPowerThrottlingState struct {
@@ -114,19 +115,8 @@ func afterStartPlatform(sp *SupervisedProcess, opts ProcessSupervisionOpts) (fun
 		_ = disableWindowsEcoQoSHandle(procHandle)
 	}
 
-	cleanupFn := func() error {
-		if job != 0 {
-			h := job
-			job = 0
-			return windows.CloseHandle(h)
-		}
-		return nil
-	}
-
+	guard := &jobHandleGuard{job: job}
 	killFn := func(grace time.Duration) error {
-		if job == 0 {
-			return nil
-		}
 		if grace > 0 {
 			// Give a brief grace window if the process is already winding down before hard terminating job.
 			timer := time.NewTimer(grace)
@@ -137,10 +127,37 @@ func afterStartPlatform(sp *SupervisedProcess, opts ProcessSupervisionOpts) (fun
 			case <-timer.C:
 			}
 		}
-		return windows.TerminateJobObject(job, 1)
+		return guard.terminate()
 	}
 
-	return cleanupFn, killFn, nil
+	return guard.close, killFn, nil
+}
+
+// The grace timer must run outside the lock. A simultaneous Wait can close the
+// handle while it runs, so re-check it under the lock at each syscall.
+type jobHandleGuard struct {
+	mu  sync.Mutex
+	job windows.Handle
+}
+
+func (g *jobHandleGuard) terminate() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.job == 0 {
+		return nil
+	}
+	return windows.TerminateJobObject(g.job, 1)
+}
+
+func (g *jobHandleGuard) close() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.job == 0 {
+		return nil
+	}
+	h := g.job
+	g.job = 0
+	return windows.CloseHandle(h)
 }
 
 // DisableWindowsEcoQoS disables Windows 11 EcoQoS execution-speed throttling on the given PID.

@@ -3,6 +3,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -47,6 +48,9 @@ type HostSystemInfo struct {
 	CPUCores          int
 }
 
+// ErrImmediateYield cancels a running render without the normal shutdown grace period.
+var ErrImmediateYield = errors.New("owner requested immediate yield")
+
 // ProcessSupervisionOpts configures OS-level supervision for a child subprocess.
 type ProcessSupervisionOpts struct {
 	GraceTimeout   time.Duration
@@ -64,6 +68,7 @@ type SupervisedProcess struct {
 	mu         sync.Mutex
 	pid        int
 	terminated bool
+	reaped     bool
 	cleanupFn  func() error
 	killFn     func(grace time.Duration) error
 	waitOnce   sync.Once
@@ -77,6 +82,9 @@ type SupervisedProcess struct {
 func StartSupervisedCommand(ctx context.Context, cmd *exec.Cmd, opts ProcessSupervisionOpts) (*SupervisedProcess, error) {
 	if opts.GraceTimeout <= 0 {
 		opts.GraceTimeout = defaultGraceTimeout
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	baseEnv := cmd.Env
 	if len(baseEnv) == 0 {
@@ -116,7 +124,11 @@ func StartSupervisedCommand(ctx context.Context, cmd *exec.Cmd, opts ProcessSupe
 		go func() {
 			select {
 			case <-ctx.Done():
-				_ = sp.Terminate(opts.GraceTimeout)
+				if errors.Is(context.Cause(ctx), ErrImmediateYield) {
+					_ = sp.KillNow()
+				} else {
+					_ = sp.Terminate(opts.GraceTimeout)
+				}
 			case <-sp.done:
 			}
 		}()
@@ -139,6 +151,7 @@ func (p *SupervisedProcess) Wait() error {
 	p.waitOnce.Do(func() {
 		p.waitErr = p.Cmd.Wait()
 		p.mu.Lock()
+		p.reaped = true
 		wasTerminated := p.terminated
 		killFn := p.killFn
 		cleanup := p.cleanupFn
@@ -157,12 +170,19 @@ func (p *SupervisedProcess) Wait() error {
 	return p.waitErr
 }
 
+// KillNow stops the process group or Windows Job Object immediately.
+func (p *SupervisedProcess) KillNow() error { return p.Terminate(0) }
+
 // Terminate gracefully stops the entire process tree, escalating to hard kill after grace.
 func (p *SupervisedProcess) Terminate(grace time.Duration) error {
 	if p == nil {
 		return nil
 	}
 	p.mu.Lock()
+	if p.reaped {
+		p.mu.Unlock()
+		return nil
+	}
 	p.terminated = true
 	killFn := p.killFn
 	p.mu.Unlock()

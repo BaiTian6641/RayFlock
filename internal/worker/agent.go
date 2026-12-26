@@ -2,8 +2,8 @@
 package worker
 
 import (
-	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +14,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +24,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/klauspost/compress/zstd"
 
+	"github.com/BaiTian6641/RayFlock/internal/auth"
 	"github.com/BaiTian6641/RayFlock/internal/contracts"
 	"github.com/BaiTian6641/RayFlock/internal/protocol"
 )
@@ -37,6 +40,9 @@ type WorkerAgentConfig struct {
 	Telemetry          *TelemetryCollector
 	Policy             *LocalPolicyEngine
 	HTTPClient         *http.Client
+	LeaseRenewInterval time.Duration // Default 15s, independent of device telemetry.
+	AdminPublicKeys    []ed25519.PublicKey
+	WarmCodec          string        // RFVF codec, defaults to WEBP_SDR8.
 	HeartbeatInterval  time.Duration // Default 5s
 	PolicyPollInterval time.Duration // Default 100ms for <500ms Idle-Only yield
 	ReconnectBackoff   time.Duration // Default 1s
@@ -51,7 +57,7 @@ type runningTask struct {
 	taskID      string
 	leaseGen    int64
 	leaseToken  string
-	cancel      context.CancelFunc
+	cancel      context.CancelCauseFunc
 	yieldReason atomic.Pointer[yieldInfo]
 }
 
@@ -72,21 +78,15 @@ type WorkerAgent struct {
 	cacheDir  string
 
 	mu            sync.Mutex
+	execWG        sync.WaitGroup
 	wsConn        *websocket.Conn
 	wsWriteMu     sync.Mutex
 	probedOK      bool
 	caps          protocol.NodeCapabilities
+	probedGPUs    []protocol.GPUDeviceInfo
 	activeTasks   map[string]*runningTask
 	activeSession *activeWarmSession
 	lastStatus    protocol.WorkerStatus
-}
-
-type activeWarmSession struct {
-	session    protocol.WarmSession
-	handle     contracts.WarmSessionHandle
-	sandboxDir string
-	cancel     context.CancelFunc
-	done       chan struct{}
 }
 
 // NewWorkerAgent creates a WorkerAgent with safe defaults.
@@ -96,6 +96,9 @@ func NewWorkerAgent(cfg WorkerAgentConfig) (*WorkerAgent, error) {
 	}
 	if cfg.ManagerURL == "" {
 		return nil, errors.New("worker agent requires ManagerURL")
+	}
+	if cfg.LeaseRenewInterval <= 0 {
+		cfg.LeaseRenewInterval = 15 * time.Second
 	}
 	if cfg.HeartbeatInterval <= 0 {
 		cfg.HeartbeatInterval = 5 * time.Second
@@ -108,7 +111,7 @@ func NewWorkerAgent(cfg WorkerAgentConfig) (*WorkerAgent, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 60 * time.Second}
+		client = &http.Client{} // Large transfers are bounded by the assignment context.
 	}
 	policy := cfg.Policy
 	if policy == nil {
@@ -116,11 +119,19 @@ func NewWorkerAgent(cfg WorkerAgentConfig) (*WorkerAgent, error) {
 	}
 	tel := cfg.Telemetry
 	if tel == nil {
-		tel = NewTelemetryCollector(TelemetryConfig{})
+		if ex, ok := cfg.Executor.(*SubprocessBlenderExecutor); ok {
+			tel = ex.telemetry
+		} else {
+			tel = NewTelemetryCollector(TelemetryConfig{})
+		}
 	}
 	cacheDir := cfg.CacheDir
 	if cacheDir == "" {
 		cacheDir = filepath.Join(os.TempDir(), "rayflock-worker-cache")
+	}
+	cacheDir, err := filepath.Abs(cacheDir)
+	if err != nil {
+		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Join(cacheDir, "blobs"), 0o755); err != nil {
 		return nil, fmt.Errorf("create worker cache dir: %w", err)
@@ -154,19 +165,18 @@ func (a *WorkerAgent) CurrentStatus() protocol.WorkerStatus {
 
 // Run probes the node, connects to Manager /api/v1/ws/worker, and runs until ctx is canceled.
 func (a *WorkerAgent) Run(ctx context.Context) error {
+	defer a.stopAllWork()
 	// Mandatory pre-ready capability probe: if Probe fails, worker stays `detected`!
 	a.runProbe(ctx)
 
 	backoff := a.cfg.ReconnectBackoff
 	for {
 		if ctx.Err() != nil {
-			a.stopAllWork()
 			return ctx.Err()
 		}
 
 		err := a.runSessionOnce(ctx)
 		if ctx.Err() != nil {
-			a.stopAllWork()
 			return ctx.Err()
 		}
 		if err != nil {
@@ -180,7 +190,6 @@ func (a *WorkerAgent) Run(ctx context.Context) error {
 		}
 
 		if err := sleepCtx(ctx, backoff); err != nil {
-			a.stopAllWork()
 			return err
 		}
 		if backoff < 15*time.Second {
@@ -193,7 +202,7 @@ func (a *WorkerAgent) Run(ctx context.Context) error {
 }
 
 func (a *WorkerAgent) runProbe(ctx context.Context) {
-	caps, err := a.cfg.Executor.Probe(ctx)
+	caps, err := a.cfg.Executor.Probe(withLaunchOptions(ctx, launchOptions{policy: a.policy.Config()}))
 	if caps.WorkerID == "" {
 		caps.WorkerID = a.cfg.WorkerID
 	}
@@ -203,6 +212,7 @@ func (a *WorkerAgent) runProbe(ctx context.Context) {
 
 	a.mu.Lock()
 	a.caps = caps
+	a.probedGPUs = caps.GPUDevices
 	a.probedOK = verified
 	if !verified {
 		a.lastStatus = protocol.WorkerDetected
@@ -230,8 +240,8 @@ func (a *WorkerAgent) runSessionOnce(ctx context.Context) error {
 
 	a.mu.Lock()
 	a.wsConn = conn
-	capsCopy := a.caps
 	a.mu.Unlock()
+	capsCopy := a.currentCapabilities(a.policy.Config())
 
 	defer func() {
 		a.mu.Lock()
@@ -259,7 +269,7 @@ func (a *WorkerAgent) runSessionOnce(ctx context.Context) error {
 	var loops sync.WaitGroup
 	loops.Add(2)
 
-	// Periodic heartbeat loop (renews task leases & reports telemetry).
+	// Device queries must never delay per-task renewal or owner activity checks.
 	go func() {
 		defer loops.Done()
 		t := time.NewTicker(a.cfg.HeartbeatInterval)
@@ -269,6 +279,7 @@ func (a *WorkerAgent) runSessionOnce(ctx context.Context) error {
 			case <-connCtx.Done():
 				return
 			case <-t.C:
+				a.refreshTelemetry(connCtx)
 				hb, decision := a.buildHeartbeat(connCtx)
 				if decision.YieldActiveTask {
 					a.yieldAllActiveTasks(decision.YieldErrorClass, decision.YieldNoStrike, decision.Reason)
@@ -310,6 +321,8 @@ func (a *WorkerAgent) runSessionOnce(ctx context.Context) error {
 	readErr := a.readLoop(connCtx, conn)
 	cancelConn()
 	loops.Wait()
+	// Drain before reconnecting so old generations cannot write to a new WS.
+	a.stopAllWork()
 	return readErr
 }
 
@@ -322,11 +335,24 @@ func (a *WorkerAgent) readLoop(ctx context.Context, conn *websocket.Conn) error 
 		if msgType != websocket.MessageText {
 			continue
 		}
-		var msg protocol.WorkerServerMsg
+		var msg struct {
+			protocol.WorkerServerMsg
+			Codec     json.RawMessage `json:"codec"`
+			SessionID string          `json:"session_id"`
+			Epoch     uint64          `json:"epoch"`
+			Rev       uint64          `json:"rev"`
+		}
 		if err := json.Unmarshal(data, &msg); err != nil {
 			continue
 		}
-		a.handleServerMessage(ctx, msg)
+		if msg.Type == "session_cancel" && msg.Session == nil && msg.Diff == nil && (msg.Rev != 0 || msg.Epoch != 0 || msg.SessionID != "") {
+			msg.Diff = &protocol.SessionDiff{SessionID: msg.SessionID, Epoch: msg.Epoch, Rev: msg.Rev}
+		}
+		msgCtx := ctx
+		if msg.Type == "start_session" || msg.Type == "session_resync" {
+			msgCtx = withLaunchOptions(ctx, launchOptions{Codec: sessionCodec(data, msg.Codec)})
+		}
+		a.handleServerMessage(msgCtx, msg.WorkerServerMsg)
 	}
 }
 
@@ -352,34 +378,81 @@ func (a *WorkerAgent) handleServerMessage(ctx context.Context, msg protocol.Work
 		}
 	case "assign_task":
 		if msg.Task != nil && msg.Job != nil {
-			go a.executeAssignedTask(ctx, *msg.Task, *msg.Job, msg.Slices)
+			a.assignTask(ctx, *msg.Task, *msg.Job, msg.Slices)
 		}
-	case "cancel_task":
-		if msg.CancelTaskID != "" {
+	case "cancel_task", "session_cancel":
+		if !a.cancelSessionRevision(msg) && msg.Type == "cancel_task" && msg.CancelTaskID != "" {
 			a.cancelTask(msg.CancelTaskID, protocol.ErrClassCanceled, true, "canceled by manager")
 		}
-	case "start_session":
+	case "start_session", "session_resync":
 		if msg.Session != nil {
-			go a.startWarmSession(ctx, *msg.Session, msg.Job)
+			a.startWarmSession(ctx, msg)
 		}
 	case "session_diff":
 		if msg.Diff != nil {
-			a.forwardSessionDiff(ctx, *msg.Diff)
-		}
-	case "session_resync":
-		if msg.Session != nil {
-			go a.resyncWarmSession(ctx, *msg.Session, msg.Job)
+			a.forwardSessionDiff(*msg.Diff)
 		}
 	case "stop_session":
-		a.stopWarmSession(ctx, "stopped by manager")
+		a.stopWarmSession(msg.Session)
 	}
 }
 
+// Register synchronously so a following cancel cannot overtake its assignment.
+func (a *WorkerAgent) assignTask(parent context.Context, task protocol.Task, job protocol.Job, contributions []protocol.SampleContribution) {
+	ctx, cancel := context.WithCancelCause(parent)
+	rt := &runningTask{taskID: task.TaskID, leaseGen: task.LeaseGeneration, leaseToken: task.LeaseToken, cancel: cancel}
+	a.mu.Lock()
+	if old := a.activeTasks[task.TaskID]; old != nil {
+		if old.leaseGen >= rt.leaseGen {
+			a.mu.Unlock()
+			cancel(nil)
+			return
+		}
+		old.cancel(nil)
+	}
+	a.activeTasks[rt.taskID] = rt
+	a.mu.Unlock()
+	a.execWG.Go(func() {
+		defer func() {
+			cancel(nil)
+			a.mu.Lock()
+			if a.activeTasks[rt.taskID] == rt {
+				delete(a.activeTasks, rt.taskID)
+			}
+			a.mu.Unlock()
+		}()
+		a.executeAssignedTask(parent, ctx, rt, task, job, contributions)
+	})
+	a.execWG.Go(func() {
+		ticker := time.NewTicker(a.cfg.LeaseRenewInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				hb, _ := a.buildHeartbeat(ctx)
+				if ctx.Err() != nil {
+					return
+				}
+				if err := a.sendJSON(parent, protocol.WorkerClientMsg{
+					Type: "heartbeat", TaskID: task.TaskID, LeaseGen: task.LeaseGeneration,
+					LeaseToken: task.LeaseToken, Heartbeat: &hb, Timestamp: a.now(),
+				}); err != nil {
+					cancel(err)
+					return
+				}
+			}
+		}
+	})
+}
+
 func (a *WorkerAgent) executeAssignedTask(
-	parentCtx context.Context,
+	parentCtx, taskCtx context.Context,
+	rt *runningTask,
 	task protocol.Task,
 	job protocol.Job,
-	slices []protocol.SampleContribution,
+	contributions []protocol.SampleContribution,
 ) {
 	// Gate task admission against probe readiness and local owner policy.
 	_, decision := a.buildHeartbeat(parentCtx)
@@ -399,56 +472,31 @@ func (a *WorkerAgent) executeAssignedTask(
 		return
 	}
 
-	taskCtx, cancel := context.WithCancel(parentCtx)
-	rt := &runningTask{
-		taskID:     task.TaskID,
-		leaseGen:   task.LeaseGeneration,
-		leaseToken: task.LeaseToken,
-		cancel:     cancel,
-	}
-
-	a.mu.Lock()
-	a.activeTasks[task.TaskID] = rt
-	caps := a.caps
-	a.mu.Unlock()
-
-	defer func() {
-		cancel()
-		a.mu.Lock()
-		delete(a.activeTasks, task.TaskID)
-		a.mu.Unlock()
-	}()
-
-	// Re-check policy immediately after registering active task to close any race window.
-	if _, dec := a.buildHeartbeat(taskCtx); dec.YieldActiveTask {
-		rt.yieldReason.Store(&yieldInfo{class: dec.YieldErrorClass, noStrike: dec.YieldNoStrike, detail: dec.Reason})
-		cancel()
-	}
-
-	sandboxDir := filepath.Join(a.cacheDir, "sandboxes", fmt.Sprintf("task_%s_g%d", sanitizeFileToken(task.TaskID), task.LeaseGeneration))
-	outputDir := filepath.Join(sandboxDir, "out")
-	if err := os.MkdirAll(outputDir, 0o755); err != nil {
-		a.reportTaskFailure(parentCtx, rt, protocol.ErrClassTransient, err.Error(), 0, false)
+	sandboxDir, err := os.MkdirTemp(filepath.Join(a.cacheDir, "sandboxes"), "task_"+sanitizeFileToken(task.TaskID)+"_*")
+	if err != nil {
+		a.handleTaskError(parentCtx, rt, err)
 		return
 	}
 	defer func() { _ = os.RemoveAll(sandboxDir) }()
-
-	// Materialize scene manifest from Manager CAS (if manifest present).
-	blendPath := ""
-	if job.Spec.Manifest != nil {
-		var merr error
-		blendPath, merr = a.materializeManifest(taskCtx, *job.Spec.Manifest, sandboxDir)
-		if merr != nil {
-			a.handleTaskError(parentCtx, rt, merr)
-			return
-		}
+	blendPath, env, err := a.prepareScene(taskCtx, &job, sandboxDir)
+	if err != nil {
+		a.handleTaskError(parentCtx, rt, err)
+		return
 	}
-
+	outputDir, err := os.MkdirTemp(sandboxDir, "out-*")
+	if err != nil {
+		a.handleTaskError(parentCtx, rt, err)
+		return
+	}
 	polCfg := a.policy.Config()
-	allowAutoexec := job.AllowAutoexec && polCfg.AllowAutoexec
-
+	caps := a.currentCapabilities(polCfg)
+	if job.Engine == protocol.EngineEEVEE && task.Kind != protocol.TaskFinalizeMerge && !caps.Verified.EEVEEVerified {
+		a.reportTaskFailure(parentCtx, rt, protocol.ErrClassUserYield, "EEVEE GPU disabled or unavailable", 0, true)
+		return
+	}
+	taskCtx = withLaunchOptions(taskCtx, launchOptions{EnvOverrides: env})
 	if task.Kind == protocol.TaskFinalizeMerge {
-		a.executeFinalizeTask(parentCtx, taskCtx, rt, task, job, slices, sandboxDir, blendPath, outputDir, caps, allowAutoexec)
+		a.executeFinalizeTask(parentCtx, taskCtx, rt, task, job, contributions, sandboxDir, blendPath, outputDir, caps)
 		return
 	}
 
@@ -461,9 +509,10 @@ func (a *WorkerAgent) executeAssignedTask(
 		OutputDir:      outputDir,
 		BlenderBinary:  selectBlenderBinary(caps, job.BlenderVersion),
 		DeviceBackend:  backend,
-		GPUUUIDs:       polCfg.EnabledGPUUUIDs,
+		GPUUUIDs:       selectedUUIDs(caps, backend),
+		EnvOverrides:   env,
 		CPUThreadLimit: polCfg.CPUThreadLimit,
-		AllowAutoexec:  allowAutoexec,
+		AllowAutoexec:  a.autoexecAllowed(job),
 	}
 
 	res, err := a.cfg.Executor.RunTask(taskCtx, execSpec, func(p protocol.TaskProgress) {
@@ -483,25 +532,18 @@ func (a *WorkerAgent) executeAssignedTask(
 		return
 	}
 
-	// Upload output blob to Manager CAS (Zstd streaming).
-	outSHA := ""
-	var outSize int64
-	if res.OutputPath != "" {
-		var uerr error
-		outSHA, outSize, uerr = a.uploadFileToManagerCAS(taskCtx, res.OutputPath)
-		if uerr != nil {
-			a.handleTaskError(parentCtx, rt, uerr)
+	completion := protocol.TaskCompletion{PeakVRAMMB: res.PeakVRAMMB, DurationMS: res.DurationMS}
+	if task.Kind != protocol.TaskScoutFrame {
+		art, err := a.uploadArtifact(taskCtx, task, job.JobID, res.OutputPath, 0)
+		if err != nil {
+			a.handleTaskError(parentCtx, rt, err)
 			return
 		}
+		completion.OutputBlobSHA256 = art.BlobSHA256
+		completion.Artifacts = []protocol.Artifact{art}
+		completion.SamplesPerSec = res.SamplesPerSec
 	}
-
-	completion := protocol.TaskCompletion{
-		OutputBlobSHA256: outSHA,
-		PeakVRAMMB:       res.PeakVRAMMB,
-		DurationMS:       res.DurationMS,
-		SamplesPerSec:    res.SamplesPerSec,
-	}
-	if task.Kind == protocol.TaskRenderSampleRange && outSHA != "" {
+	if task.Kind == protocol.TaskRenderSampleRange {
 		completion.Contributions = []protocol.SampleContribution{{
 			ContribID:       fmt.Sprintf("%s-g%d", task.TaskID, task.LeaseGeneration),
 			JobID:           job.JobID,
@@ -511,32 +553,15 @@ func (a *WorkerAgent) executeAssignedTask(
 			TaskID:          task.TaskID,
 			LeaseGeneration: task.LeaseGeneration,
 			WorkerID:        a.cfg.WorkerID,
-			EXRBlobSHA256:   outSHA,
+			EXRBlobSHA256:   completion.OutputBlobSHA256,
 			Passes:          res.Passes,
 			CreatedAt:       a.now(),
 		}}
 	}
-	if outSHA != "" {
-		frameNum := task.FrameNum
-		kind := protocol.ArtifactFrameOutput
-		contentType := "image/png"
-		if task.Kind == protocol.TaskRenderSampleRange || strings.HasSuffix(strings.ToLower(res.OutputPath), ".exr") {
-			kind = protocol.ArtifactSliceEXR
-			contentType = "image/x-exr"
-		}
-		completion.Artifacts = []protocol.Artifact{{
-			ArtifactID:  fmt.Sprintf("art_%s_g%d", task.TaskID, task.LeaseGeneration),
-			JobID:       job.JobID,
-			Kind:        kind,
-			Name:        filepath.Base(res.OutputPath),
-			FrameNum:    &frameNum,
-			BlobSHA256:  outSHA,
-			ContentType: contentType,
-			SizeBytes:   outSize,
-			CreatedAt:   a.now(),
-		}}
+	if taskCtx.Err() != nil {
+		a.handleTaskError(parentCtx, rt, taskCtx.Err())
+		return
 	}
-
 	_ = a.sendJSON(parentCtx, protocol.WorkerClientMsg{
 		Type:       "task_complete",
 		TaskID:     task.TaskID,
@@ -552,18 +577,17 @@ func (a *WorkerAgent) executeFinalizeTask(
 	rt *runningTask,
 	task protocol.Task,
 	job protocol.Job,
-	slices []protocol.SampleContribution,
+	contributions []protocol.SampleContribution,
 	sandboxDir, blendPath, outputDir string,
 	caps protocol.NodeCapabilities,
-	allowAutoexec bool,
 ) {
-	sliceInputs := make([]protocol.FinalizeSliceInput, 0, len(slices))
-	sliceDir := filepath.Join(sandboxDir, "slices")
+	sliceInputs := make([]protocol.FinalizeSliceInput, 0, len(contributions))
+	sliceDir := filepath.Join(sandboxDir, "contributions")
 	if err := os.MkdirAll(sliceDir, 0o755); err != nil {
 		a.reportTaskFailure(parentCtx, rt, protocol.ErrClassTransient, err.Error(), 0, false)
 		return
 	}
-	for i, s := range slices {
+	for i, s := range contributions {
 		dst := filepath.Join(sliceDir, fmt.Sprintf("slice_%04d_s%d_%d.exr", i, s.SampleStart, s.SampleCount))
 		if err := a.fetchBlobToFile(taskCtx, s.EXRBlobSHA256, dst); err != nil {
 			a.handleTaskError(parentCtx, rt, err)
@@ -587,7 +611,7 @@ func (a *WorkerAgent) executeFinalizeTask(
 		Slices:        sliceInputs,
 		DenoisePolicy: job.Spec.DenoisePolicy,
 		OutputFormat:  job.Spec.OutputFormat,
-		AllowAutoexec: allowAutoexec,
+		AllowAutoexec: a.autoexecAllowed(job),
 	}
 
 	finRes, err := a.cfg.Executor.RunFinalize(taskCtx, finSpec)
@@ -597,30 +621,36 @@ func (a *WorkerAgent) executeFinalizeTask(
 	}
 
 	finalPath := finRes.FinalOutputPath
-	if finalPath == "" {
+	if finalPath == "" && job.FinalizerProfile == protocol.FinalizerLinearMaster {
 		finalPath = finRes.MergedEXRPath
 	}
-	outSHA, outSize, err := a.uploadFileToManagerCAS(taskCtx, finalPath)
-	if err != nil {
-		a.handleTaskError(parentCtx, rt, err)
-		return
+	completion := protocol.TaskCompletion{DurationMS: finRes.DurationMS}
+	// Scheduler and store both select the last FINAL_OUTPUT as primary.
+	paths := append(slices.Clone(finRes.FileOutputPaths), finalPath)
+	names := make(map[string]int, len(paths))
+	for _, path := range paths {
+		names[filepath.Base(path)]++
 	}
-
-	frameNum := task.FrameNum
-	completion := protocol.TaskCompletion{
-		OutputBlobSHA256: outSHA,
-		DurationMS:       finRes.DurationMS,
-		Artifacts: []protocol.Artifact{{
-			ArtifactID:  fmt.Sprintf("final_%s_g%d", task.TaskID, task.LeaseGeneration),
-			JobID:       job.JobID,
-			Kind:        protocol.ArtifactFinalOutput,
-			Name:        filepath.Base(finalPath),
-			FrameNum:    &frameNum,
-			BlobSHA256:  outSHA,
-			ContentType: guessContentType(finalPath),
-			SizeBytes:   outSize,
-			CreatedAt:   a.now(),
-		}},
+	for i, path := range paths {
+		if err := verifyOutput(path, outputDir); err != nil {
+			a.handleTaskError(parentCtx, rt, err)
+			return
+		}
+		art, err := a.uploadArtifact(taskCtx, task, job.JobID, path, i)
+		if err != nil {
+			a.handleTaskError(parentCtx, rt, err)
+			return
+		}
+		if i == len(paths)-1 {
+			completion.OutputBlobSHA256 = art.BlobSHA256
+		} else if names[art.Name] > 1 {
+			art.Name = fmt.Sprintf("file_%d_%s", i, art.Name)
+		}
+		completion.Artifacts = append(completion.Artifacts, art)
+	}
+	if taskCtx.Err() != nil {
+		a.handleTaskError(parentCtx, rt, taskCtx.Err())
+		return
 	}
 	_ = a.sendJSON(parentCtx, protocol.WorkerClientMsg{
 		Type:       "task_complete",
@@ -630,6 +660,25 @@ func (a *WorkerAgent) executeFinalizeTask(
 		Completion: &completion,
 		Timestamp:  a.now(),
 	})
+}
+
+func (a *WorkerAgent) uploadArtifact(ctx context.Context, task protocol.Task, jobID, path string, index int) (protocol.Artifact, error) {
+	kind := protocol.ArtifactFrameOutput
+	switch task.Kind {
+	case protocol.TaskRenderSampleRange:
+		kind = protocol.ArtifactSliceEXR
+	case protocol.TaskFinalizeMerge:
+		kind = protocol.ArtifactFinalOutput
+	}
+	hash, size, err := a.uploadFileToManagerCAS(ctx, path)
+	if err != nil {
+		return protocol.Artifact{}, err
+	}
+	return protocol.Artifact{
+		ArtifactID: fmt.Sprintf("art_%s_g%d_%d", task.TaskID, task.LeaseGeneration, index),
+		JobID:      jobID, Kind: kind, Name: filepath.Base(path), FrameNum: &task.FrameNum,
+		BlobSHA256: hash, ContentType: guessContentType(path), SizeBytes: size, CreatedAt: a.now(),
+	}, nil
 }
 
 func (a *WorkerAgent) handleTaskError(parentCtx context.Context, rt *runningTask, err error) {
@@ -677,136 +726,43 @@ func (a *WorkerAgent) cancelTask(taskID string, cls protocol.ErrorClass, noStrik
 	rt := a.activeTasks[taskID]
 	a.mu.Unlock()
 	if rt != nil {
-		rt.yieldReason.Store(&yieldInfo{class: cls, noStrike: noStrike, detail: detail})
-		rt.cancel()
+		rt.stop(cls, noStrike, detail)
 	}
 }
 
 func (a *WorkerAgent) yieldAllActiveTasks(cls protocol.ErrorClass, noStrike bool, detail string) {
 	a.mu.Lock()
+	if s := a.activeSession; s != nil {
+		if cls == protocol.ErrClassUserYield {
+			s.cancel(ErrImmediateYield)
+		} else {
+			s.cancel(nil)
+		}
+	}
 	tasks := make([]*runningTask, 0, len(a.activeTasks))
 	for _, rt := range a.activeTasks {
 		tasks = append(tasks, rt)
 	}
 	a.mu.Unlock()
 	for _, rt := range tasks {
-		rt.yieldReason.Store(&yieldInfo{class: cls, noStrike: noStrike, detail: detail})
-		rt.cancel()
+		rt.stop(cls, noStrike, detail)
 	}
 }
 
-func (a *WorkerAgent) startWarmSession(parentCtx context.Context, sess protocol.WarmSession, job *protocol.Job) {
-	a.stopWarmSession(parentCtx, "replaced by new session")
-
-	sessCtx, cancel := context.WithCancel(parentCtx)
-	sandboxDir := filepath.Join(a.cacheDir, "sandboxes", "session_"+sanitizeFileToken(sess.SessionID))
-	if err := os.MkdirAll(sandboxDir, 0o755); err != nil {
-		cancel()
-		a.sendSessionEvent(parentCtx, sess.SessionID, "error", protocol.SessionClosed, sess.Epoch, sess.LatestRev, err.Error())
+func (rt *runningTask) stop(cls protocol.ErrorClass, noStrike bool, detail string) {
+	if !rt.yieldReason.CompareAndSwap(nil, &yieldInfo{class: cls, noStrike: noStrike, detail: detail}) {
 		return
 	}
-
-	blendPath := ""
-	if job != nil && job.Spec.Manifest != nil {
-		var err error
-		blendPath, err = a.materializeManifest(sessCtx, *job.Spec.Manifest, sandboxDir)
-		if err != nil {
-			cancel()
-			_ = os.RemoveAll(sandboxDir)
-			a.sendSessionEvent(parentCtx, sess.SessionID, "error", protocol.SessionClosed, sess.Epoch, sess.LatestRev, err.Error())
-			return
-		}
-	} else if sess.ManifestHash != "" && protocol.IsValidSHA256Hex(sess.ManifestHash) {
-		if manifest, err := a.fetchManifestBlob(sessCtx, sess.ManifestHash); err == nil {
-			blendPath, _ = a.materializeManifest(sessCtx, manifest, sandboxDir)
-		}
+	if cls == protocol.ErrClassUserYield {
+		rt.cancel(ErrImmediateYield)
+	} else {
+		rt.cancel(nil)
 	}
-
-	a.mu.Lock()
-	caps := a.caps
-	a.mu.Unlock()
-	polCfg := a.policy.Config()
-
-	handle, err := a.cfg.Executor.StartWarmSession(sessCtx, protocol.WarmSessionStartSpec{
-		Session:       sess,
-		SandboxDir:    sandboxDir,
-		BlendPath:     blendPath,
-		BlenderBinary: selectBlenderBinary(caps, sess.BlenderVersion),
-		DeviceBackend: primaryBackend(caps),
-		GPUUUIDs:      polCfg.EnabledGPUUUIDs,
-		ResolutionX:   640,
-		ResolutionY:   360,
-		AllowAutoexec: false,
-	})
-	if err != nil {
-		cancel()
-		_ = os.RemoveAll(sandboxDir)
-		a.sendSessionEvent(parentCtx, sess.SessionID, "error", protocol.SessionClosed, sess.Epoch, sess.LatestRev, err.Error())
-		return
-	}
-
-	active := &activeWarmSession{
-		session:    sess,
-		handle:     handle,
-		sandboxDir: sandboxDir,
-		cancel:     cancel,
-		done:       make(chan struct{}),
-	}
-	a.mu.Lock()
-	a.activeSession = active
-	a.mu.Unlock()
-
-	a.sendSessionEvent(parentCtx, sess.SessionID, "state_changed", protocol.SessionWarm, sess.Epoch, sess.LatestRev, "warm session ready")
-
-	// Stream 36-byte RFVF binary frames from WarmSessionHandle directly to Manager WS.
-	go func() {
-		defer close(active.done)
-		for frame := range handle.Frames() {
-			if err := a.sendBinary(sessCtx, frame); err != nil {
-				return
-			}
-		}
-	}()
-}
-
-func (a *WorkerAgent) forwardSessionDiff(ctx context.Context, diff protocol.SessionDiff) {
-	a.mu.Lock()
-	active := a.activeSession
-	a.mu.Unlock()
-	if active == nil {
-		return
-	}
-	if err := active.handle.SendDiff(ctx, diff); err != nil {
-		a.sendSessionEvent(ctx, diff.SessionID, "error", protocol.SessionWarm, diff.Epoch, diff.Rev, err.Error())
-		return
-	}
-	a.sendSessionEvent(ctx, diff.SessionID, "ack_rev", protocol.SessionRendering, diff.Epoch, diff.Rev, "")
-}
-
-func (a *WorkerAgent) resyncWarmSession(ctx context.Context, sess protocol.WarmSession, job *protocol.Job) {
-	a.sendSessionEvent(ctx, sess.SessionID, "resync_started", protocol.SessionResyncing, sess.Epoch, sess.LatestRev, "resyncing snapshot")
-	a.startWarmSession(ctx, sess, job)
-	a.sendSessionEvent(ctx, sess.SessionID, "resync_done", protocol.SessionWarm, sess.Epoch, sess.LatestRev, "resync complete")
-}
-
-func (a *WorkerAgent) stopWarmSession(ctx context.Context, reason string) {
-	a.mu.Lock()
-	active := a.activeSession
-	a.activeSession = nil
-	a.mu.Unlock()
-	if active == nil {
-		return
-	}
-	active.cancel()
-	_ = active.handle.Close()
-	<-active.done
-	_ = os.RemoveAll(active.sandboxDir)
-	a.sendSessionEvent(ctx, active.session.SessionID, "closed", protocol.SessionClosed, active.session.Epoch, active.session.LatestRev, reason)
 }
 
 func (a *WorkerAgent) stopAllWork() {
 	a.yieldAllActiveTasks(protocol.ErrClassCanceled, true, "worker shutting down")
-	a.stopWarmSession(context.Background(), "worker shutting down")
+	a.execWG.Wait()
 }
 
 func (a *WorkerAgent) sendSessionEvent(
@@ -842,14 +798,24 @@ func (a *WorkerAgent) buildHeartbeat(ctx context.Context) (protocol.WorkerHeartb
 	caps := a.caps
 	a.mu.Unlock()
 
+	polCfg := a.policy.Config()
+	caps.GPUDevices = effectiveGPUs(caps.GPUDevices, polCfg)
 	uma := a.readUMAPressure(ctx)
 	idleSec := a.readIdleSeconds(ctx)
 	onBatt := a.readOnBattery(ctx)
 
+	policyTime := a.now()
+	if a.cfg.NowFunc == nil {
+		policyTime = policyTime.Local()
+	}
+	activeWork := activeTasks
+	if activeSessionID != "" {
+		activeWork++
+	}
 	snap := PolicySnapshot{
-		Now:         a.now(),
+		Now:         policyTime,
 		ProbedOK:    probedOK,
-		ActiveTasks: activeTasks,
+		ActiveTasks: activeWork,
 		IdleSeconds: idleSec,
 		OnBattery:   onBatt,
 		UMAPressure: uma,
@@ -861,7 +827,6 @@ func (a *WorkerAgent) buildHeartbeat(ctx context.Context) (protocol.WorkerHeartb
 	a.lastStatus = decision.Status
 	a.mu.Unlock()
 
-	polCfg := a.policy.Config()
 	hb := protocol.WorkerHeartbeat{
 		Status:            decision.Status,
 		GPUDevices:        caps.GPUDevices,
@@ -909,22 +874,139 @@ func (a *WorkerAgent) sendBinary(ctx context.Context, payload []byte) error {
 	return conn.Write(wctx, websocket.MessageBinary, payload)
 }
 
+func effectiveGPUs(devices []protocol.GPUDeviceInfo, policy OwnerPolicyConfig) []protocol.GPUDeviceInfo {
+	out := slices.Clone(devices)
+	for i, g := range out {
+		out[i].Enabled = g.Enabled && policy.allowsGPU(g.UUID)
+	}
+	return out
+}
+
+func (a *WorkerAgent) currentCapabilities(policy OwnerPolicyConfig) protocol.NodeCapabilities {
+	a.mu.Lock()
+	caps := a.caps
+	a.mu.Unlock()
+	caps.GPUDevices = effectiveGPUs(caps.GPUDevices, policy)
+	if policy.EnabledGPUUUIDsSet && primaryBackend(caps) == "CPU" {
+		caps.Verified.EEVEEVerified = false
+	}
+	return caps
+}
+
+func selectedUUIDs(caps protocol.NodeCapabilities, backend string) []string {
+	var ids []string
+	for _, g := range caps.GPUDevices {
+		// The synthesized Metal identifier is not a Blender persistent ID.
+		if g.Enabled && g.UUID != "" && g.UUID != "APPLE-METAL-UMA-0" && strings.EqualFold(g.Backend, backend) {
+			ids = append(ids, g.UUID)
+		}
+	}
+	return ids
+}
+
+// Replace the slice instead of modifying snapshots held by concurrent writers.
+// Telemetry must never promote a device that did not pass the readiness probe.
+func (a *WorkerAgent) refreshTelemetry(ctx context.Context) {
+	reports, err := a.telemetry.QueryGPUs(ctx)
+	if err != nil || len(reports) == 0 {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	devices := slices.Clone(a.probedGPUs)
+	if devices == nil {
+		devices = slices.Clone(a.caps.GPUDevices)
+	}
+	for i, old := range devices {
+		for _, r := range reports {
+			if old.UUID == r.Device.UUID {
+				updated := r.Device
+				updated.Backend = old.Backend
+				updated.Enabled = old.Enabled && updated.Enabled
+				devices[i] = updated
+				break
+			}
+		}
+	}
+	a.caps.GPUDevices = devices
+}
+
+func (a *WorkerAgent) autoexecAllowed(job protocol.Job) bool {
+	if !job.AllowAutoexec || !a.policy.Config().AllowAutoexec || !protocol.IsValidSHA256Hex(job.ManifestHash) || len(job.AutoexecGrantSig) != ed25519.SignatureSize {
+		return false
+	}
+	if len(a.cfg.AdminPublicKeys) == 0 {
+		return true
+	}
+	payload := []byte(auth.AutoexecGrantDomain + strings.ToLower(job.ManifestHash))
+	for _, key := range a.cfg.AdminPublicKeys {
+		if len(key) == ed25519.PublicKeySize && ed25519.Verify(key, payload, job.AutoexecGrantSig) {
+			return true
+		}
+	}
+	return false
+}
+
 // --- CAS download / sandbox materialization / upload helpers ---
 
-func (a *WorkerAgent) fetchManifestBlob(ctx context.Context, sha string) (protocol.Manifest, error) {
-	tmp := filepath.Join(a.cacheDir, "blobs", sha)
-	if err := a.ensureLocalBlob(ctx, sha); err != nil {
-		return protocol.Manifest{}, err
+func (a *WorkerAgent) prepareScene(ctx context.Context, job *protocol.Job, dir string) (string, map[string]string, error) {
+	inline := job.Spec.Manifest
+	if job.ManifestHash != "" {
+		m, err := a.fetchManifestBlob(ctx, job.ManifestHash)
+		if err != nil {
+			return "", nil, err
+		}
+		if inline != nil && !reflect.DeepEqual(*inline, m) {
+			return "", nil, &TaskExecError{Class: protocol.ErrClassFatal, Detail: "inline manifest differs from Manager CAS"}
+		}
+		job.Spec.Manifest = &m
+	} else if _, synthetic := a.cfg.Executor.(*MockBlenderExecutor); !synthetic || inline == nil {
+		return "", nil, &TaskExecError{Class: protocol.ErrClassFatal, Detail: "missing CAS manifest hash"}
 	}
-	raw, err := os.ReadFile(tmp)
+	m := *job.Spec.Manifest
+	blend, err := a.materializeManifest(ctx, m, dir)
 	if err != nil {
-		return protocol.Manifest{}, err
+		return "", nil, err
 	}
+	blend, err = resolvedFile(blend, dir)
+	if err != nil {
+		return "", nil, err
+	}
+	var env map[string]string
+	if m.OCIOConfigPath != "" {
+		vp, err := protocol.SanitizeVirtualPath(m.OCIOConfigPath)
+		if err != nil {
+			return "", nil, err
+		}
+		ocio, err := resolvedFile(filepath.Join(dir, filepath.FromSlash(vp)), dir)
+		if err != nil {
+			return "", nil, err
+		}
+		env = map[string]string{"OCIO": ocio}
+	}
+	return blend, env, nil
+}
+
+func (a *WorkerAgent) fetchManifestBlob(ctx context.Context, sha string) (protocol.Manifest, error) {
+	// Always fetch the authority from Manager, even on a local cache hit.
 	var m protocol.Manifest
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return protocol.Manifest{}, err
+	dir, err := os.MkdirTemp(a.cacheDir, "manifest-*")
+	if err != nil {
+		return m, err
 	}
-	return m, nil
+	defer func() { _ = os.RemoveAll(dir) }()
+	path := filepath.Join(dir, "manifest.json")
+	if err := a.fetchBlobToFile(ctx, sha, path); err != nil {
+		return m, err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return m, err
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return m, err
+	}
+	return m, protocol.ValidateManifest(m)
 }
 
 func (a *WorkerAgent) materializeManifest(ctx context.Context, manifest protocol.Manifest, sandboxDir string) (string, error) {
@@ -934,20 +1016,34 @@ func (a *WorkerAgent) materializeManifest(ctx context.Context, manifest protocol
 
 	polCfg := a.policy.Config()
 	if a.cfg.BlobStore != nil {
+		sizes := make(map[string]int64, len(manifest.Entries))
 		hashes := make([]string, 0, len(manifest.Entries))
 		for _, e := range manifest.Entries {
 			hashes = append(hashes, e.SHA256)
+			sizes[e.SHA256] = e.SizeBytes
 		}
 		missing, _, err := a.cfg.BlobStore.CheckMissing(ctx, hashes)
 		if err != nil {
 			return "", err
 		}
 		for _, sha := range missing {
-			if err := a.pullBlobIntoStore(ctx, sha); err != nil {
+			if err := a.pullBlobIntoStore(ctx, sha, sizes[sha]); err != nil {
 				return "", err
 			}
 		}
-		return a.cfg.BlobStore.MaterializeSandbox(ctx, manifest, sandboxDir, polCfg.SharedMounts)
+		blend, err := a.cfg.BlobStore.MaterializeSandbox(ctx, manifest, sandboxDir, polCfg.SharedMounts)
+		if err != nil {
+			return "", err
+		}
+		// BlobStore implementations may fall back to hardlinks. Replace
+		// staged entries with private, verified inodes before Blender opens them.
+		for _, entry := range manifest.Entries {
+			path := filepath.Join(sandboxDir, filepath.FromSlash(entry.VirtualPath))
+			if err := copyVerified(ctx, path, path, entry.SHA256); err != nil {
+				return "", err
+			}
+		}
+		return blend, nil
 	}
 
 	// Built-in local disk CAS cache + safe sandbox materialization.
@@ -963,7 +1059,7 @@ func (a *WorkerAgent) materializeManifest(ctx context.Context, manifest protocol
 		// Check shared mount hint first before downloading over network.
 		if entry.SharedHint != "" {
 			if sharedPath, ok := resolveSharedMount(polCfg.SharedMounts, entry.SharedHint); ok {
-				if err := linkOrCopyFile(sharedPath, dst); err == nil {
+				if err := copyVerified(ctx, sharedPath, dst, entry.SHA256); err == nil {
 					continue
 				}
 			}
@@ -972,7 +1068,7 @@ func (a *WorkerAgent) materializeManifest(ctx context.Context, manifest protocol
 			return "", err
 		}
 		src := filepath.Join(a.cacheDir, "blobs", entry.SHA256)
-		if err := linkOrCopyFile(src, dst); err != nil {
+		if err := copyVerified(ctx, src, dst, entry.SHA256); err != nil {
 			return "", err
 		}
 	}
@@ -984,13 +1080,13 @@ func (a *WorkerAgent) materializeManifest(ctx context.Context, manifest protocol
 	return filepath.Join(sandboxDir, filepath.FromSlash(mainClean)), nil
 }
 
-func (a *WorkerAgent) pullBlobIntoStore(ctx context.Context, sha string) error {
+func (a *WorkerAgent) pullBlobIntoStore(ctx context.Context, sha string, size int64) error {
 	body, codec, err := a.openManagerBlobHTTP(ctx, sha)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = body.Close() }()
-	_, err = a.cfg.BlobStore.PutStream(ctx, sha, -1, codec, body)
+	_, err = a.cfg.BlobStore.PutStream(ctx, sha, size, codec, body)
 	return err
 }
 
@@ -1022,6 +1118,31 @@ func (a *WorkerAgent) fetchBlobToFile(ctx context.Context, sha, dstPath string) 
 		reader = dec
 	}
 
+	return installVerified(ctx, reader, dstPath, sha)
+}
+
+func copyVerified(ctx context.Context, src, dst, sha string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	return installVerified(ctx, in, dst, sha)
+}
+
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.Read(p)
+}
+
+func installVerified(ctx context.Context, reader io.Reader, dstPath, sha string) error {
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
 		return err
 	}
@@ -1038,7 +1159,7 @@ func (a *WorkerAgent) fetchBlobToFile(ctx context.Context, sha, dstPath string) 
 	}()
 
 	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(tmp, h), reader); err != nil {
+	if _, err := io.Copy(io.MultiWriter(tmp, h), contextReader{ctx, reader}); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -1057,6 +1178,9 @@ func (a *WorkerAgent) fetchBlobToFile(ctx context.Context, sha, dstPath string) 
 }
 
 func (a *WorkerAgent) openManagerBlobHTTP(ctx context.Context, sha string) (io.ReadCloser, protocol.Codec, error) {
+	if !protocol.IsValidSHA256Hex(sha) {
+		return nil, "", protocol.ErrInvalidRequest
+	}
 	u := strings.TrimRight(a.cfg.ManagerURL, "/") + "/api/v1/cas/blobs/" + sha
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -1088,35 +1212,21 @@ func (a *WorkerAgent) uploadFileToManagerCAS(ctx context.Context, filePath strin
 		return "", 0, err
 	}
 	h := sha256.New()
-	size, err := io.Copy(h, f)
-	_ = f.Close()
+	defer func() { _ = f.Close() }()
+	size, err := io.Copy(h, contextReader{ctx, f})
 	if err != nil {
 		return "", 0, err
+	}
+	if size == 0 {
+		return "", 0, errors.New("cannot upload empty render output")
 	}
 	sha := hex.EncodeToString(h.Sum(nil))
-
-	// Compress with Zstd (single-threaded encoder for low memory footprint).
-	src, err := os.Open(filePath)
-	if err != nil {
+	if _, err = f.Seek(0, io.SeekStart); err != nil {
 		return "", 0, err
 	}
-	defer func() { _ = src.Close() }()
-
-	var comp bytes.Buffer
-	zw, err := zstd.NewWriter(&comp, zstd.WithEncoderConcurrency(1))
-	if err != nil {
-		return "", 0, err
-	}
-	if _, err := io.Copy(zw, src); err != nil {
-		_ = zw.Close()
-		return "", 0, err
-	}
-	if err := zw.Close(); err != nil {
-		return "", 0, err
-	}
-
+	reader, writer := io.Pipe()
 	u := strings.TrimRight(a.cfg.ManagerURL, "/") + "/api/v1/cas/blobs/" + sha
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, bytes.NewReader(comp.Bytes()))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, reader)
 	if err != nil {
 		return "", 0, err
 	}
@@ -1127,7 +1237,20 @@ func (a *WorkerAgent) uploadFileToManagerCAS(ctx context.Context, filePath strin
 	req.Header.Set("Content-Type", guessContentType(filePath))
 	req.Header.Set("X-RayFlock-Uncompressed-Size", fmt.Sprintf("%d", size))
 
+	// Backpressure from HTTP bounds RAM to the encoder and copy buffers.
+	done := make(chan error, 1)
+	go func() {
+		enc, err := zstd.NewWriter(writer, zstd.WithEncoderConcurrency(1))
+		if err == nil {
+			_, err = io.Copy(enc, contextReader{ctx, f})
+			err = errors.Join(err, enc.Close())
+		}
+		_ = writer.CloseWithError(err)
+		done <- err
+	}()
 	resp, err := a.client.Do(req)
+	_ = reader.Close()
+	streamErr := <-done
 	if err != nil {
 		return "", 0, err
 	}
@@ -1135,6 +1258,9 @@ func (a *WorkerAgent) uploadFileToManagerCAS(ctx context.Context, filePath strin
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return "", 0, fmt.Errorf("upload CAS blob %s: HTTP %d: %s", sha, resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	if streamErr != nil {
+		return "", 0, streamErr
 	}
 	return sha, size, nil
 }
@@ -1187,8 +1313,21 @@ func buildWSURL(baseURL, path string) (string, error) {
 
 func primaryBackend(caps protocol.NodeCapabilities) string {
 	for _, g := range caps.GPUDevices {
-		if g.Enabled && g.Backend != "" {
-			return g.Backend
+		if !g.Enabled {
+			continue
+		}
+		if g.Backend != "" && !strings.EqualFold(g.Backend, "CPU") {
+			return strings.ToUpper(g.Backend)
+		}
+		if g.Backend == "" {
+			switch strings.ToUpper(g.Vendor) {
+			case "NVIDIA":
+				return "OPTIX"
+			case "APPLE":
+				return "METAL"
+			case "AMD":
+				return "HIP"
+			}
 		}
 	}
 	return "CPU"
@@ -1232,27 +1371,6 @@ func resolveSharedMount(mounts map[string]string, hint string) (string, bool) {
 		return candidate, true
 	}
 	return "", false
-}
-
-func linkOrCopyFile(src, dst string) error {
-	_ = os.Remove(dst)
-	if err := os.Link(src, dst); err == nil {
-		return nil
-	}
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = in.Close() }()
-	out, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		return err
-	}
-	return out.Close()
 }
 
 func sanitizeFileToken(s string) string {

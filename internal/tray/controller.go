@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -83,16 +84,16 @@ type TrayStateSnapshot struct {
 
 // TrayPolicyPatch supports partial updates via PUT/POST /tray/api/policy.
 type TrayPolicyPatch struct {
-	Mode               *TrayMode              `json:"mode,omitempty"`
-	IdleThresholdSec   *int                   `json:"idle_threshold_sec,omitempty"`
-	ScheduleGrid       protocol.ScheduleGrid  `json:"schedule_grid,omitempty"`
-	GPUEnabled         map[string]bool        `json:"gpu_enabled,omitempty"`
-	VRAMReservedUserMB *int64                 `json:"vram_reserved_user_mb,omitempty"`
-	CPUThreadLimit     *int                   `json:"cpu_thread_limit,omitempty"`
-	PauseOnBattery     *bool                  `json:"pause_on_battery,omitempty"`
-	ThermalLimitC      *float64               `json:"thermal_limit_c,omitempty"`
-	AllowAutoexec      *bool                  `json:"allow_autoexec,omitempty"`
-	SharedMounts       map[string]string      `json:"shared_mounts,omitempty"`
+	Mode               *TrayMode             `json:"mode,omitempty"`
+	IdleThresholdSec   *int                  `json:"idle_threshold_sec,omitempty"`
+	ScheduleGrid       protocol.ScheduleGrid `json:"schedule_grid,omitempty"`
+	GPUEnabled         map[string]bool       `json:"gpu_enabled,omitempty"`
+	VRAMReservedUserMB *int64                `json:"vram_reserved_user_mb,omitempty"`
+	CPUThreadLimit     *int                  `json:"cpu_thread_limit,omitempty"`
+	PauseOnBattery     *bool                 `json:"pause_on_battery,omitempty"`
+	ThermalLimitC      *float64              `json:"thermal_limit_c,omitempty"`
+	AllowAutoexec      *bool                 `json:"allow_autoexec,omitempty"`
+	SharedMounts       map[string]string     `json:"shared_mounts,omitempty"`
 }
 
 // TrayController manages workstation owner-first policy state, persists tray_policy.json (0600),
@@ -122,12 +123,14 @@ func NewTrayController(cfg TrayControllerConfig) (*TrayController, error) {
 	}
 
 	var pol TrayPolicy
+	persisted := false
 	if cfg.PolicyPath != "" {
 		loaded, existed, err := LoadPolicyFile(cfg.PolicyPath)
 		if err != nil {
 			return nil, err
 		}
 		if existed {
+			persisted = true
 			pol = loaded
 		} else if cfg.InitialPolicy != nil {
 			pol = cfg.InitialPolicy.Clone()
@@ -140,6 +143,11 @@ func NewTrayController(cfg TrayControllerConfig) (*TrayController, error) {
 		pol = DefaultPolicy()
 	}
 
+	// The worker CLI supplies idle_only as its initial desktop default.
+	// Explicit CLI changes are applied via UpdatePolicy after construction.
+	if !persisted && pol.Mode == ModeIdleOnly && defaultHostMode() == ModeActive {
+		pol.Mode = ModeActive
+	}
 	pol.Normalize()
 	if err := pol.Validate(); err != nil {
 		return nil, err
@@ -161,12 +169,12 @@ func NewTrayController(cfg TrayControllerConfig) (*TrayController, error) {
 	}
 
 	ctrl := &TrayController{
-		cfg:       cfg,
+		cfg:        cfg,
 		httpClient: httpClient,
-		telemetry: tel,
-		policy:    pol,
-		engine:    engine,
-		knownGPUs: knownGPUs,
+		telemetry:  tel,
+		policy:     pol,
+		engine:     engine,
+		knownGPUs:  knownGPUs,
 		lastManagerSync: ManagerSyncStatus{
 			Enabled: cfg.ManagerURL != "" && cfg.WorkerID != "",
 		},
@@ -207,9 +215,7 @@ func (c *TrayController) SetKnownGPUs(gpus []protocol.GPUDeviceInfo) {
 	defer c.mu.Unlock()
 	cp := make([]protocol.GPUDeviceInfo, len(gpus))
 	for i, g := range gpus {
-		if allow, explicit := c.policy.GPUEnabled[g.UUID]; explicit {
-			g.Enabled = allow
-		} else if g.UUID != "" {
+		if _, explicit := c.policy.GPUEnabled[g.UUID]; !explicit && g.UUID != "" {
 			c.policy.GPUEnabled[g.UUID] = g.Enabled
 		}
 		cp[i] = g
@@ -273,11 +279,6 @@ func (c *TrayController) UpdatePolicy(ctx context.Context, patch TrayPolicyPatch
 	}
 
 	c.policy = next
-	for i := range c.knownGPUs {
-		if allow, ok := c.policy.GPUEnabled[c.knownGPUs[i].UUID]; ok {
-			c.knownGPUs[i].Enabled = allow
-		}
-	}
 	c.syncToLocalEngineLocked()
 	cb := c.cfg.OnPolicyChanged
 	polCopy := c.policy.Clone()
@@ -354,165 +355,13 @@ func (c *TrayController) ApplyManagerPolicy(remote protocol.WorkerPolicy) bool {
 	defer c.mu.Unlock()
 	cp := remote
 	c.lastManagerAttempt = &cp
-	// Re-assert local owner policy onto LocalPolicyEngine so owner settings always win.
-	c.syncToLocalEngineLocked()
+	c.engine.ApplyManagerPolicy(remote)
 	return false
 }
 
 // Evaluate computes the authoritative owner-first PolicyDecision for snap using live TrayPolicy.
 func (c *TrayController) Evaluate(snap worker.PolicySnapshot) worker.PolicyDecision {
-	c.mu.RLock()
-	pol := c.policy.Clone()
-	c.mu.RUnlock()
-
-	if !snap.ProbedOK {
-		return worker.PolicyDecision{
-			Status:         protocol.WorkerDetected,
-			CanAcceptTasks: false,
-			Reason:         "worker capability probe not yet verified",
-		}
-	}
-
-	// Overlay owner GPU enable/disable toggles onto snapshot GPUs.
-	gpus := make([]protocol.GPUDeviceInfo, len(snap.GPUDevices))
-	copy(gpus, snap.GPUDevices)
-	for i := range gpus {
-		if allow, explicit := pol.GPUEnabled[gpus[i].UUID]; explicit {
-			gpus[i].Enabled = allow
-		}
-	}
-
-	// 1. Hard hardware safety: ECC uncorrected errors -> maintenance.
-	for _, g := range gpus {
-		if g.ECCUncorrectedErrors > 0 {
-			return worker.PolicyDecision{
-				Status:          protocol.WorkerMaintenance,
-				CanAcceptTasks:  false,
-				YieldActiveTask: snap.ActiveTasks > 0,
-				YieldErrorClass: protocol.ErrClassECCError,
-				YieldNoStrike:   false,
-				Reason:          fmt.Sprintf("GPU %s reported %d uncorrected ECC errors", g.Name, g.ECCUncorrectedErrors),
-			}
-		}
-	}
-
-	// 2. UMA critical memory pressure circuit breaker.
-	if snap.UMAPressure == worker.UMAPressureCritical {
-		return worker.PolicyDecision{
-			Status:          protocol.WorkerIdlePaused,
-			CanAcceptTasks:  false,
-			YieldActiveTask: snap.ActiveTasks > 0,
-			YieldErrorClass: protocol.ErrClassUMAPressure,
-			YieldNoStrike:   true,
-			Reason:          "UMA critical memory pressure circuit breaker engaged",
-		}
-	}
-
-	// 3. Thermal ceiling protection (70W SwPowerCap is healthy; only HwThermalSlowdown or >= ThermalLimitC pauses).
-	for _, g := range gpus {
-		if !g.Enabled {
-			continue
-		}
-		if g.HwThermalSlowdown || (pol.ThermalLimitC > 0 && g.TemperatureC >= pol.ThermalLimitC) {
-			return worker.PolicyDecision{
-				Status:          protocol.WorkerIdlePaused,
-				CanAcceptTasks:  false,
-				YieldActiveTask: false,
-				Reason:          fmt.Sprintf("GPU thermal ceiling active on %s (temp=%.1fC, limit=%.1fC, hw_thermal=%v)", g.Name, g.TemperatureC, pol.ThermalLimitC, g.HwThermalSlowdown),
-			}
-		}
-	}
-
-	// 4. Laptop battery protection.
-	if pol.PauseOnBattery && snap.OnBattery {
-		return worker.PolicyDecision{
-			Status:          protocol.WorkerIdlePaused,
-			CanAcceptTasks:  false,
-			YieldActiveTask: snap.ActiveTasks > 0,
-			YieldErrorClass: protocol.ErrClassUserYield,
-			YieldNoStrike:   true,
-			Reason:          "paused on laptop battery power",
-		}
-	}
-
-	// 5. Owner scheduling mode.
-	now := snap.Now
-	if now.IsZero() {
-		now = c.now()
-	}
-
-	switch pol.Mode {
-	case ModePaused:
-		return worker.PolicyDecision{
-			Status:          protocol.WorkerIdlePaused,
-			CanAcceptTasks:  false,
-			YieldActiveTask: snap.ActiveTasks > 0,
-			YieldErrorClass: protocol.ErrClassUserYield,
-			YieldNoStrike:   true,
-			Reason:          "workstation owner paused worker",
-		}
-	case ModeDrain:
-		if snap.ActiveTasks > 0 {
-			return worker.PolicyDecision{
-				Status:         protocol.WorkerDraining,
-				CanAcceptTasks: false,
-				Reason:         "draining active task before pause",
-			}
-		}
-		return worker.PolicyDecision{
-			Status:         protocol.WorkerDrained,
-			CanAcceptTasks: false,
-			Reason:         "worker drained",
-		}
-	case ModeIdleOnly:
-		if !worker.IsScheduleAllowed(pol.ScheduleGrid, now) {
-			return worker.PolicyDecision{
-				Status:          protocol.WorkerIdlePaused,
-				CanAcceptTasks:  false,
-				YieldActiveTask: snap.ActiveTasks > 0,
-				YieldErrorClass: protocol.ErrClassUserYield,
-				YieldNoStrike:   true,
-				Reason:          "outside 7x24 allowed schedule window",
-			}
-		}
-		if snap.IdleSeconds < pol.IdleThresholdSec {
-			return worker.PolicyDecision{
-				Status:          protocol.WorkerIdlePaused,
-				CanAcceptTasks:  false,
-				YieldActiveTask: snap.ActiveTasks > 0,
-				YieldErrorClass: protocol.ErrClassUserYield,
-				YieldNoStrike:   true,
-				Reason:          fmt.Sprintf("idle_only: user activity detected (idle=%ds < %ds)", snap.IdleSeconds, pol.IdleThresholdSec),
-			}
-		}
-		return worker.PolicyDecision{
-			Status:         protocol.WorkerReady,
-			CanAcceptTasks: true,
-			Reason:         "idle_only: user idle threshold satisfied",
-		}
-	case ModeActive:
-		if !worker.IsScheduleAllowed(pol.ScheduleGrid, now) {
-			return worker.PolicyDecision{
-				Status:          protocol.WorkerIdlePaused,
-				CanAcceptTasks:  false,
-				YieldActiveTask: snap.ActiveTasks > 0,
-				YieldErrorClass: protocol.ErrClassUserYield,
-				YieldNoStrike:   true,
-				Reason:          "outside 7x24 allowed schedule window",
-			}
-		}
-		return worker.PolicyDecision{
-			Status:         protocol.WorkerReady,
-			CanAcceptTasks: true,
-			Reason:         "active",
-		}
-	default:
-		return worker.PolicyDecision{
-			Status:         protocol.WorkerIdlePaused,
-			CanAcceptTasks: false,
-			Reason:         "unknown tray mode",
-		}
-	}
+	return c.engine.Evaluate(snap)
 }
 
 // SyncToManager pushes the owner's local policy to Manager PUT /api/v1/nodes/{id}/policy.
@@ -529,7 +378,15 @@ func (c *TrayController) SyncToManager(ctx context.Context) error {
 	wirePol := c.policy.ToProtocolPolicy(snap.Status, snap.GPUs)
 	c.mu.RUnlock()
 
-	body, err := json.Marshal(wirePol)
+	// The frozen wire type uses omitempty, which otherwise drops an explicit [].
+	var payload any = wirePol
+	if wirePol.EnabledGPUUUIDs != nil {
+		payload = struct {
+			protocol.WorkerPolicy
+			Enabled []string `json:"enabled_gpu_uuids"`
+		}{wirePol, wirePol.EnabledGPUUUIDs}
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
@@ -601,13 +458,13 @@ func (c *TrayController) Snapshot(ctx context.Context) TrayStateSnapshot {
 			}
 		}
 	}
-	// Reflect owner GPU toggles in returned GPU list.
-	gpusOut := make([]protocol.GPUDeviceInfo, len(gpus))
-	for i, g := range gpus {
-		if allow, explicit := pol.GPUEnabled[g.UUID]; explicit {
-			g.Enabled = allow
+	// Apply the same allowlist as the worker, preserving hardware gates.
+	effective := c.engine.Config()
+	gpusOut := slices.Clone(gpus)
+	if effective.EnabledGPUUUIDsSet {
+		for i, g := range gpusOut {
+			gpusOut[i].Enabled = g.Enabled && slices.Contains(effective.EnabledGPUUUIDs, g.UUID)
 		}
-		gpusOut[i] = g
 	}
 
 	activeTasks := 0
@@ -620,6 +477,9 @@ func (c *TrayController) Snapshot(ctx context.Context) TrayStateSnapshot {
 	}
 
 	now := c.now()
+	if c.cfg.NowFunc == nil {
+		now = now.Local()
+	}
 	decision := c.Evaluate(worker.PolicySnapshot{
 		Now:         now,
 		ProbedOK:    probedOK,
@@ -670,24 +530,7 @@ func (c *TrayController) syncToLocalEngineLocked() {
 	if c.engine == nil {
 		return
 	}
-	c.engine.SetLocalOverrideMode(c.policy.EffectiveLocalOverrideMode())
-	if c.policy.IdleThresholdSec > 0 {
-		c.engine.SetIdleThresholdSec(c.policy.IdleThresholdSec)
-	}
-	vram := c.policy.VRAMReservedUserMB
-	cpu := c.policy.CPUThreadLimit
-	protoPol := protocol.WorkerPolicy{
-		ScheduleGrid:       cloneScheduleGrid(c.policy.ScheduleGrid),
-		VRAMReservedUserMB: &vram,
-		CPUThreadLimit:     &cpu,
-		EnabledGPUUUIDs:    c.policy.EnabledGPUUUIDList(c.knownGPUs),
-		SharedMounts:       cloneStringMap(c.policy.SharedMounts),
-	}
-	if !c.policy.AllowAutoexec {
-		f := false
-		protoPol.AllowAutoexec = &f
-	}
-	c.engine.ApplyManagerPolicy(protoPol)
+	c.engine.SetOwnerPolicy(c.policy.ToOwnerPolicyConfig(c.knownGPUs))
 }
 
 func (c *TrayController) recordSyncResult(ok bool, errMsg string) {
