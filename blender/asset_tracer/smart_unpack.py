@@ -142,6 +142,7 @@ def smart_unpack_to_cas(
     *,
     from_blend_vpath: str = "main.blend",
     min_bytes: int = DEFAULT_SMART_UNPACK_MIN_BYTES,
+    skip_images: Optional[set[str]] = None,
     isolated_snapshot_confirmed: bool = False,
 ) -> SmartUnpackReport:
     """Extract large packed images, sounds, and fonts from the open snapshot copy into CAS.
@@ -152,6 +153,7 @@ def smart_unpack_to_cas(
         allocator: Shared `CaseSafePathAllocator` preventing cross-OS case collisions.
         from_blend_vpath: Virtual path of the currently open .blend snapshot.
         min_bytes: Minimum packed payload size in bytes to unpack (default 1 MiB).
+        skip_images: Local images whose newer pixels were extracted before saving.
         isolated_snapshot_confirmed: Guard requiring caller to confirm the currently
             open .blend is an isolated snapshot copy, never the artist's live file.
     """
@@ -169,7 +171,7 @@ def smart_unpack_to_cas(
     for img in list(bpy.data.images):
         if img.library is not None:
             continue
-        if img.source == "VIEWER":
+        if img.source == "VIEWER" or (skip_images and img.name in skip_images):
             continue
 
         packed_list = list(getattr(img, "packed_files", ()))

@@ -26,19 +26,19 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any, Optional
+from typing import Any, Generator, Optional
 
 import bpy
 import numpy as np
 
-# Support both package import (`from blender.asset_tracer import tracer`)
-# and direct Blender `--python blender/asset_tracer/tracer.py` execution.
-_THIS_DIR = Path(__file__).resolve().parent
-if str(_THIS_DIR.parent) not in sys.path:
-    sys.path.insert(0, str(_THIS_DIR.parent))
+# Only the standalone Blender child needs a search path. The Extension loads
+# this file as a private package so all helpers come from the selected tree.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    __package__ = "asset_tracer"
 
-from asset_tracer.ocio_tracer import trace_ocio_config
-from asset_tracer.path_utils import (
+from .ocio_tracer import trace_ocio_config
+from .path_utils import (
     CaseSafePathAllocator,
     TX_CACHE_DIR_NAME,
     blender_relative_path,
@@ -51,8 +51,8 @@ from asset_tracer.path_utils import (
     sha256_file_and_size,
     validate_manifest,
 )
-from asset_tracer.smart_unpack import DEFAULT_SMART_UNPACK_MIN_BYTES, smart_unpack_to_cas
-from asset_tracer.usd_tracer import (
+from .smart_unpack import DEFAULT_SMART_UNPACK_MIN_BYTES, smart_unpack_to_cas
+from .usd_tracer import (
     ALEMBIC_EXTENSIONS,
     USD_EXTENSIONS,
     discover_numbered_sequence,
@@ -267,12 +267,14 @@ def extract_dirty_images(dirty_dir: Path) -> dict[str, dict[str, Any]]:
     for img in list(bpy.data.images):
         if img.library is not None:
             continue
-        if img.source == "VIEWER" or not img.is_dirty or not img.has_data:
+        if img.source == "VIEWER" or getattr(img, "is_runtime_data", False) or not img.is_dirty:
             continue
+        if not img.has_data:
+            raise ValueError(f"Cannot read modified pixels for {img.name}")
         width, height = int(img.size[0]), int(img.size[1])
         channels = int(getattr(img, "channels", 4) or 4)
         if width <= 0 or height <= 0:
-            continue
+            raise ValueError(f"Invalid modified image size for {img.name}")
 
         dirty_dir.mkdir(parents=True, exist_ok=True)
         is_float = bool(getattr(img, "is_float", False))
@@ -467,9 +469,6 @@ def _trace_category1_images(
     for img in list(bpy.data.images):
         if img.library is not None or img.source == "VIEWER":
             continue
-        if img.name in skip_names:
-            continue
-
         # Handle Step-1 extracted dirty images first.
         if img.name in dirty_map:
             info = dirty_map[img.name]
@@ -502,7 +501,7 @@ def _trace_category1_images(
             continue
 
         # Generated procedural images without external file remain internal.
-        if img.source == "GENERATED":
+        if img.name in skip_names or img.source == "GENERATED":
             continue
         # Still-packed images (below smart_unpack threshold or smart_unpack disabled) stay inside .blend.
         if img.packed_file is not None or len(getattr(img, "packed_files", ())) > 0:
@@ -1175,6 +1174,8 @@ def trace_blend_file(
                 raise RuntimeError(f"failed to reopen {open_p} during rewrite pass")
 
             # Optional Smart Unpack-to-CAS (strictly on this isolated snapshot copy)
+            # An unrelated linked library may use the same image name as the root.
+            local_dirty = dirty_images_map if is_root else {}
             skip_images: set[str] = set()
             skip_sounds: set[str] = set()
             skip_fonts: set[str] = set()
@@ -1184,6 +1185,7 @@ def trace_blend_file(
                     stage.allocator,
                     from_blend_vpath=from_blend_vpath,
                     min_bytes=smart_unpack_min_bytes,
+                    skip_images=set(local_dirty),
                     isolated_snapshot_confirmed=True,
                 )
                 skip_images = unpack_rep.unpacked_images
@@ -1217,7 +1219,7 @@ def trace_blend_file(
                 from_blend_vpath,
                 stage,
                 preflight,
-                dirty_images_map if is_root else {},
+                local_dirty,
                 skip_images,
             )
             _trace_category2_movieclips_and_vse(
@@ -1278,7 +1280,14 @@ def trace_blend_file(
                 rewritten_lib_vpath[node_key] = lib_vp
 
         # Step 2c: Category 7 — Custom $OCIO config closure
-        ocio_res = trace_ocio_config(work_dir / "ocio", explicit_config_path=ocio_config)
+        # Blender can populate OCIO itself, even with --factory-startup.
+        # Workers already have the matching runtime's bundled config and LUTs.
+        env_ocio = os.environ.get("OCIO", "")
+        bundled = Path(bpy.utils.system_resource("DATAFILES")) / "colormanagement" / "config.ocio"
+        if env_ocio and Path(env_ocio).resolve() == bundled.resolve():
+            env_ocio = ""
+        ocio_res = trace_ocio_config(work_dir / "ocio", explicit_config_path=ocio_config,
+                                     env_ocio=env_ocio)
         for note in ocio_res.notes:
             preflight.add_note(note)
         for miss in ocio_res.missing_files:
@@ -1381,13 +1390,30 @@ def trace_current_blend(
     ocio_config: Optional[str | Path] = None,
     in_process: bool = False,
     blender_binary: Optional[str] = None,
-) -> dict[str, Any]:
+    background_runner=None,
+) -> dict[str, Any] | Generator[None, None, dict[str, Any]]:
     """Snapshot the currently open Blender scene safely (never mutating it) and run full CAS closure.
 
     When `in_process=False` (default for interactive Blender GUI sessions), spawns an
     isolated `--background --factory-startup --disable-autoexec` Blender subprocess on
     the snapshot copy so the artist's open scene remains 100% untouched.
+    The Extension may supply a cooperative subprocess runner. In that case the
+    returned generator owns the snapshot through completion or cancellation.
     """
+    steps = _trace_steps(output_dir, smart_unpack, smart_unpack_min_bytes, ocio_config,
+                         in_process, blender_binary, background_runner)
+    if background_runner is not None:
+        return steps
+    # Without a timer runner the operation is synchronous.
+    try:
+        next(steps)
+    except StopIteration as done:
+        return done.value
+    raise RuntimeError("Unexpected yield during synchronous asset tracing")
+
+
+def _trace_steps(output_dir, smart_unpack, smart_unpack_min_bytes, ocio_config,
+                 in_process, blender_binary, background_runner):
     out_root = Path(output_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
     snap_work = Path(tempfile.mkdtemp(prefix="rf_live_snap_", dir=str(out_root)))
@@ -1448,6 +1474,9 @@ def trace_current_blend(
             cmd.extend(["--ocio-config", str(ocio_config)])
 
         env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+        if background_runner is not None:
+            yield from background_runner(cmd, env)
+            return json.loads(report_json.read_text(encoding="utf-8"))
         proc = subprocess.run(
             cmd,
             env=env,

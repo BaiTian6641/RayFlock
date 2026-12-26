@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """blender -b --factory-startup --disable-autoexec --python-exit-code 1 -P blender/extension/tests/test_extension.py"""
 
+import hashlib
+import os
 from pathlib import Path
 import socket
 import struct
@@ -35,9 +37,17 @@ class Contracts(unittest.TestCase):
         self.assertEqual((f.epoch, f.rev, f.elapsed_ms), (0x12345678, 0x123456789ABCDEF0, 333))
         self.assertEqual(f.payload, PAYLOAD)
         for bad in (wire[:35], wire[:-1], b"BAD!" + wire[4:], wire[:4] + b"\x02" + wire[5:],
+                    wire[:5] + b"\x00" + wire[6:], wire[:6] + b"\x10" + wire[7:],
                     wire[:5] + b"\xff" + wire[6:], wire[:7] + b"\x01" + wire[8:]):
             with self.assertRaises(ValueError):
                 rfvf.parse_frame(bad)
+        self.assertEqual(rfvf.MAX_PAYLOAD, 64 << 20)
+        with patch.object(rfvf, "MAX_PAYLOAD", len(PAYLOAD)):
+            for codec in range(1, 5):
+                valid = wire[:5] + bytes([codec, 15]) + wire[7:]
+                self.assertEqual(rfvf.parse_frame(valid).flags, 15)
+                with self.assertRaises(ValueError):
+                    rfvf.parse_frame(valid + b"x")
         fence = rfvf.FrameFence()
         self.assertTrue(fence.accept(f))
         self.assertTrue(fence.accept(rfvf.parse_frame(wire[:23] + b"\x05" + wire[24:])))
@@ -106,6 +116,38 @@ class Contracts(unittest.TestCase):
         for token in ("", "abc\r\nx: 1"):
             with self.assertRaises(ValueError):
                 ipc_client.CompanionClient("http://127.0.0.1:1", token)
+
+    def test_auto_discovery(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(
+                os.environ, HOME=home, XDG_CONFIG_HOME=home + "/xdg", APPDATA=home + "/app"):
+            config = Path(home) / ("app" if os.name == "nt" else "xdg") / "rayflock/companion.json"
+            config.parent.mkdir(parents=True)
+            with Peer().serve(False, True) as peer:
+                config.write_bytes(peer.discovery.read_bytes())
+                config.chmod(0o600)
+                client = ipc_client.CompanionClient.from_file()
+                self.assertEqual(peer.run(client.health())["status"], "ok")
+                if os.name == "posix":
+                    config.chmod(0o644)
+                    with self.assertRaises(PermissionError):
+                        ipc_client.CompanionClient.from_file()
+                    config.unlink()
+                    config.symlink_to(peer.discovery)
+                    with self.assertRaises(OSError):
+                        ipc_client.CompanionClient.from_file()
+
+    def test_scripts_directory_precedence(self):
+        with tempfile.TemporaryDirectory() as root:
+            paths = [Path(root) / name / "asset_tracer/tracer.py" for name in ("pref", "env")]
+            for script in paths:
+                script.parent.mkdir(parents=True)
+                script.touch()
+            pref, env = [script.parents[1] for script in paths]
+            with patch.dict(os.environ, RAYFLOCK_BLENDER_SCRIPTS=str(env)):
+                self.assertEqual(preflight._tracer_path(str(pref)), paths[0].resolve())
+                self.assertEqual(preflight._tracer_path(""), paths[1].resolve())
+                with self.assertRaises(ValueError):
+                    preflight._tracer_path("//scripts")
 
     def round_trip(self, unix, paired=False):
         peer = Peer()
@@ -190,8 +232,8 @@ class BlenderTests(unittest.TestCase):
         self.addCleanup(bpy.context.preferences.addons.remove, addon)
         state = operators.runtime
 
-        def pump_until(finished):
-            deadline = time.monotonic() + 3
+        def pump_until(finished, timeout=3):
+            deadline = time.monotonic() + timeout
             while not finished():
                 interval = operators._tick()
                 peer.pump()
@@ -203,19 +245,28 @@ class BlenderTests(unittest.TestCase):
                 time.sleep(0.002)
 
         with Peer().serve(True, True) as peer:
-            addon.preferences.token_file = str(peer.discovery)
+            config = peer.discovery.parent / "rayflock/companion.json"
+            config.parent.mkdir()
+            config.write_bytes(peer.discovery.read_bytes())
+            config.chmod(0o600)
+            self.enterContext(patch.dict(os.environ, XDG_CONFIG_HOME=str(config.parents[1]),
+                                         APPDATA=str(config.parents[1])))
             self.assertEqual(bpy.ops.rayflock.connect(), {"FINISHED"})
             pump_until(lambda: not state.task)
             self.assertIn("1 of 1 ready", state.fleet)
             self.assertEqual(state.manager_url, "https://manager:8443")
             self.addCleanup(setattr, self.scene.render, "engine", self.scene.render.engine)
             self.scene.render.engine = "CYCLES"
+            ink = bpy.data.images.new("Paint", 2, 2)
+            self.addCleanup(bpy.data.images.remove, ink)
+            ink.use_fake_user = True
+            ink.pixels[:] = [1, 0, 0, 1] * 4
             for mode in ("STILL_SINGLE", "STILL_CLUSTER_CYCLES", "ANIMATION_POOL", "RENDER_SET"):
                 if mode == "RENDER_SET":
                     extra = self.scene.view_layers.new("Second Layer")
                     self.addCleanup(self.scene.view_layers.remove, extra)
                 self.assertEqual(bpy.ops.rayflock.submit(mode=mode), {"FINISHED"})
-                pump_until(lambda: not state.task)
+                pump_until(lambda: not state.task, timeout=60)
                 method, path, data = peer.log[-1]
                 self.assertEqual((method, path), ("POST", "/jobs/submit"))
                 self.assertEqual(data["spec"]["cas_hashes"], [DIGEST])
@@ -228,21 +279,27 @@ class BlenderTests(unittest.TestCase):
                 else:
                     self.assertEqual(data["mode"], mode)
             self.assertEqual(bpy.ops.rayflock.start_live(), {"FINISHED"})
-            pump_until(lambda: state.live.view.image is not None)
+            pump_until(lambda: state.live.view.image is not None, timeout=60)
             self.assertEqual(tuple(state.live.view.image.size), (2, 2))
             self.scene.camera.data.lens += 2
             pump_until(lambda: state.live.seq == 2)
             self.assertEqual(bpy.ops.rayflock.force_resync(), {"FINISHED"})
             pump_until(lambda: sum(p == "/sessions/start" for _, p, _ in peer.log) == 2
-                       and state.live.seq == 1)
+                       and state.live.seq == 1, timeout=60)
             self.assertEqual(bpy.ops.rayflock.stop_live(), {"FINISHED"})
             pump_until(lambda: not state.live and not state.task)
             self.assertEqual(peer.log[-1][1], "/sessions/s1/stop")
             self.assertFalse(bpy.app.timers.is_registered(operators._tick))
             self.assertNotIn("RayFlock Live", bpy.data.images)
+            self.assertTrue(ink.is_dirty)
             for _, path, body in peer.log:
                 if path == "/cas/upload-manifest":
-                    self.assertFalse(Path(body["files"][0]["local_path"]).exists())
+                    self.assertEqual(body["main_blend_path"], "main.blend")
+                    self.assertEqual({f["category"] for f in body["files"]}, {"blend", "image"})
+                    for file in body["files"]:
+                        blob = Path(file["local_path"])
+                        self.assertEqual(blob.parts[-3:-1], ("blobs", blob.name[:2]))
+                        self.assertFalse(blob.exists())
 
     def test_diff_capture(self):
         scene = self.scene
@@ -330,6 +387,58 @@ class BlenderTests(unittest.TestCase):
             request = preflight.upload_request(folder, info.notes)
             self.assertTrue(Path(request["files"][0]["local_path"]).is_file())
             self.assertEqual(bpy.data.filepath, path)
+            manifest = json.loads((Path(folder) / "manifest.json").read_text())
+            self.assertEqual(request["main_blend_path"], manifest["main_blend_path"])
+            for entry, file in zip(manifest["entries"], request["files"], strict=True):
+                self.assertEqual(entry["virtual_path"], file["virtual_path"])
+                self.assertEqual(entry["sha256"], hashlib.sha256(Path(file["local_path"]).read_bytes()).hexdigest())
+            Path(request["files"][0]["local_path"]).unlink()
+            with self.assertRaisesRegex(ValueError, "staged asset"):
+                preflight._traced_request(Path(folder).resolve(), [], preflight._load_tracer(
+                    preflight._tracer_path("")), {"ok": True, "preflight": {"missing_files": []}})
+
+    def test_standalone_dirty_snapshot(self):
+        hdr = bpy.data.images.new("HDR", 4, 4, alpha=True, float_buffer=True)
+        self.addCleanup(bpy.data.images.remove, hdr)
+        hdr.use_fake_user = True
+        hdr.pixels[:] = [2.25, 0.25, 0.75, 1] * 16
+        image = bpy.data.images.new("Standalone paint", 4, 4, alpha=True)
+        self.addCleanup(bpy.data.images.remove, image)
+        image.use_fake_user = True
+        image.pixels[:] = [1, 0, 0, 1] * 16
+        image.pack()
+        original = bytes(image.packed_file.data)
+        image.pixels[:] = [0, 1, 0, 1] * 16
+        with tempfile.TemporaryDirectory() as folder, patch.object(preflight, "_tracer_path", return_value=None):
+            request = preflight.upload_request(folder, [])
+            self.assertTrue(image.is_dirty)
+            self.assertEqual(bytes(image.packed_file.data), original)
+            self.assertTrue(hdr.is_dirty)
+            main, *assets = request["files"]
+            self.assertEqual([a["category"] for a in assets], ["image", "image"])
+            with bpy.data.libraries.load(main["local_path"], link=False) as (_, loaded):
+                loaded.images = [image.name, hdr.name]
+            traced, linear = loaded.images
+            self.addCleanup(bpy.data.images.remove, traced)
+            self.addCleanup(bpy.data.images.remove, linear)
+            self.assertFalse(traced.packed_file)
+            self.assertEqual({Path(bpy.path.abspath(im.filepath)).resolve() for im in loaded.images},
+                             {Path(asset["local_path"]) for asset in assets})
+            self.assertEqual(list(traced.pixels[:]), [0, 1, 0, 1] * 16)
+            self.assertEqual(list(linear.pixels[:]), list(hdr.pixels[:]))
+
+    def test_missing_asset_rejected(self):
+        image = bpy.data.images.new("Missing texture", 2, 2)
+        self.addCleanup(bpy.data.images.remove, image)
+        image.use_fake_user = True
+        image.source = "FILE"
+        image.filepath = "//missing-texture.png"
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(ValueError, "missing-texture"):
+                preflight.upload_request(folder, [])
+            with patch.object(preflight, "_tracer_path", return_value=None):
+                with self.assertRaisesRegex(ValueError, "missing-texture"):
+                    preflight.upload_request(folder, [])
 
     def test_linear_display(self):
         values = struct.pack("<8e", 0.5, 1, 2, 1, 4, 0.25, 0, 1)

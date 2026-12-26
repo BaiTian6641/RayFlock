@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import select
 import socket
+import stat
 import time
 from urllib.parse import quote, unquote, urlencode, urlsplit
 
@@ -107,6 +108,30 @@ def _session_path(session_id):
     return "/sessions/" + quote(session_id, safe="")
 
 
+def _discover():
+    """Read a per-user Companion endpoint without following a substituted symlink."""
+    roots = [os.environ.get("XDG_CONFIG_HOME"), Path.home() / ".config"]
+    if os.name == "nt":
+        roots.insert(0, os.environ.get("APPDATA"))
+    for root in roots:
+        if not root or not Path(root).is_absolute():
+            continue
+        path = Path(root) / "rayflock" / "companion.json"
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError:
+            continue
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+                raise ValueError(f"Invalid Companion discovery file · {path}")
+            if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+                raise PermissionError(f"Companion discovery file must be private and owned by you · {path}")
+            return json.loads(stream.read(65537))
+    raise FileNotFoundError("Start RayFlock Companion or select its discovery file in Preferences")
+
+
 class CompanionClient:
     def __init__(self, endpoint, token):
         if not token or not token.isascii() or any(ord(c) < 33 or ord(c) >= 127 for c in token):
@@ -127,19 +152,24 @@ class CompanionClient:
             raise ValueError("Use http://127.0.0.1:port or http+unix:///absolute/path")
 
     @classmethod
-    def from_file(cls, endpoint, token_file):
-        if not token_file:
-            raise ValueError("Set a Companion token or discovery file in RayFlock preferences")
-        secret = Path(token_file).expanduser().read_text(encoding="utf-8").strip()
-        if secret.startswith("{"):
+    def from_file(cls, endpoint="", token_file=""):
+        if token_file:
+            secret = Path(token_file).expanduser().read_text(encoding="utf-8").strip()
+            if not secret.startswith("{"):
+                return cls(endpoint, secret)
             info = json.loads(secret)
-            secret = info["token"]
-            if not endpoint:
-                if info["transport"] == "unix":
-                    endpoint = "http+unix://" + quote(info["socket_path"])
-                else:
-                    endpoint = "http://" + info["address"]
-        return cls(endpoint, secret)
+        else:
+            info = _discover()
+        if not isinstance(info, dict) or not isinstance(info.get("token"), str):
+            raise ValueError("Invalid Companion discovery metadata")
+        if not endpoint:
+            if info.get("transport") == "unix":
+                endpoint = "http+unix://" + quote(info["socket_path"])
+            elif info.get("transport") == "tcp":
+                endpoint = "http://" + info["address"]
+            else:
+                raise ValueError("Unknown Companion transport")
+        return cls(endpoint, info["token"])
 
     def _request(self, method, path, body=None, *, timeout=65, raw=False):
         conn = self._connection()
