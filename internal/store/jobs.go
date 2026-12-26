@@ -391,7 +391,7 @@ func (s *SQLiteStore) ClaimNextTask(ctx context.Context, req protocol.TaskClaimR
 			LEFT JOIN job_worker_strikes st ON st.job_id = t.job_id AND st.worker_id = ?
 			LEFT JOIN tasks ho ON ho.task_id = t.hedge_of_task_id
 			WHERE t.state = 'QUEUED'
-			  AND j.state IN ('QUEUED', 'RUNNING')
+			  AND (j.state IN ('QUEUED', 'RUNNING') OR (j.state = 'MERGING' AND t.kind = 'FINALIZE_MERGE'))
 			  AND COALESCE(st.quarantined, 0) = 0
 			  AND (CASE WHEN j.min_vram_mb > j.scout_peak_vram_mb THEN j.min_vram_mb ELSE j.scout_peak_vram_mb END) <= ?
 			  AND (j.requires_osl = 0 OR ? = 1)
