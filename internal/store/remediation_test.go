@@ -239,35 +239,159 @@ func TestLeaseExpiryAndContributionIdentity(t *testing.T) {
 			t.Fatal("unfenced completion", invalid)
 		}
 	}
-	clock.Advance(time.Minute)
+	clock.Advance(time.Minute - time.Nanosecond)
 	check(t, db.RenewTaskLease(ctx, task.TaskID, task.LeaseGeneration, task.LeaseToken, time.Second, nil))
-	clock.Advance(time.Second + time.Nanosecond)
+	clock.Advance(time.Second)
 	if err := db.RenewTaskLease(ctx, task.TaskID, task.LeaseGeneration, task.LeaseToken, time.Minute, nil); !errors.Is(err, p.ErrStaleLease) {
 		t.Fatal(err)
 	}
 	bad(c)
-	if _, err := db.CompleteTask(ctx, task.TaskID, task.LeaseGeneration, task.LeaseToken, p.TaskCompletion{}); !errors.Is(err, p.ErrStaleLease) {
+	if _, err := db.CompleteTask(ctx, task.TaskID, task.LeaseGeneration, task.LeaseToken, p.TaskCompletion{Contributions: []p.SampleContribution{c}}); !errors.Is(err, p.ErrStaleLease) {
 		t.Fatal(err)
+	}
+	for _, f := range []p.TaskFailure{
+		{ErrorClass: p.ErrClassGPUOOM}, {ErrorClass: p.ErrClassUserYield, NoStrike: true},
+		{ErrorClass: p.ErrClassCanceled}, {ErrorClass: p.ErrClassLeaseExpired},
+	} {
+		if q, err := db.FailTaskAndRecordStrike(ctx, task.TaskID, task.LeaseGeneration, task.LeaseToken, f); q || !errors.Is(err, p.ErrStaleLease) {
+			t.Fatalf("accepted failure at expiry: %+v, quarantined=%v err=%v", f, q, err)
+		}
+	}
+	w, err := db.GetWorker(ctx, "w")
+	check(t, err)
+	if w.ActiveTasks != 1 {
+		t.Fatal("late failure changed reservation", w.ActiveTasks)
 	}
 	rows, err := db.ListSampleContributions(ctx, task.JobID, task.FrameNum)
 	check(t, err)
 	if len(rows) != 0 {
 		t.Fatal(rows)
 	}
-	_, err = db.RequeueExpiredLeases(ctx, clock.Now())
-	check(t, err)
+	if n, err := db.RequeueExpiredLeases(ctx, clock.Now()); err != nil || n != 1 {
+		t.Fatal("expected exactly one expired lease", n, err)
+	}
 	task = claimTask(t, db, "w")
 	c = sample(task, hash)
 	_, err = db.CompleteTask(ctx, task.TaskID, task.LeaseGeneration, task.LeaseToken, p.TaskCompletion{Contributions: []p.SampleContribution{c}})
 	check(t, err)
-	if covered, err := db.RecordSampleContribution(ctx, c); err != nil || !covered {
-		t.Fatal(covered, err)
-	}
+	bad(c) // A completed assignment no longer has an active lease.
 	changed := c
 	changed.Passes = []string{"Combined"}
 	bad(changed)
 	c.EXRBlobSHA256 = seedBlob(t, db, "different", clock.Now())
 	bad(c)
+}
+
+func TestStandaloneContributionRetiredWithLease(t *testing.T) {
+	ctx := t.Context()
+	db, clock := openTestStore(t)
+	check(t, db.UpsertWorker(ctx, makeWorker("w", 24000, p.WorkerReady)))
+	job := batchJob("retry")
+	job.Mode = p.JobModeStillClusterCycles
+	check(t, db.CreateJobWithTasksAndPins(ctx, job, []p.Task{{TaskID: "slice", Kind: p.TaskRenderSampleRange, SampleCount: 8}}, nil))
+	hash := seedBlob(t, db, "provisional", clock.Now())
+	for _, cleanup := range []bool{false, true} {
+		task := claimTask(t, db, "w")
+		_, err := db.RecordSampleContribution(ctx, sample(task, hash))
+		check(t, err)
+		clock.Set(*task.LeaseExpiresAt)
+		if cleanup {
+			cancel := p.TaskFailure{ErrorClass: p.ErrClassCanceled, NoStrike: true}
+			if _, err := db.FailTaskAndRecordStrike(ctx, task.TaskID, task.LeaseGeneration, "wrong", cancel); !errors.Is(err, p.ErrStaleLease) {
+				t.Fatal("cleanup bypassed token", err)
+			}
+			_, err = db.FailTaskAndRecordStrike(ctx, task.TaskID, task.LeaseGeneration, task.LeaseToken, cancel)
+		} else {
+			_, err = db.RequeueExpiredLeases(ctx, clock.Now())
+		}
+		check(t, err)
+		rows, err := db.ListSampleContributions(ctx, job.JobID, 0)
+		check(t, err)
+		if len(rows) != 0 {
+			t.Fatal("expired row blocked retry", rows)
+		}
+	}
+	task := claimTask(t, db, "w")
+	check(t, db.UpdateJobState(ctx, job.JobID, p.JobFailed, p.JobStatePatch{}))
+	if _, err := db.RecordSampleContribution(ctx, sample(task, hash)); !errors.Is(err, p.ErrStaleLease) {
+		t.Fatal("terminal job accepted a contribution", err)
+	}
+}
+
+func TestOnlyCompletedRangesAdvanceJob(t *testing.T) {
+	ctx := t.Context()
+	db, clock := openTestStore(t)
+	for _, id := range []string{"a", "b"} {
+		check(t, db.UpsertWorker(ctx, makeWorker(id, 24000, p.WorkerReady)))
+	}
+	job := batchJob("provisional")
+	job.Mode = p.JobModeStillClusterCycles
+	check(t, db.CreateJobWithTasksAndPins(ctx, job, []p.Task{
+		{TaskID: "first", Kind: p.TaskRenderSampleRange, SampleCount: 4},
+		{TaskID: "second", Kind: p.TaskRenderSampleRange, SampleStart: 4, SampleCount: 4, SeqIndex: 1},
+	}, nil))
+	first, second := claimTask(t, db, "a"), claimTask(t, db, "b")
+	row := sample(first, seedBlob(t, db, "first", clock.Now()))
+	_, err := db.RecordSampleContribution(ctx, row)
+	check(t, err)
+	complete := func(task p.Task, c p.SampleContribution) bool {
+		t.Helper()
+		ready, err := db.CompleteTask(ctx, task.TaskID, task.LeaseGeneration, task.LeaseToken,
+			p.TaskCompletion{Contributions: []p.SampleContribution{c}})
+		check(t, err)
+		return ready
+	}
+	if complete(second, sample(second, seedBlob(t, db, "second", clock.Now()))) {
+		t.Fatal("pending first range triggered finalize")
+	}
+	got, err := db.GetJob(ctx, job.JobID)
+	check(t, err)
+	if got.CompletedSamples != 4 || got.CompletedFrames != 0 || got.ProgressPct != 50 {
+		t.Fatal("unexpected progress", got.CompletedSamples, got.CompletedFrames, got.ProgressPct)
+	}
+	if !complete(first, row) {
+		t.Fatal("exact coverage did not trigger finalize")
+	}
+}
+
+func TestIndependentThroughputEMAs(t *testing.T) {
+	ctx := t.Context()
+	db, clock := openTestStore(t)
+	w := makeWorker("w", 24000, p.WorkerReady)
+	w.ThroughputEMA = map[string]float64{"BLENDER_EEVEE:frames_per_min": 42}
+	check(t, db.UpsertWorker(ctx, w))
+	exr := seedBlob(t, db, "slice", clock.Now())
+	for i, tc := range []struct {
+		kind                          p.TaskKind
+		ms                            int64
+		rate, wantSamples, wantFrames float64
+	}{
+		{p.TaskRenderSampleRange, 100, 100, 100, 0},
+		{p.TaskRenderFrame, 3000, 0, 100, 20},
+		{p.TaskRenderFrame, 1500, 50, 85, 26},
+		{p.TaskRenderFrame, 0, -1, 85, 26},
+		{p.TaskRenderSampleRange, 50, 105, 91, 26},
+	} {
+		job := batchJob(fmt.Sprint(i))
+		if tc.kind == p.TaskRenderSampleRange {
+			job.Mode = p.JobModeStillClusterCycles
+		}
+		check(t, db.CreateJobWithTasksAndPins(ctx, job, []p.Task{{TaskID: job.JobID, Kind: tc.kind, SampleCount: 8}}, nil))
+		task := claimTask(t, db, "w")
+		res := p.TaskCompletion{DurationMS: tc.ms, SamplesPerSec: tc.rate}
+		if tc.kind == p.TaskRenderSampleRange {
+			res.Contributions = []p.SampleContribution{sample(task, exr)}
+		}
+		_, err := db.CompleteTask(ctx, task.TaskID, task.LeaseGeneration, task.LeaseToken, res)
+		check(t, err)
+		got, err := db.GetWorker(ctx, "w")
+		check(t, err)
+		ema := got.ThroughputEMA
+		if math.Abs(ema["CYCLES"]-tc.wantSamples) > 1e-10 || math.Abs(ema["CYCLES:frames_per_min"]-tc.wantFrames) > 1e-10 ||
+			ema["BLENDER_EEVEE:frames_per_min"] != 42 {
+			t.Fatalf("after observation %d: %v", i, ema)
+		}
+	}
 }
 
 func TestTerminalStateReleasesOnlyItsOwnPins(t *testing.T) {
@@ -426,7 +550,7 @@ func TestReservationRejectsOfflineAndRollsBackMissingPins(t *testing.T) {
 	}
 }
 
-func TestCompletedTaskCannotIntroduceNewContribution(t *testing.T) {
+func TestSampleCompletionRequiresExactContribution(t *testing.T) {
 	ctx := t.Context()
 	db, clock := openTestStore(t)
 	check(t, db.UpsertWorker(ctx, makeWorker("w", 24000, p.WorkerReady)))
@@ -435,10 +559,30 @@ func TestCompletedTaskCannotIntroduceNewContribution(t *testing.T) {
 	check(t, db.CreateJobWithTasksAndPins(ctx, job, []p.Task{{TaskID: "slice", Kind: p.TaskRenderSampleRange, SampleCount: 8}}, nil))
 	task := claimTask(t, db, "w")
 	hash := seedBlob(t, db, "slice", clock.Now())
-	clock.Advance(time.Minute)
-	_, err := db.CompleteTask(ctx, task.TaskID, task.LeaseGeneration, task.LeaseToken, p.TaskCompletion{OutputBlobSHA256: hash})
+	c := sample(task, hash)
+	complete := func(rows ...p.SampleContribution) (bool, error) {
+		return db.CompleteTask(ctx, task.TaskID, task.LeaseGeneration, task.LeaseToken,
+			p.TaskCompletion{OutputBlobSHA256: hash, Contributions: rows})
+	}
+	for _, rows := range [][]p.SampleContribution{nil, {c, c}} {
+		if ready, err := complete(rows...); ready || !errors.Is(err, p.ErrInvalidRequest) {
+			t.Fatal("invalid completion", ready, err)
+		}
+	}
+	rows, err := db.ListSampleContributions(ctx, job.JobID, 0)
 	check(t, err)
-	if _, err := db.RecordSampleContribution(ctx, sample(task, hash)); !errors.Is(err, p.ErrStaleLease) {
-		t.Fatal(err)
+	if len(rows) != 0 {
+		t.Fatal(rows)
+	}
+	_, err = db.RecordSampleContribution(ctx, c)
+	check(t, err)
+	if ready, err := complete(); ready || !errors.Is(err, p.ErrInvalidRequest) {
+		t.Fatal("standalone row bypassed completion fence", ready, err)
+	}
+	if ready, err := complete(c); !ready || err != nil {
+		t.Fatal(ready, err)
+	}
+	if _, err := db.RecordSampleContribution(ctx, c); !errors.Is(err, p.ErrStaleLease) {
+		t.Fatal("write after completion", err)
 	}
 }

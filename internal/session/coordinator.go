@@ -125,10 +125,14 @@ func pins(manifest string, assets []string) ([]string, error) {
 }
 
 func (c *Coordinator) CreateSession(ctx context.Context, r protocol.CreateSessionRequest, actor string) (protocol.WarmSession, error) {
+	codec, ok := protocol.NormalizeFrameCodecName(r.Codec)
+	if !ok {
+		return protocol.WarmSession{}, protocol.ErrInvalidRequest
+	}
 	if r.Engine == "" {
 		r.Engine = protocol.EngineCycles
 	}
-	_, _, _, ok := admission.Version(r.BlenderVersion)
+	_, _, _, ok = admission.Version(r.BlenderVersion)
 	if !ok || (r.Engine != protocol.EngineCycles && r.Engine != protocol.EngineEEVEE) ||
 		r.ResolutionX < 0 || r.ResolutionY < 0 || r.ResolutionX > math.MaxUint16 || r.ResolutionY > math.MaxUint16 {
 		return protocol.WarmSession{}, protocol.ErrInvalidRequest
@@ -204,7 +208,7 @@ func (c *Coordinator) CreateSession(ctx context.Context, r protocol.CreateSessio
 	// populated for clients that already consume the initial HOT settings.
 	job.ManifestHash = r.ManifestHash
 	job.Spec = protocol.JobSpec{Manifest: manifest, CASHashes: hashes, ResolutionX: r.ResolutionX, ResolutionY: r.ResolutionY}
-	if err = c.sendMessage(s, protocol.WorkerServerMsg{Type: "start_session", Job: &job, Diff: settings}); err != nil {
+	if err = c.sendMessage(s, protocol.WorkerServerMsg{Type: "start_session", SessionCodec: codec, Job: &job, Diff: settings}); err != nil {
 		closed := protocol.SessionClosed
 		cleanup := context.WithoutCancel(ctx)
 		return protocol.WarmSession{}, errors.Join(err, c.store.UpdateSessionState(cleanup, s.SessionID, protocol.SessionPatch{State: &closed}),
@@ -245,7 +249,7 @@ func (c *Coordinator) CloseSession(ctx context.Context, id, reason string) error
 		return err
 	}
 	if s.State == protocol.SessionClosed || s.State == protocol.SessionExpired {
-		return c.release(ctx, s)
+		return c.endStream(ctx, s, protocol.SessionEvent{Type: "closed", Rev: s.LatestRev, Message: reason})
 	}
 	s.State = protocol.SessionClosed
 	if err = c.store.UpdateSessionState(ctx, id, protocol.SessionPatch{State: &s.State}); err != nil {
@@ -255,10 +259,20 @@ func (c *Coordinator) CloseSession(ctx context.Context, id, reason string) error
 }
 
 func (c *Coordinator) finish(ctx context.Context, s protocol.WarmSession, reason string) error {
+	err := c.endStream(ctx, s, protocol.SessionEvent{Type: "closed", Rev: s.LatestRev, Message: reason})
+	return errors.Join(err, c.send(s, "stop_session", nil))
+}
+
+// Caller holds c.mu. Publish the final event and retire the stream before
+// any pending timer or replacement session can reach this worker.
+func (c *Coordinator) endStream(ctx context.Context, s protocol.WarmSession, ev protocol.SessionEvent) error {
 	c.discard(s.SessionID)
-	c.hub.notify(protocol.SessionEvent{SessionID: s.SessionID, Type: "closed", Epoch: s.Epoch, Rev: s.LatestRev,
-		State: s.State, Message: reason, Timestamp: c.now()}, true)
-	return errors.Join(c.send(s, "stop_session", nil), c.release(ctx, s))
+	ev.SessionID, ev.State, ev.Epoch = s.SessionID, s.State, s.Epoch
+	if ev.Timestamp.IsZero() {
+		ev.Timestamp = c.now()
+	}
+	c.hub.notify(ev, true)
+	return c.release(context.WithoutCancel(ctx), s)
 }
 
 // ExpireStaleSessions is called by the Manager's maintenance loop.

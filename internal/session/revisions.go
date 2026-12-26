@@ -68,7 +68,11 @@ func (c *Coordinator) ApplyDiff(ctx context.Context, id string, d protocol.Sessi
 			return err
 		}
 	}
-	s.LatestRev, s.State = d.Rev, protocol.SessionRendering
+	// Edits can queue during startup. They cannot acknowledge worker readiness.
+	s.LatestRev = d.Rev
+	if s.State == protocol.SessionWarm {
+		s.State = protocol.SessionRendering
+	}
 	if err = c.store.UpdateSessionState(ctx, id, protocol.SessionPatch{LatestRev: &s.LatestRev, State: &s.State}); err != nil {
 		return err
 	}
@@ -191,14 +195,41 @@ func (c *Coordinator) ResyncSnapshot(ctx context.Context, id, hash string, epoch
 func (c *Coordinator) HandleWorkerEvent(ctx context.Context, worker string, ev protocol.SessionEvent) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	s, err := c.active(ctx, ev.SessionID)
+	s, err := c.store.GetSession(ctx, ev.SessionID)
 	if err != nil {
 		return err
 	}
-	if s.AssignedWorkerID != worker {
+	if worker == "" || s.AssignedWorkerID != worker {
 		return protocol.ErrForbidden
 	}
-	if ev.Epoch != s.Epoch || ev.Rev != s.LatestRev {
+	if s.State == protocol.SessionClosed || s.State == protocol.SessionExpired {
+		return protocol.ErrStaleLease
+	}
+	starting := s.State == protocol.SessionProvisioning || s.State == protocol.SessionResyncing
+	// Process exits can carry the launch revision even after newer edits
+	// queue. For errors without a state, recognize startup failure and the
+	// worker's explicit unexpected-exit diagnostic. Patch errors stay live.
+	fatal := ev.State == protocol.SessionClosed || (ev.State == "" &&
+		((starting && ev.Rev == 0) || ev.Message == "warm session exited unexpectedly"))
+	terminal := ev.Type == "closed" || (ev.Type == "error" && fatal)
+	if terminal && ev.Epoch == 0 && s.Epoch == 1 {
+		ev.Epoch = s.Epoch
+	}
+	if ev.Epoch != s.Epoch || ev.Rev > s.LatestRev {
+		return protocol.ErrConflict
+	}
+	if terminal {
+		s.State = protocol.SessionClosed
+		if err := c.store.UpdateSessionState(context.WithoutCancel(ctx), s.SessionID, protocol.SessionPatch{State: &s.State}); err != nil {
+			return err
+		}
+		return c.endStream(ctx, s, ev)
+	}
+	if !c.now().Before(s.LeaseExpiresAt) {
+		return protocol.ErrStaleLease
+	}
+	ready := ev.Type == "resync_done" || (ev.Type == "state_changed" && ev.State == protocol.SessionWarm)
+	if ev.Rev != s.LatestRev && (!starting || !ready) {
 		return protocol.ErrConflict
 	}
 	patch := protocol.SessionPatch{}
@@ -212,10 +243,18 @@ func (c *Coordinator) HandleWorkerEvent(ctx context.Context, worker string, ev p
 		if ev.State != protocol.SessionWarm && ev.State != protocol.SessionRendering && ev.State != protocol.SessionResyncing {
 			return protocol.ErrInvalidRequest
 		}
-		patch.State = &ev.State
+		if starting && ev.State == protocol.SessionRendering {
+			return protocol.ErrConflict
+		}
+		s.State = ev.State
+		patch.State = &s.State
 		if ev.State == protocol.SessionWarm {
-			patch.AppliedRev = &ev.Rev
-			patch.CompletedRev = &ev.Rev
+			if ev.Rev < s.LatestRev {
+				s.State = protocol.SessionRendering
+			} else {
+				patch.AppliedRev = &ev.Rev
+				patch.CompletedRev = &ev.Rev
+			}
 		}
 	case "error", "resync_started":
 		c.hub.notify(ev, false)
@@ -225,6 +264,9 @@ func (c *Coordinator) HandleWorkerEvent(ctx context.Context, worker string, ev p
 	}
 	if err = c.store.UpdateSessionState(ctx, s.SessionID, patch); err != nil {
 		return err
+	}
+	if patch.State != nil {
+		c.hub.track(s)
 	}
 	c.hub.notify(ev, false)
 	if ev.Type == "resync_done" && (s.Epoch > 2 || (s.Epoch == 2 && (c.resolve != nil || c.cas != nil))) {

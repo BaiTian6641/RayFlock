@@ -151,6 +151,10 @@ func create(t *testing.T, c *Coordinator, ch <-chan p.WorkerServerMsg) string {
 	}
 	return s.SessionID
 }
+func warm(t *testing.T, c *Coordinator, id string) {
+	t.Helper()
+	must(t, c.HandleWorkerEvent(t.Context(), "w", p.SessionEvent{Type: "state_changed", SessionID: id, Epoch: 1, State: p.SessionWarm}))
+}
 func camera(rev uint64) p.SessionDiff {
 	return p.SessionDiff{Epoch: 1, Rev: rev, Class: p.DiffHot, Camera: &p.CameraPatch{LensMM: float64(rev), SensorWidth: 72, FollowView3D: true}}
 }
@@ -298,6 +302,7 @@ func TestFiftyRapidDiffsAndLatestFrame(t *testing.T) {
 		ctx := t.Context()
 		c, m, ch := setup()
 		id := create(t, c, ch)
+		warm(t, c, id)
 		frames, _, unsub, err := c.SubscribeFrames(ctx, id)
 		must(t, err)
 		defer unsub()
@@ -386,6 +391,7 @@ func TestResyncKeepsSubscribers(t *testing.T) {
 	ctx := t.Context()
 	c, m, ch := setup(WithCoalesceWindow(time.Hour), WithSnapshotHashes(func(context.Context, string) ([]string, error) { return []string{sha("new asset")}, nil }))
 	id := create(t, c, ch)
+	warm(t, c, id)
 	frames, ctrl, stop, err := c.SubscribeFrames(ctx, id)
 	must(t, err)
 	defer stop()
@@ -406,11 +412,18 @@ func TestResyncKeepsSubscribers(t *testing.T) {
 	if len(frames) > 0 {
 		t.Fatal("old epoch received")
 	}
+	if c.HandleWorkerFrameFrom("w", id, frame(t, 2, 0, 11)) {
+		t.Fatal("frame accepted during resync")
+	}
+	late := p.SessionEvent{SessionID: id, Epoch: 1, Type: "closed"}
+	if err := c.HandleWorkerEvent(ctx, "w", late); !errors.Is(err, p.ErrConflict) {
+		t.Fatal("previous process closed replacement epoch", err)
+	}
+	must(t, c.HandleWorkerEvent(ctx, "w", p.SessionEvent{SessionID: id, Epoch: 2, Type: "resync_done"}))
 	c.HandleWorkerFrame(id, frame(t, 2, 0, 11))
 	if receive(t, frames)[36] != 11 {
 		t.Fatal("stream was torn down")
 	}
-	must(t, c.HandleWorkerEvent(ctx, "w", p.SessionEvent{SessionID: id, Epoch: 2, Type: "resync_done"}))
 	if len(m.pins[id]) != 0 || m.sessions[id].State != p.SessionWarm {
 		t.Fatal("old snapshot retained")
 	}
@@ -427,6 +440,7 @@ func TestConcurrentSubscriptions(t *testing.T) {
 	ctx := t.Context()
 	c, _, ch := setup()
 	id := create(t, c, ch)
+	warm(t, c, id)
 	raw := frame(t, 1, 0, 1)
 	var wg sync.WaitGroup
 	for i := 0; i < 20; i++ {

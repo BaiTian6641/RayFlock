@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"time"
 
@@ -29,7 +30,6 @@ type jobView struct {
 	job      protocol.Job
 	tasks    []protocol.Task
 	slices   []protocol.SampleContribution
-	reported *protocol.SampleContribution
 	won      map[logicalUnit]bool
 	scouting bool
 }
@@ -88,14 +88,7 @@ func (s *Scheduler) reconcile(ctx context.Context, v *jobView, finalID string, r
 		covered := samples == j.TotalSamples && j.TotalSamples > 0
 		if covered {
 			v.slices = rows
-		}
-		// A Store readiness signal may lead the read pool. Queue the merge,
-		// but allowed() will never dispatch it without an exact ledger.
-		if covered || ready {
 			if merged {
-				if !covered {
-					return fmt.Errorf("%w: incomplete sample ledger for %s", protocol.ErrConflict, j.JobID)
-				}
 				completed = 1
 				state = protocol.JobCompleted
 			} else if j.State != protocol.JobPaused {
@@ -108,7 +101,7 @@ func (s *Scheduler) reconcile(ctx context.Context, v *jobView, finalID string, r
 					v.tasks = append(v.tasks, t)
 				}
 			}
-		} else if j.State == protocol.JobMerging {
+		} else if ready || merged || j.State == protocol.JobMerging {
 			return fmt.Errorf("%w: incomplete sample ledger for %s", protocol.ErrConflict, j.JobID)
 		}
 	} else if completed == j.TotalFrames && completed > 0 {
@@ -373,15 +366,15 @@ func straggler(t protocol.Task, v *jobView, workers []protocol.WorkerRecord, ela
 		if w.WorkerID != t.AssignedWorkerID {
 			continue
 		}
-		rate := w.ThroughputEMA[string(v.job.Engine)]
-		if rate <= 0 {
-			return false
+		key := string(v.job.Engine)
+		units := float64(t.SampleCount)
+		if t.Kind == protocol.TaskRenderFrame {
+			key += ":frames_per_min"
+			units = 60 // seconds per minute for one frame
 		}
-		seconds := 60 / rate // frames/min
-		if t.Kind == protocol.TaskRenderSampleRange {
-			seconds = float64(t.SampleCount) / rate
-		}
-		return elapsed.Seconds() > 2.5*seconds
+		// Without peer timings or a matching measurement, defer hedging.
+		rate := w.ThroughputEMA[key]
+		return units > 0 && rate > 0 && !math.IsInf(rate, 0) && elapsed.Seconds() > 2.5*(units/rate)
 	}
 	return false
 }

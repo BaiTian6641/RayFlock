@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/BaiTian6641/RayFlock/internal/cas"
 	p "github.com/BaiTian6641/RayFlock/internal/protocol"
@@ -116,5 +117,38 @@ func TestNormalizeCyclesPattern(t *testing.T) {
 		if got := submit(t, s, r).Spec.SamplingPattern; got != tc.out {
 			t.Fatal(tc, got)
 		}
+	}
+}
+
+func TestWorkerCancelExpiresBeforeStoreWrite(t *testing.T) {
+	ctx := t.Context()
+	clock := testutil.NewFakeClock(time.Time{})
+	// Model a message checked by the scheduler just before the deadline
+	// which only obtains SQLite's write lock at the deadline.
+	writeClock := testutil.NewFakeClock(clock.Now())
+	db, err := store.Open(filepath.Join(t.TempDir(), "lease.db"), store.WithClock(writeClock.Now))
+	must(t, err)
+	defer func() { _ = db.Close() }()
+	s := New(db, nil, WithClock(clock.Now))
+	ch := connect(t, s, worker("w", 24000, 10))
+	r := request()
+	r.Spec.CASHashes = nil
+	must(t, db.RecordBlob(ctx, p.BlobMeta{SHA256: r.ManifestHash, Codec: p.CodecIdentity}))
+	j := submit(t, s, r)
+	must(t, s.Tick(ctx))
+	task := recv(t, ch, "assign_task").Task
+	clock.Set(task.LeaseExpiresAt.Add(-time.Nanosecond))
+	writeClock.Set(*task.LeaseExpiresAt)
+	cancel := failure(task, p.ErrClassCanceled)
+	cancel.Failure.NoStrike = true
+	if err := s.OnWorkerMessage(ctx, "w", cancel); !errors.Is(err, p.ErrStaleLease) {
+		t.Fatal("worker used scheduler release privilege", err)
+	}
+	must(t, s.PauseJob(ctx, j.JobID, p.StopModeImmediate))
+	recv(t, ch, "cancel_task")
+	got, err := db.GetTask(ctx, task.TaskID)
+	must(t, err)
+	if got.State != p.TaskQueued || got.Attempt != 0 || got.AssignedWorkerID != "" {
+		t.Fatal("scheduler failed to release expired assignment", got)
 	}
 }

@@ -4,6 +4,7 @@ package cas
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -22,6 +23,35 @@ func requireOK(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestResolveManifestOptionalNotes(t *testing.T) {
+	ctx := t.Context()
+	fs, err := New(Config{RootDir: t.TempDir()}, newMemStore())
+	requireOK(t, err)
+	put := func(data []byte) string {
+		h := testutil.SHA256Hex(data)
+		_, err := fs.PutStream(ctx, h, int64(len(data)), p.CodecIdentity, bytes.NewReader(data))
+		requireOK(t, err)
+		return h
+	}
+	m, assets := testutil.SampleManifest(t)
+	for _, data := range assets {
+		put(data)
+	}
+	raw, err := json.Marshal(m)
+	requireOK(t, err)
+	// Marshal omits an empty slice, so supply the explicit wire form.
+	hash := put(append(raw[:len(raw)-1], `,"preflight_notes":[]}`...))
+	resolved, pins, err := ResolveManifest(ctx, fs, hash, &m)
+	requireOK(t, err)
+	if resolved.PreFlightNotes == nil || pins[0] != hash {
+		t.Fatal("lost the original CAS manifest")
+	}
+	m.PreFlightNotes = []string{"different"}
+	if _, _, err = ResolveManifest(ctx, fs, hash, &m); !errors.Is(err, p.ErrInvalidRequest) {
+		t.Fatal("accepted inconsistent notes", err)
 	}
 }
 
