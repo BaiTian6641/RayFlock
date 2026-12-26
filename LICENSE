@@ -1,0 +1,29 @@
+RayFlock Dual Open-Source License
+==================================
+
+RayFlock is distributed under a clear dual open-source license boundary:
+
+1. Apache License, Version 2.0 (SPDX-License-Identifier: Apache-2.0)
+   Applies to all files outside the `blender/` directory, including:
+   - Go Control Plane / Manager, Worker Supervisor, Local Companion, Tray, CLI (`cmd/`, `internal/`)
+   - Wire protocol specifications and contracts (`internal/protocol/`, `internal/contracts/`)
+   - Web Monitor SPA (`web/`)
+   - Pure-Python client SDK (`sdk/python/`)
+   - Deployment configs, scripts, and documentation (`deploy/`, `docs/`, `scripts/`)
+
+   Full text: LICENSES/Apache-2.0.txt
+
+2. GNU General Public License, Version 3.0 or later (SPDX-License-Identifier: GPL-3.0-or-later)
+   Applies strictly to all files under `blender/`, including:
+   - RayFlock for Blender 4.2-5.3+ Extension (`blender/extension/`)
+   - Blender version adapters (`blender/adapters/`)
+   - Asset dependency tracer & DAG rewriter (`blender/asset_tracer/`)
+   - Headless render runtime & node probe (`blender/runtime/`)
+   - Warm live-session worker (`blender/live_session/`)
+   - OpenImageIO / ReplayEngine finalizer (`blender/finalizer/`)
+   - Empirical M0 verification helpers (`blender/m0/`)
+
+   Every Python source file that imports `bpy` resides exclusively under `blender/`
+   and carries an explicit GPL-3.0-or-later license header.
+
+   Full text: LICENSES/GPL-3.0-or-later.txt (and blender/LICENSE)

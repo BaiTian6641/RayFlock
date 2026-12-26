@@ -1,0 +1,246 @@
+openapi: 3.1.0
+info:
+  title: RayFlock Control Plane API
+  version: 0.1.0
+  description: >
+    Authoritative REST and WebSocket specification for RayFlock Manager (v1).
+    Binary viewport frames on /api/v1/ws/sessions/{id} use the 36-byte big-endian RFVF header.
+  license:
+    name: Apache-2.0
+servers:
+  - url: https://localhost:8443
+security:
+  - bearerAuth: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Opaque token prefixed with rf_adm_, rf_wrk_, rf_cli_, or rf_join_
+  schemas:
+    APIError:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }
+        details: { type: object }
+paths:
+  /api/v1/health:
+    get:
+      summary: Manager health and cluster summary
+      security: []
+      responses:
+        '200': { description: OK }
+  /api/v1/tokens:
+    get:
+      summary: List active tokens (redacted)
+      responses:
+        '200': { description: Token list }
+    post:
+      summary: Mint admin/client/join token (returned plaintext once)
+      responses:
+        '201': { description: Created token }
+  /api/v1/tokens/{id}:
+    delete:
+      summary: Revoke a token by ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '204': { description: Revoked }
+  /api/v1/nodes/join:
+    post:
+      summary: Exchange single-use join token for long-lived worker token
+      responses:
+        '200': { description: Worker credential issued }
+  /api/v1/nodes:
+    get:
+      summary: List registered workers, GPUs, VRAM budgets, and telemetry
+      responses:
+        '200': { description: Worker list }
+  /api/v1/nodes/{id}/policy:
+    put:
+      summary: Update worker policy (status, schedule grid, VRAM reserve, CPU limit, autoexec)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Updated worker policy }
+  /api/v1/diagnostics/bundle:
+    get:
+      summary: Export redacted tar.gz diagnostics bundle for rayflock doctor
+      responses:
+        '200': { description: Redacted tar.gz archive }
+  /api/v1/cas/missing:
+    post:
+      summary: Check which SHA-256 blobs are missing from CAS
+      responses:
+        '200': { description: Missing and present blob lists }
+  /api/v1/cas/blobs/{sha256}:
+    put:
+      summary: Stream single blob into CAS (identity or zstd)
+      parameters:
+        - name: sha256
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[a-f0-9]{64}$' }
+      responses:
+        '201': { description: Stored }
+    get:
+      summary: Stream blob from CAS (honors Accept-Encoding zstd)
+      parameters:
+        - name: sha256
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[a-f0-9]{64}$' }
+      responses:
+        '200': { description: Blob stream }
+  /api/v1/cas/uploads:
+    post:
+      summary: Initialize resumable chunked CAS upload for large assets (>64 MiB)
+      responses:
+        '201': { description: Upload session }
+  /api/v1/cas/uploads/{upload_id}/chunks/{idx}:
+    put:
+      summary: Upload a single indexed chunk
+      parameters:
+        - name: upload_id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: idx
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        '200': { description: Chunk stored }
+  /api/v1/cas/uploads/{upload_id}/commit:
+    post:
+      summary: Verify full SHA-256 and atomically commit chunked upload into CAS
+      parameters:
+        - name: upload_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '201': { description: Committed BlobMeta }
+  /api/v1/jobs:
+    get:
+      summary: List render jobs
+      responses:
+        '200': { description: Jobs list }
+    post:
+      summary: Submit a render job (Pre-Flight gated)
+      responses:
+        '201': { description: Created Job }
+  /api/v1/jobs/{id}:
+    get:
+      summary: Get job details, tasks, and artifacts
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Job detail }
+    delete:
+      summary: Cancel job and release CAS pins
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Canceled }
+  /api/v1/jobs/{id}/pause:
+    post:
+      summary: Pause a running or queued job
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Paused }
+  /api/v1/jobs/{id}/resume:
+    post:
+      summary: Resume a paused job
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Resumed }
+  /api/v1/jobs/{id}/artifacts/{name}:
+    get:
+      summary: Download job artifact by name
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Artifact bytes }
+  /api/v1/render-sets:
+    post:
+      summary: Submit multi-variant Render Set (Scene x Camera x ViewLayer)
+      responses:
+        '201': { description: Created jobs }
+  /api/v1/sessions:
+    get:
+      summary: List active warm live-viewport sessions
+      responses:
+        '200': { description: Session list }
+    post:
+      summary: Provision a warm live-viewport session on a ready worker
+      responses:
+        '201': { description: WarmSession }
+  /api/v1/sessions/{id}:
+    get:
+      summary: Get warm session state
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: WarmSession }
+    delete:
+      summary: Close warm session and release CAS pins
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Closed }
+  /api/v1/ws/worker:
+    get:
+      summary: WebSocket control channel for RayFlock Worker nodes
+      responses:
+        '101': { description: Switching Protocols }
+  /api/v1/ws/events:
+    get:
+      summary: WebSocket live event stream for RayFlock Monitor UI
+      responses:
+        '101': { description: Switching Protocols }
+  /api/v1/ws/sessions/{id}:
+    get:
+      summary: Bidirectional WebSocket for declarative SessionDiff JSON + 36B RFVF binary frames
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '101': { description: Switching Protocols }

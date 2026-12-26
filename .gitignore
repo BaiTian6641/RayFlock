@@ -25,6 +25,9 @@ __pycache__/
 web/node_modules/
 web/dist/
 
+# Worktrees (parallel multi-agent isolation)
+.worktrees/
+
 # Blender & OS
 *.blend1
 *.blend2
