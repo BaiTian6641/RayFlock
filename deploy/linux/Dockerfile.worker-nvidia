@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: Apache-2.0
+# Multi-stage NVIDIA GPU Worker image for RayFlock (Cycles OptiX + Headless EEVEE Vulkan).
+#
+# CRITICAL INVARIANTS:
+# - Zero Xvfb, zero Mesa software Vulkan (lavapipe/llvmpipe/swrast explicitly disabled).
+# - NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics injects host CUDA 13 / OptiX + Vulkan ICDs.
+# - Static zero-CGO Go binary (`CGO_ENABLED=0`) + certified Blender 5.3.1 Linux runtime.
+# - Runs as non-root GPU user `rayflock` (video/render groups) with host-mounted OPTIX_CACHE_PATH.
+#
+# Build from repository root:
+#   docker build -f deploy/linux/Dockerfile.worker-nvidia -t rayflock-worker-nvidia:latest .
+
+ARG GO_VERSION=1.24
+ARG BLENDER_VERSION=5.3.1
+ARG BLENDER_SERIES=5.3
+
+# ---- Stage 1: Build static pure-Go RayFlock binary ----
+FROM golang:${GO_VERSION}-bookworm AS builder
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+
+ARG TARGETARCH=amd64
+ARG RAYFLOCK_VERSION=v0.1.0-rc1
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
+    go build -trimpath \
+    -ldflags="-s -w -X github.com/BaiTian6641/RayFlock/cmd/rayflock/version.Version=${RAYFLOCK_VERSION}" \
+    -o /out/rayflock ./cmd/rayflock
+
+# ---- Stage 2: Minimal headless NVIDIA + Blender 5.3.1 runtime ----
+FROM ubuntu:24.04 AS runtime
+
+ARG BLENDER_VERSION=5.3.1
+ARG BLENDER_SERIES=5.3
+ARG BLENDER_SHA256=""
+
+LABEL org.opencontainers.image.title="RayFlock NVIDIA GPU Worker" \
+      org.opencontainers.image.description="Headless Cycles OptiX + EEVEE Vulkan Worker for RayFlock (Blender 5.3.1+)" \
+      org.opencontainers.image.licenses="Apache-2.0 AND GPL-3.0-or-later"
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install minimal Vulkan/EGL/X11 client shared libs required by Blender 5.3.1 Linux binary.
+# Intentionally OMIT xvfb and mesa-vulkan-drivers so software rasterizers cannot sneak in.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        xz-utils \
+        libvulkan1 \
+        libgl1 \
+        libegl1 \
+        libxi6 \
+        libxrender1 \
+        libxxf86vm1 \
+        libxfixes3 \
+        libxkbcommon0 \
+        libsm6 \
+        libice6 \
+        libdbus-1-3 \
+        libgomp1 \
+        libtbb12 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install official certified Blender 5.3.1 Linux x64 release (blocks 5.3.0 Blackwell bugs #166913/#166795)
+RUN set -eux; \
+    if [ "${BLENDER_VERSION}" = "5.3.0" ]; then \
+        echo "ERROR: Blender 5.3.0 is blocked on NVIDIA Blackwell (#166913/#166795). Use 5.3.1+." >&2; \
+        exit 1; \
+    fi; \
+    TARBALL="blender-${BLENDER_VERSION}-linux-x64.tar.xz"; \
+    URL="https://download.blender.org/release/Blender${BLENDER_SERIES}/${TARBALL}"; \
+    curl -fSL "${URL}" -o "/tmp/${TARBALL}"; \
+    if [ -n "${BLENDER_SHA256}" ]; then \
+        echo "${BLENDER_SHA256}  /tmp/${TARBALL}" | sha256sum -c -; \
+    fi; \
+    mkdir -p /opt/blender; \
+    tar -xJf "/tmp/${TARBALL}" -C /opt/blender --strip-components=1; \
+    rm -f "/tmp/${TARBALL}"; \
+    /opt/blender/blender --version
+
+# Copy static Go binary (Apache-2.0) and Blender runtime/adapter/finalizer scripts (GPL-3.0-or-later)
+COPY --from=builder /out/rayflock /usr/local/bin/rayflock
+COPY --from=builder /src/blender /opt/rayflock/blender
+COPY --from=builder /src/LICENSE /opt/rayflock/LICENSE
+COPY --from=builder /src/LICENSES /opt/rayflock/LICENSES
+
+# Create non-root GPU user belonging to video & render groups
+RUN set -eux; \
+    groupadd -f render; \
+    groupadd -g 10001 rayflock; \
+    useradd -u 10001 -g rayflock -G video,render -d /var/lib/rayflock -s /usr/sbin/nologin rayflock; \
+    mkdir -p /var/lib/rayflock/worker /var/cache/rayflock/optix; \
+    chown -R rayflock:rayflock /var/lib/rayflock /var/cache/rayflock
+
+# Mandatory NVIDIA Container Toolkit + headless Vulkan anti-swrast environment
+# Note: DISPLAY and WAYLAND_DISPLAY are intentionally NOT set.
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics \
+    VK_LOADER_DRIVERS_DISABLE="*lavapipe*,*lvp*,*swrast*" \
+    OPTIX_CACHE_PATH=/var/cache/rayflock/optix \
+    RAYFLOCK_BLENDER_BIN=/opt/blender/blender \
+    RAYFLOCK_BLENDER_SCRIPTS=/opt/rayflock/blender \
+    XDG_CACHE_HOME=/var/cache/rayflock \
+    XDG_CONFIG_HOME=/var/lib/rayflock/worker
+
+VOLUME ["/var/cache/rayflock/optix", "/var/lib/rayflock/worker"]
+
+USER rayflock
+WORKDIR /var/lib/rayflock/worker
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+    CMD ["sh", "-c", "test -x /usr/local/bin/rayflock && test -x /opt/blender/blender"]
+
+ENTRYPOINT ["/usr/local/bin/rayflock"]
+CMD ["worker", "--data-dir", "/var/lib/rayflock/worker"]

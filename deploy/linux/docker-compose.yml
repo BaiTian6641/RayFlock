@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: Apache-2.0
+# RayFlock Docker Compose Stack (NVIDIA Blackwell / RTX GPU Worker + Optional Manager)
+#
+# Prerequisites on Linux host:
+#   - NVIDIA R580+ driver (for Blender 5.3.1 CUDA 13 on Blackwell RTX PRO 4000 SFF)
+#   - nvidia-container-toolkit configured (`nvidia-ctk runtime configure --runtime=docker`)
+#   - Host OptiX cache directory created: `sudo install -d -o 10001 -g 10001 /var/cache/rayflock/optix`
+#
+# Start GPU Worker only (connect to existing Manager):
+#   RAYFLOCK_MANAGER_URL=https://192.168.8.10:8443 RAYFLOCK_JOIN_TOKEN=rf_join_xxx \
+#     docker compose -f deploy/linux/docker-compose.yml up -d
+#
+# Start both Manager + NVIDIA Worker on the same host:
+#   docker compose -f deploy/linux/docker-compose.yml --profile manager up -d
+
+services:
+  rayflock-worker-nvidia:
+    build:
+      context: ../..
+      dockerfile: deploy/linux/Dockerfile.worker-nvidia
+      args:
+        BLENDER_VERSION: "${BLENDER_VERSION:-5.3.1}"
+        BLENDER_SERIES: "${BLENDER_SERIES:-5.3}"
+    image: rayflock-worker-nvidia:latest
+    container_name: rayflock-worker-nvidia
+    restart: unless-stopped
+
+    # Shared memory for tmpfs live-session EXR readback & OpenImageIO merge buffers
+    shm_size: "2gb"
+
+    # Uncomment `network_mode: host` if you want automatic LAN mDNS (_rayflock._tcp.local.) discovery
+    # network_mode: host
+
+    environment:
+      NVIDIA_VISIBLE_DEVICES: "${NVIDIA_VISIBLE_DEVICES:-all}"
+      NVIDIA_DRIVER_CAPABILITIES: "compute,utility,graphics"
+      VK_LOADER_DRIVERS_DISABLE: "*lavapipe*,*lvp*,*swrast*"
+      OPTIX_CACHE_PATH: "/var/cache/rayflock/optix"
+      RAYFLOCK_MANAGER_URL: "${RAYFLOCK_MANAGER_URL:-https://127.0.0.1:8443}"
+      RAYFLOCK_JOIN_TOKEN: "${RAYFLOCK_JOIN_TOKEN:-}"
+      RAYFLOCK_VRAM_RESERVE_MB: "${RAYFLOCK_VRAM_RESERVE_MB:-1024}"
+
+    volumes:
+      # Host-persisted OptiX PTX JIT cache (prevents repeat 10-min Blackwell cold compiles)
+      - type: bind
+        source: "${RAYFLOCK_OPTIX_CACHE_HOST:-/var/cache/rayflock/optix}"
+        target: "/var/cache/rayflock/optix"
+      # Persistent worker identity credentials & CAS cache
+      - type: bind
+        source: "${RAYFLOCK_WORKER_DATA_HOST:-/var/lib/rayflock/worker}"
+        target: "/var/lib/rayflock/worker"
+      # Optional read-only studio NAS shared mount fast path:
+      # - type: bind
+      #   source: "/mnt/studio"
+      #   target: "/mnt/studio"
+      #   read_only: true
+
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu, compute, utility, graphics]
+
+  rayflock-manager:
+    profiles: ["manager"]
+    image: rayflock-worker-nvidia:latest
+    container_name: rayflock-manager
+    restart: unless-stopped
+    entrypoint: ["/usr/local/bin/rayflock"]
+    command:
+      - "manager"
+      - "--listen"
+      - "0.0.0.0:8443"
+      - "--data-dir"
+      - "/var/lib/rayflock/manager"
+      - "--cas-dir"
+      - "/var/cache/rayflock/cas"
+    ports:
+      - "8443:8443"
+    volumes:
+      - type: bind
+        source: "${RAYFLOCK_MANAGER_DATA_HOST:-/var/lib/rayflock/manager}"
+        target: "/var/lib/rayflock/manager"
+      - type: bind
+        source: "${RAYFLOCK_CAS_HOST:-/var/cache/rayflock/cas}"
+        target: "/var/cache/rayflock/cas"

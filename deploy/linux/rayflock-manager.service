@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: Apache-2.0
+# RayFlock Control Plane (Manager + SQLite WAL + CAS + embedded Web Monitor)
+#
+# Install:
+#   sudo useradd --system --home-dir /var/lib/rayflock --shell /usr/sbin/nologin rayflock
+#   sudo cp deploy/linux/rayflock-manager.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now rayflock-manager.service
+
+[Unit]
+Description=RayFlock Render Cluster Manager
+Documentation=https://github.com/BaiTian6641/RayFlock
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rayflock
+Group=rayflock
+
+# Managed state, cache, and config directories owned by rayflock:rayflock
+StateDirectory=rayflock rayflock/manager
+CacheDirectory=rayflock rayflock/cas
+ConfigurationDirectory=rayflock
+RuntimeDirectory=rayflock
+
+# Optional environment overrides (e.g. RAYFLOCK_LISTEN, RAYFLOCK_TLS_CERT, RAYFLOCK_TLS_KEY)
+EnvironmentFile=-/etc/rayflock/manager.env
+
+ExecStart=/usr/local/bin/rayflock manager \
+    --listen 0.0.0.0:8443 \
+    --data-dir /var/lib/rayflock/manager \
+    --cas-dir /var/cache/rayflock/cas
+
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+LimitNOFILE=65536
+
+# Strict systemd sandboxing (Manager needs zero GPU or device access)
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=/var/lib/rayflock /var/cache/rayflock
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=rayflock-manager
+
+[Install]
+WantedBy=multi-user.target

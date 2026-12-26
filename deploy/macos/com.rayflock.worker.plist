@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  SPDX-License-Identifier: Apache-2.0
+  RayFlock macOS Apple Silicon / Intel Aqua LaunchAgent Template.
+
+  CRITICAL macOS INVARIANTS:
+  1. LimitLoadToSessionType = Aqua
+     Required for Metal / MetalRT GPU access and HIDIdleTime (Idle-Only) polling.
+  2. ProcessType = Interactive
+     Prevents launchd from applying PRIO_DARWIN_BG / Background QoS, which would
+     pin Blender Cycles/EEVEE onto Apple Silicon Efficiency cores.
+  3. Active sleep prevention is managed dynamically per render lease by RayFlock
+     using scoped `/usr/bin/caffeinate -i -s -w <pid>` / IOPMAssertion (never
+     disables display lock or system sleep while idle).
+  4. install-launchagent.sh copies this template to ~/Library/LaunchAgents/ and
+     populates user-specific binary, data-dir, and log paths via PlistBuddy.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.rayflock.worker</string>
+
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+
+    <key>ProcessType</key>
+    <string>Interactive</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/rayflock</string>
+        <string>worker</string>
+        <string>--data-dir</string>
+        <string>/Users/Shared/RayFlock/worker</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>65536</integer>
+    </dict>
+
+    <key>HardResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>65536</integer>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>/tmp/rayflock-worker.out.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/tmp/rayflock-worker.err.log</string>
+</dict>
+</plist>
