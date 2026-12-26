@@ -1,0 +1,803 @@
+// SPDX-License-Identifier: Apache-2.0
+package manager
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"net"
+	"net/http"
+	"path"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/BaiTian6641/RayFlock/internal/auth"
+	"github.com/BaiTian6641/RayFlock/internal/cas"
+	"github.com/BaiTian6641/RayFlock/internal/contracts"
+	"github.com/BaiTian6641/RayFlock/internal/discovery"
+	"github.com/BaiTian6641/RayFlock/internal/protocol"
+	"github.com/BaiTian6641/RayFlock/internal/scheduler"
+	"github.com/BaiTian6641/RayFlock/internal/session"
+	"github.com/BaiTian6641/RayFlock/internal/store"
+	"github.com/BaiTian6641/RayFlock/web"
+)
+
+const spaContentSecurityPolicy = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ws: wss:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+
+// Optional extension interfaces satisfied by RayFlock's concrete subsystems.
+type tokenMinter interface {
+	MintToken(ctx context.Context, role protocol.Role, subjectID string, scopes []string, ttl time.Duration, singleUse bool) (string, protocol.AuthTokenRecord, error)
+	MintTokenWithPubKey(ctx context.Context, role protocol.Role, subjectID string, scopes []string, ttl time.Duration, singleUse bool, pubKeyEd25519 ed25519.PublicKey) (string, protocol.AuthTokenRecord, error)
+}
+
+type pairingPINService interface {
+	CreatePairingPIN(ctx context.Context, subjectID string, ttl time.Duration) (pin string, joinToken string, rec protocol.AuthTokenRecord, err error)
+	ExchangePairingPIN(ctx context.Context, pin string, workerID string, pubKeyEd25519 []byte) (string, error)
+}
+
+type workerSessionEventHandler interface {
+	HandleWorkerEvent(ctx context.Context, worker string, ev protocol.SessionEvent) error
+}
+
+type sessionExpirer interface {
+	ExpireStaleSessions(ctx context.Context) ([]protocol.WarmSession, error)
+}
+
+type workerPusher interface {
+	PushWorker(id string, msg protocol.WorkerServerMsg) error
+}
+
+type workerConn struct {
+	workerID string
+	push     chan protocol.WorkerServerMsg
+	cancel   context.CancelFunc
+
+	mu              sync.RWMutex
+	activeSessionID string
+}
+
+func (wc *workerConn) setActiveSession(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	wc.mu.Lock()
+	wc.activeSessionID = sessionID
+	wc.mu.Unlock()
+}
+
+func (wc *workerConn) clearActiveSession(sessionID string) {
+	wc.mu.Lock()
+	if sessionID == "" || wc.activeSessionID == sessionID {
+		wc.activeSessionID = ""
+	}
+	wc.mu.Unlock()
+}
+
+func (wc *workerConn) getActiveSession() string {
+	wc.mu.RLock()
+	defer wc.mu.RUnlock()
+	return wc.activeSessionID
+}
+
+// Server is the RayFlock Manager control plane exposing REST, WebSockets,
+// self-signed ECDSA P-256 TLS, mDNS advertisement, background maintenance loops,
+// and the embedded zero-CDN RayFlock Monitor SPA.
+type Server struct {
+	cfg        Config
+	store      contracts.Store
+	ownsStore  bool
+	auth       contracts.Authenticator
+	cas        contracts.BlobStore
+	scheduler  contracts.Scheduler
+	sessions   contracts.SessionCoordinator
+	advertiser discovery.Advertiser
+	events     *EventHub
+	logger     *slog.Logger
+	nowFn      func() time.Time
+	startedAt  time.Time
+
+	tlsMat  *tlsMaterial
+	webFS   fs.FS
+	handler http.Handler
+
+	mu         sync.Mutex
+	started    bool
+	stopped    bool
+	boundAddr  string
+	httpSrv    *http.Server
+	runCancel  context.CancelFunc
+	mdnsActive bool
+
+	wg   sync.WaitGroup
+	wsWG sync.WaitGroup
+
+	workerMu sync.RWMutex
+	workers  map[string]*workerConn
+}
+
+// NewServer constructs and wires a RayFlock Manager server. Any nil subsystem
+// in cfg (Store, Auth, CAS, Scheduler, Sessions) is automatically instantiated
+// against cfg.DataDir.
+func NewServer(cfg Config) (*Server, error) {
+	if err := cfg.normalize(); err != nil {
+		return nil, err
+	}
+
+	s := &Server{
+		cfg:       cfg,
+		logger:    cfg.Logger,
+		nowFn:     cfg.Clock,
+		startedAt: cfg.Clock(),
+		events:    NewEventHub(defaultEventSubBuffer),
+		workers:   make(map[string]*workerConn),
+	}
+
+	cleanupOnErr := func() {
+		if s.ownsStore && s.store != nil {
+			_ = s.store.Close()
+		}
+	}
+
+	// 1. Store (dual-pool SQLite WAL)
+	if cfg.Store != nil {
+		s.store = cfg.Store
+	} else {
+		dbPath := filepath.Join(cfg.DataDir, "rayflock.db")
+		st, err := store.Open(dbPath, store.WithClock(cfg.Clock))
+		if err != nil {
+			return nil, fmt.Errorf("open manager sqlite store: %w", err)
+		}
+		s.store = st
+		s.ownsStore = true
+	}
+
+	// 2. Auth
+	if cfg.Auth != nil {
+		s.auth = cfg.Auth
+	} else {
+		s.auth = auth.NewService(s.store, auth.WithClock(cfg.Clock))
+	}
+
+	// 3. CAS BlobStore
+	if cfg.CAS != nil {
+		s.cas = cfg.CAS
+	} else {
+		casStore, err := cas.New(cas.Config{
+			RootDir:      filepath.Join(cfg.DataDir, "cas"),
+			MaxDiskBytes: cfg.CASMaxDiskBytes,
+			GracePeriod:  cfg.CASGracePeriod,
+			Now:          cfg.Clock,
+		}, s.store)
+		if err != nil {
+			cleanupOnErr()
+			return nil, fmt.Errorf("init manager cas store: %w", err)
+		}
+		s.cas = casStore
+	}
+
+	// 4. Scheduler
+	if cfg.Scheduler != nil {
+		s.scheduler = cfg.Scheduler
+	} else {
+		schedStore := &mergeAwareStore{Store: s.store}
+		s.scheduler = scheduler.New(
+			schedStore,
+			s.auth,
+			scheduler.WithClock(cfg.Clock),
+			scheduler.WithInterval(cfg.SchedulerInterval),
+			scheduler.WithEvents(s.onSchedulerEvent),
+		)
+	}
+
+	// 5. SessionCoordinator
+	if cfg.Sessions != nil {
+		s.sessions = cfg.Sessions
+	} else {
+		s.sessions = session.New(
+			s.store,
+			s.pushToWorker,
+			session.WithClock(cfg.Clock),
+			session.WithLeaseTTL(cfg.SessionLeaseTTL),
+			session.WithCoalesceWindow(cfg.SessionCoalesceWindow),
+			session.WithSnapshotHashes(s.resolveManifestHashes),
+		)
+	}
+
+	// 6. Optional mDNS advertiser
+	if cfg.Advertiser != nil {
+		s.advertiser = cfg.Advertiser
+	} else if cfg.EnableMDNS {
+		s.advertiser = discovery.NewMDNSAdvertiser(true)
+	}
+
+	// 7. TLS certificate generation / loading
+	if !cfg.InsecureHTTP {
+		mat, err := loadOrGenerateTLS(cfg, cfg.Clock())
+		if err != nil {
+			cleanupOnErr()
+			return nil, fmt.Errorf("init manager tls: %w", err)
+		}
+		s.tlsMat = mat
+	}
+
+	// 8. Embedded Web Monitor SPA assets
+	webFS, err := web.Assets()
+	if err != nil {
+		cleanupOnErr()
+		return nil, fmt.Errorf("load embedded web assets: %w", err)
+	}
+	s.webFS = webFS
+
+	// 9. Build HTTP/WS router
+	s.handler = s.buildHandler()
+	return s, nil
+}
+
+// Handler returns the root http.Handler serving all REST, WebSocket, and SPA routes.
+func (s *Server) Handler() http.Handler {
+	return s.handler
+}
+
+// Addr returns the actual bound network address (host:port) once Start has succeeded,
+// or the configured ListenAddr before Start.
+func (s *Server) Addr() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.boundAddr != "" {
+		return s.boundAddr
+	}
+	return s.cfg.ListenAddr
+}
+
+// URL returns the base HTTP or HTTPS URL for the bound Manager listener.
+func (s *Server) URL() string {
+	scheme := "https"
+	if s.cfg.InsecureHTTP {
+		scheme = "http"
+	}
+	return scheme + "://" + s.Addr()
+}
+
+// ManagerID returns the stable Manager instance identifier.
+func (s *Server) ManagerID() string {
+	return s.cfg.ManagerID
+}
+
+// TLSFingerprintSHA256 returns the lowercase 64-hex SHA-256 fingerprint of the
+// Manager's leaf TLS certificate for TOFU pinning and mDNS TXT `tls_fp` records,
+// or an empty string when running with InsecureHTTP=true.
+func (s *Server) TLSFingerprintSHA256() string {
+	if s.tlsMat == nil {
+		return ""
+	}
+	return s.tlsMat.fingerprint
+}
+
+// CertPEM returns a copy of the Manager's PEM-encoded TLS certificate (nil if InsecureHTTP).
+func (s *Server) CertPEM() []byte {
+	if s.tlsMat == nil || len(s.tlsMat.certPEM) == 0 {
+		return nil
+	}
+	out := make([]byte, len(s.tlsMat.certPEM))
+	copy(out, s.tlsMat.certPEM)
+	return out
+}
+
+// EventHub returns the live WebSocket cluster event hub.
+func (s *Server) EventHub() *EventHub {
+	return s.events
+}
+
+// Store returns the Manager's backing contracts.Store.
+func (s *Server) Store() contracts.Store {
+	return s.store
+}
+
+// CAS returns the Manager's backing contracts.BlobStore.
+func (s *Server) CAS() contracts.BlobStore {
+	return s.cas
+}
+
+// BootstrapAdminToken mints and returns an initial admin bearer token (`rf_adm_...`)
+// when no active admin token exists in the Store yet. If an active admin token already
+// exists, it returns ("", nil) without creating a duplicate.
+func (s *Server) BootstrapAdminToken(ctx context.Context) (string, error) {
+	tokens, err := s.store.ListTokens(ctx)
+	if err != nil {
+		return "", fmt.Errorf("list tokens for bootstrap: %w", err)
+	}
+	now := s.now()
+	for _, t := range tokens {
+		if t.Role != protocol.RoleAdmin {
+			continue
+		}
+		if t.RevokedAt != nil {
+			continue
+		}
+		if t.ExpiresAt != nil && !now.Before(*t.ExpiresAt) {
+			continue
+		}
+		return "", nil
+	}
+
+	minter, ok := s.auth.(tokenMinter)
+	if !ok {
+		return "", errors.New("authenticator does not support token minting")
+	}
+	raw, rec, err := minter.MintToken(ctx, protocol.RoleAdmin, "bootstrap-admin", []string{"*"}, 0, false)
+	if err != nil {
+		return "", fmt.Errorf("mint bootstrap admin token: %w", err)
+	}
+	s.recordAuditEvent(ctx, "token", rec.TokenID, "token_bootstrapped", map[string]any{
+		"role":       rec.Role,
+		"subject_id": rec.SubjectID,
+	})
+	return raw, nil
+}
+
+// Start binds the Manager listener, launches the HTTP/TLS server, Scheduler loop,
+// periodic maintenance loops (CAS GC, stale session expiry, stale worker sweep),
+// and optional mDNS advertisement. Start returns once the listener is accepting
+// connections; call Shutdown to stop cleanly.
+func (s *Server) Start(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	s.mu.Lock()
+	if s.started {
+		s.mu.Unlock()
+		return errors.New("manager server already started")
+	}
+	if s.stopped {
+		s.mu.Unlock()
+		return errors.New("manager server already shut down")
+	}
+
+	rawLn, err := net.Listen("tcp", s.cfg.ListenAddr)
+	if err != nil {
+		s.mu.Unlock()
+		return fmt.Errorf("listen %q: %w", s.cfg.ListenAddr, err)
+	}
+
+	boundAddr := rawLn.Addr().String()
+	port := protocol.DefaultManagerPort
+	if tcpAddr, ok := rawLn.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 {
+		port = tcpAddr.Port
+	}
+
+	var ln net.Listener = rawLn
+	if !s.cfg.InsecureHTTP && s.tlsMat != nil {
+		ln = tls.NewListener(rawLn, s.tlsMat.config)
+	}
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	httpSrv := &http.Server{
+		Handler:           s.handler,
+		ReadHeaderTimeout: 15 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return runCtx },
+	}
+	if !s.cfg.InsecureHTTP && s.tlsMat != nil {
+		httpSrv.TLSConfig = s.tlsMat.config
+	}
+
+	s.started = true
+	s.boundAddr = boundAddr
+	s.httpSrv = httpSrv
+	s.runCancel = runCancel
+
+	// Optional mDNS service announcement.
+	if s.cfg.EnableMDNS && s.advertiser != nil {
+		ad := discovery.Advertisement{
+			InstanceName:   "rayflock-" + s.cfg.ManagerID,
+			ManagerID:      s.cfg.ManagerID,
+			Version:        s.cfg.Version,
+			TLSFingerprint: s.TLSFingerprintSHA256(),
+			Port:           port,
+		}
+		if err := s.advertiser.Start(runCtx, ad); err != nil {
+			s.logger.Warn("mdns advertisement failed; continuing without mDNS", "error", err)
+		} else {
+			s.mdnsActive = true
+		}
+	}
+
+	// Background goroutine 1: HTTP/TLS Server
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.logger.Error("manager http server exited", "error", err)
+		}
+	}()
+
+	// Background goroutine 2: Scheduler dispatch loop
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		if err := s.scheduler.RunLoop(runCtx); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			s.logger.Warn("scheduler loop exited", "error", err)
+		}
+	}()
+
+	// Background goroutine 3: Periodic CAS GC, stale session expiry, and offline worker sweep
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.maintenanceLoop(runCtx)
+	}()
+
+	s.mu.Unlock()
+	return nil
+}
+
+// Shutdown gracefully stops the Manager HTTP/TLS server, active WebSockets,
+// background loops, mDNS advertiser, and internally opened Store.
+func (s *Server) Shutdown(ctx context.Context) error {
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+	}
+
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return nil
+	}
+	s.stopped = true
+	runCancel := s.runCancel
+	httpSrv := s.httpSrv
+	mdnsActive := s.mdnsActive
+	s.mdnsActive = false
+	s.mu.Unlock()
+
+	var errs []error
+
+	if runCancel != nil {
+		runCancel()
+	}
+
+	s.events.Close()
+	s.cancelAllWorkerConns()
+
+	if mdnsActive && s.advertiser != nil {
+		if err := s.advertiser.Stop(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if httpSrv != nil {
+		if err := httpSrv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errs = append(errs, err)
+		}
+	}
+
+	s.wg.Wait()
+	s.wsWG.Wait()
+
+	if s.ownsStore && s.store != nil {
+		if err := s.store.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+func (s *Server) maintenanceLoop(ctx context.Context) {
+	ticker := time.NewTicker(s.cfg.MaintenanceInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.runMaintenanceOnce(ctx)
+		}
+	}
+}
+
+func (s *Server) runMaintenanceOnce(ctx context.Context) {
+	now := s.now()
+
+	// 1. Expire stale warm sessions and release CAS pins.
+	if expirer, ok := s.sessions.(sessionExpirer); ok {
+		if expired, err := expirer.ExpireStaleSessions(ctx); err != nil && ctx.Err() == nil {
+			s.logger.Warn("expire stale sessions", "error", err)
+		} else if len(expired) > 0 {
+			for _, sess := range expired {
+				s.recordAuditEvent(ctx, "session", sess.SessionID, "session_expired", map[string]any{
+					"worker_id": sess.AssignedWorkerID,
+				})
+			}
+		}
+	} else {
+		if expired, err := s.store.ExpireStaleSessions(ctx, now); err != nil && ctx.Err() == nil {
+			s.logger.Warn("expire stale sessions", "error", err)
+		} else if len(expired) > 0 {
+			for _, sess := range expired {
+				s.recordAuditEvent(ctx, "session", sess.SessionID, "session_expired", map[string]any{
+					"worker_id": sess.AssignedWorkerID,
+				})
+			}
+		}
+	}
+
+	// 2. Mark stale workers offline if heartbeat expired.
+	cutoff := now.Add(-s.cfg.WorkerHeartbeatTimeout)
+	if offlineIDs, err := s.store.MarkStaleWorkersOffline(ctx, cutoff); err != nil && ctx.Err() == nil {
+		s.logger.Warn("mark stale workers offline", "error", err)
+	} else {
+		for _, id := range offlineIDs {
+			s.recordAuditEvent(ctx, "worker", id, "worker_stale_offline", map[string]any{
+				"cutoff": cutoff,
+			})
+		}
+	}
+
+	// 3. Pin-safe CAS garbage collection.
+	if reclaimed, deleted, err := s.cas.RunGC(ctx, now); err != nil && ctx.Err() == nil {
+		s.logger.Warn("cas gc failed", "error", err)
+	} else if deleted > 0 {
+		s.recordAuditEvent(ctx, "cas", "gc", "cas_gc_completed", map[string]any{
+			"deleted_count":   deleted,
+			"reclaimed_bytes": reclaimed,
+		})
+	}
+}
+
+func (s *Server) now() time.Time {
+	return s.nowFn().UTC()
+}
+
+func (s *Server) onSchedulerEvent(ev protocol.AuditEvent) {
+	if ev.CreatedAt.IsZero() {
+		ev.CreatedAt = s.now()
+	}
+	if len(ev.Payload) == 0 {
+		ev.Payload = json.RawMessage("{}")
+	}
+	// Persist durable state transitions; keep high-frequency progress streaming in memory only.
+	if ev.EventType != "task_progress" {
+		_ = s.store.AppendAuditEvent(context.Background(), ev)
+	}
+	s.events.Publish(ev)
+}
+
+func (s *Server) recordAuditEvent(ctx context.Context, entityType, entityID, eventType string, payload any) {
+	raw, err := json.Marshal(payload)
+	if err != nil || string(raw) == "null" {
+		raw = []byte("{}")
+	}
+	ev := protocol.AuditEvent{
+		EntityType: entityType,
+		EntityID:   entityID,
+		EventType:  eventType,
+		Payload:    raw,
+		CreatedAt:  s.now(),
+	}
+	if ctx == nil || ctx.Err() != nil {
+		ctx = context.Background()
+	}
+	_ = s.store.AppendAuditEvent(ctx, ev)
+	s.events.Publish(ev)
+}
+
+func (s *Server) resolveManifestHashes(ctx context.Context, manifestHash string) ([]string, error) {
+	rc, _, _, err := s.cas.OpenStream(ctx, manifestHash, false)
+	if err != nil {
+		if errors.Is(err, protocol.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer rc.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(rc, 32<<20))
+	if err != nil {
+		return nil, err
+	}
+	var m protocol.Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, nil
+	}
+	out := make([]string, 0, len(m.Entries))
+	for _, e := range m.Entries {
+		if protocol.IsValidSHA256Hex(e.SHA256) {
+			out = append(out, e.SHA256)
+		}
+	}
+	return out, nil
+}
+
+// --- Worker connection registry ---
+
+func (s *Server) registerWorkerConn(workerID string, wc *workerConn) {
+	s.workerMu.Lock()
+	prev := s.workers[workerID]
+	s.workers[workerID] = wc
+	s.workerMu.Unlock()
+
+	if prev != nil && prev != wc && prev.cancel != nil {
+		prev.cancel()
+	}
+}
+
+func (s *Server) unregisterWorkerConn(workerID string, wc *workerConn) bool {
+	s.workerMu.Lock()
+	defer s.workerMu.Unlock()
+	if s.workers[workerID] == wc {
+		delete(s.workers, workerID)
+		return true
+	}
+	return false
+}
+
+func (s *Server) cancelAllWorkerConns() {
+	s.workerMu.Lock()
+	conns := make([]*workerConn, 0, len(s.workers))
+	for _, wc := range s.workers {
+		conns = append(conns, wc)
+	}
+	s.workerMu.Unlock()
+
+	for _, wc := range conns {
+		if wc.cancel != nil {
+			wc.cancel()
+		}
+	}
+}
+
+func (s *Server) pushToWorker(workerID string, msg protocol.WorkerServerMsg) error {
+	s.workerMu.RLock()
+	wc := s.workers[workerID]
+	s.workerMu.RUnlock()
+
+	if wc == nil {
+		if p, ok := s.scheduler.(workerPusher); ok {
+			return p.PushWorker(workerID, msg)
+		}
+		return protocol.ErrNotFound
+	}
+
+	if msg.Timestamp.IsZero() {
+		msg.Timestamp = s.now()
+	}
+
+	switch msg.Type {
+	case "start_session", "session_resync":
+		if msg.Session != nil {
+			wc.setActiveSession(msg.Session.SessionID)
+		}
+	case "stop_session":
+		sid := ""
+		if msg.Session != nil {
+			sid = msg.Session.SessionID
+		}
+		wc.clearActiveSession(sid)
+	}
+
+	select {
+	case wc.push <- msg:
+		return nil
+	default:
+		return fmt.Errorf("%w: worker %s outbound queue full", protocol.ErrConflict, workerID)
+	}
+}
+
+// --- HTTP/WS router & embedded SPA ---
+
+func (s *Server) buildHandler() http.Handler {
+	mux := http.NewServeMux()
+
+	// Health (public)
+	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+
+	// Tokens (admin)
+	mux.HandleFunc("GET /api/v1/tokens", s.handleListTokens)
+	mux.HandleFunc("POST /api/v1/tokens", s.handleCreateToken)
+	mux.HandleFunc("DELETE /api/v1/tokens/{id}", s.handleRevokeToken)
+
+	// Nodes / Workers
+	mux.HandleFunc("POST /api/v1/nodes/join", s.handleNodeJoin)
+	mux.HandleFunc("GET /api/v1/nodes", s.handleListNodes)
+	mux.HandleFunc("PUT /api/v1/nodes/{id}/policy", s.handleUpdateNodePolicy)
+
+	// Diagnostics bundle
+	mux.HandleFunc("GET /api/v1/diagnostics/bundle", s.handleDiagnosticsBundle)
+
+	// CAS
+	mux.HandleFunc("POST /api/v1/cas/missing", s.handleCASMissing)
+	mux.HandleFunc("PUT /api/v1/cas/blobs/{sha256}", s.handleCASPutBlob)
+	mux.HandleFunc("GET /api/v1/cas/blobs/{sha256}", s.handleCASGetBlob)
+	mux.HandleFunc("POST /api/v1/cas/uploads", s.handleCASInitUpload)
+	mux.HandleFunc("PUT /api/v1/cas/uploads/{upload_id}/chunks/{idx}", s.handleCASPutChunk)
+	mux.HandleFunc("POST /api/v1/cas/uploads/{upload_id}/commit", s.handleCASCommitUpload)
+
+	// Jobs & Render Sets
+	mux.HandleFunc("GET /api/v1/jobs", s.handleListJobs)
+	mux.HandleFunc("POST /api/v1/jobs", s.handleCreateJob)
+	mux.HandleFunc("GET /api/v1/jobs/{id}", s.handleGetJob)
+	mux.HandleFunc("DELETE /api/v1/jobs/{id}", s.handleCancelJob)
+	mux.HandleFunc("POST /api/v1/jobs/{id}/pause", s.handlePauseJob)
+	mux.HandleFunc("POST /api/v1/jobs/{id}/resume", s.handleResumeJob)
+	mux.HandleFunc("GET /api/v1/jobs/{id}/artifacts/{name}", s.handleGetJobArtifact)
+	mux.HandleFunc("POST /api/v1/render-sets", s.handleCreateRenderSet)
+
+	// Warm Live-Viewport Sessions
+	mux.HandleFunc("GET /api/v1/sessions", s.handleListSessions)
+	mux.HandleFunc("POST /api/v1/sessions", s.handleCreateSession)
+	mux.HandleFunc("GET /api/v1/sessions/{id}", s.handleGetSession)
+	mux.HandleFunc("DELETE /api/v1/sessions/{id}", s.handleCloseSession)
+
+	// WebSockets
+	mux.HandleFunc("GET /api/v1/ws/worker", s.handleWorkerWS)
+	mux.HandleFunc("GET /api/v1/ws/events", s.handleEventsWS)
+	mux.HandleFunc("GET /api/v1/ws/sessions/{id}", s.handleSessionWS)
+
+	// Embedded Web Monitor SPA + /api/* 404 fallback
+	mux.Handle("/", s.spaHandler())
+
+	return s.securityHeadersMiddleware(mux)
+}
+
+func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) spaHandler() http.Handler {
+	fileServer := http.FileServer(http.FS(s.webFS))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Never serve SPA HTML for unknown /api/* routes.
+		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/api" {
+			writeAPIError(w, http.StatusNotFound, "NOT_FOUND", "API endpoint not found")
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeAPIError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+			return
+		}
+
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", spaContentSecurityPolicy)
+
+		clean := path.Clean("/" + r.URL.Path)
+		trimmed := strings.TrimPrefix(clean, "/")
+
+		if trimmed != "" && trimmed != "index.html" {
+			if fi, err := fs.Stat(s.webFS, trimmed); err == nil && !fi.IsDir() {
+				if strings.HasPrefix(trimmed, "assets/") {
+					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				}
+				fileServer.ServeHTTP(w, r)
+				return
+			}
+		}
+
+		// Serve index.html for `/` and all SPA client-side routes (/nodes, /jobs, /live, /admin, ...).
+		indexBytes, err := fs.ReadFile(s.webFS, "index.html")
+		if err != nil {
+			http.Error(w, "embedded web UI unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(indexBytes)
+		}
+	})
+}

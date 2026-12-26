@@ -1,0 +1,493 @@
+// SPDX-License-Identifier: Apache-2.0
+package manager
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/BaiTian6641/RayFlock/internal/protocol"
+)
+
+const (
+	wsWriteTimeout      = 10 * time.Second
+	workerPushQueueSize = 64
+)
+
+// handleWorkerWS handles `WS /api/v1/ws/worker`.
+// Workers authenticate with a worker bearer token (`rf_wrk_...`), exchange
+// WorkerClientMsg JSON envelopes (hello, heartbeat, task_progress, task_complete,
+// task_failed, session_event, pong), stream 36-byte RFVF binary frames for active
+// warm sessions, and receive WorkerServerMsg commands pushed from Scheduler & SessionCoordinator.
+func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.authenticate(w, r, false, "worker:connect", protocol.RoleWorker, protocol.RoleAdmin)
+	if !ok {
+		return
+	}
+
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+	})
+	if err != nil {
+		return
+	}
+	s.wsWG.Add(1)
+	defer s.wsWG.Done()
+	conn.SetReadLimit(int64(protocol.RFVFHeaderSize + protocol.MaxFramePayloadBytes))
+
+	connCtx, cancelConn := context.WithCancel(r.Context())
+	wc := &workerConn{
+		push:   make(chan protocol.WorkerServerMsg, workerPushQueueSize),
+		cancel: cancelConn,
+	}
+
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		for {
+			select {
+			case <-connCtx.Done():
+				return
+			case msg := <-wc.push:
+				raw, merr := json.Marshal(msg)
+				if merr != nil {
+					continue
+				}
+				wctx, wcancel := context.WithTimeout(connCtx, wsWriteTimeout)
+				werr := conn.Write(wctx, websocket.MessageText, raw)
+				wcancel()
+				if werr != nil {
+					cancelConn()
+					return
+				}
+			}
+		}
+	}()
+
+	var workerID string
+	defer func() {
+		cancelConn()
+		<-writerDone
+		if workerID != "" && s.unregisterWorkerConn(workerID, wc) {
+			dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
+			s.scheduler.OnWorkerDisconnected(dctx, workerID)
+			dcancel()
+			s.recordAuditEvent(context.Background(), "worker", workerID, "worker_disconnected", map[string]any{})
+		}
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+	}()
+
+	for {
+		msgType, data, err := conn.Read(connCtx)
+		if err != nil {
+			return
+		}
+
+		switch msgType {
+		case websocket.MessageBinary:
+			sid := wc.getActiveSession()
+			if sid == "" && workerID != "" {
+				if wk, gerr := s.store.GetWorker(connCtx, workerID); gerr == nil && wk.ActiveSessionID != "" {
+					sid = wk.ActiveSessionID
+					wc.setActiveSession(sid)
+				}
+			}
+			if sid != "" {
+				s.sessions.HandleWorkerFrame(sid, data)
+			}
+
+		case websocket.MessageText:
+			var msg protocol.WorkerClientMsg
+			if err := json.Unmarshal(data, &msg); err != nil {
+				s.logger.Debug("malformed worker ws json", "worker_id", workerID, "error", err)
+				continue
+			}
+
+			switch msg.Type {
+			case "hello":
+				wid := principal.SubjectID
+				if principal.Role == protocol.RoleAdmin && msg.Capabilities != nil && strings.TrimSpace(msg.Capabilities.WorkerID) != "" {
+					wid = strings.TrimSpace(msg.Capabilities.WorkerID)
+				}
+				if wid == "" {
+					continue
+				}
+				workerID = wid
+				wc.workerID = wid
+				rec := s.buildWorkerRecordFromHello(connCtx, wid, msg.Capabilities, msg.Heartbeat)
+				if rec.ActiveSessionID != "" {
+					wc.setActiveSession(rec.ActiveSessionID)
+				}
+				s.registerWorkerConn(wid, wc)
+				s.scheduler.OnWorkerConnected(connCtx, rec, wc.push)
+				s.recordAuditEvent(connCtx, "worker", wid, "worker_connected", map[string]any{
+					"hostname": rec.Hostname,
+					"os":       rec.OS,
+					"arch":     rec.Arch,
+					"status":   rec.Status,
+				})
+
+			case "session_event":
+				if msg.SessionEvent == nil {
+					continue
+				}
+				ev := *msg.SessionEvent
+				if ev.Type == "closed" {
+					wc.clearActiveSession(ev.SessionID)
+				} else if ev.SessionID != "" {
+					wc.setActiveSession(ev.SessionID)
+				}
+				if workerID != "" {
+					if h, ok := s.sessions.(workerSessionEventHandler); ok {
+						if herr := h.HandleWorkerEvent(connCtx, workerID, ev); herr != nil {
+							s.logger.Debug("worker session_event rejected", "worker_id", workerID, "session_id", ev.SessionID, "type", ev.Type, "error", herr)
+						}
+					}
+					s.events.Publish(protocol.AuditEvent{
+						EntityType: "session",
+						EntityID:   ev.SessionID,
+						EventType:  "session_" + ev.Type,
+						Payload:    mustJSON(ev),
+						CreatedAt:  s.now(),
+					})
+				}
+
+			case "heartbeat":
+				if workerID == "" {
+					continue
+				}
+				if msg.Heartbeat != nil {
+					if msg.Heartbeat.ActiveSessionID != "" {
+						wc.setActiveSession(msg.Heartbeat.ActiveSessionID)
+					} else {
+						wc.clearActiveSession("")
+					}
+				}
+				if err := s.scheduler.OnWorkerMessage(connCtx, workerID, msg); err != nil && !errors.Is(err, protocol.ErrStaleLease) {
+					s.logger.Debug("worker heartbeat handling error", "worker_id", workerID, "error", err)
+				}
+
+			case "task_progress", "task_complete", "task_failed":
+				if workerID == "" {
+					continue
+				}
+				if err := s.scheduler.OnWorkerMessage(connCtx, workerID, msg); err != nil {
+					s.logger.Debug("worker task message rejected", "worker_id", workerID, "type", msg.Type, "task_id", msg.TaskID, "error", err)
+				}
+
+			case "pong":
+				// Keepalive acknowledged.
+			}
+		}
+	}
+}
+
+func (s *Server) buildWorkerRecordFromHello(
+	ctx context.Context,
+	workerID string,
+	caps *protocol.NodeCapabilities,
+	hb *protocol.WorkerHeartbeat,
+) protocol.WorkerRecord {
+	now := s.now()
+	var rec protocol.WorkerRecord
+	if existing, err := s.store.GetWorker(ctx, workerID); err == nil {
+		rec = existing
+	} else {
+		rec.WorkerID = workerID
+		rec.CreatedAt = now
+		rec.ScheduleGrid = protocol.ScheduleGrid{}
+		rec.SharedMounts = map[string]string{}
+		rec.ThroughputEMA = map[string]float64{}
+		rec.LocalOverrideMode = "none"
+		rec.UMAPressureLevel = "normal"
+	}
+
+	rec.WorkerID = workerID
+	rec.UpdatedAt = now
+	rec.LastHeartbeatAt = now
+
+	if caps != nil {
+		if caps.Hostname != "" {
+			rec.Hostname = caps.Hostname
+		}
+		if caps.OS != "" {
+			rec.OS = caps.OS
+		}
+		if caps.Arch != "" {
+			rec.Arch = caps.Arch
+		}
+		if caps.SessionType != "" {
+			rec.SessionType = caps.SessionType
+		}
+		rec.UnifiedMemory = caps.UnifiedMemory
+		rec.AdmissionBudgetMB = caps.AdmissionBudgetMB
+		rec.BlenderRuntimes = caps.BlenderRuntimes
+		rec.GPUDevices = caps.GPUDevices
+		rec.VerifiedCaps = caps.Verified
+	}
+	if rec.Hostname == "" {
+		rec.Hostname = workerID
+	}
+
+	if hb != nil {
+		if hb.Status != "" {
+			rec.Status = hb.Status
+		}
+		if hb.GPUDevices != nil {
+			rec.GPUDevices = hb.GPUDevices
+		}
+		if hb.AdmissionBudgetMB > 0 {
+			rec.AdmissionBudgetMB = hb.AdmissionBudgetMB
+		}
+		if hb.UMAPressureLevel != "" {
+			rec.UMAPressureLevel = hb.UMAPressureLevel
+		}
+		if hb.LocalOverrideMode != "" {
+			rec.LocalOverrideMode = hb.LocalOverrideMode
+		}
+		rec.ActiveTasks = hb.ActiveTasks
+		rec.ActiveSessionID = hb.ActiveSessionID
+		if !hb.Timestamp.IsZero() {
+			rec.LastHeartbeatAt = hb.Timestamp
+		}
+	}
+	if rec.Status == "" {
+		rec.Status = protocol.WorkerDetected
+	}
+	return rec
+}
+
+// handleEventsWS handles `WS /api/v1/ws/events` for live RayFlock Monitor updates.
+// Supports Bearer auth via `Authorization` header or `?token=` query parameter.
+func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticate(w, r, true, "", protocol.RoleAdmin, protocol.RoleClient); !ok {
+		return
+	}
+
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+	})
+	if err != nil {
+		return
+	}
+	s.wsWG.Add(1)
+	defer s.wsWG.Done()
+
+	connCtx, cancelConn := context.WithCancel(r.Context())
+	ch, unsub := s.events.Subscribe(connCtx)
+	defer func() {
+		unsub()
+		cancelConn()
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+	}()
+
+	// Drain client messages / detect client disconnect cleanly.
+	go func() {
+		defer cancelConn()
+		for {
+			if _, _, rerr := conn.Read(connCtx); rerr != nil {
+				return
+			}
+		}
+	}()
+
+	for {
+		select {
+		case <-connCtx.Done():
+			return
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			raw, merr := json.Marshal(ev)
+			if merr != nil {
+				continue
+			}
+			wctx, wcancel := context.WithTimeout(connCtx, wsWriteTimeout)
+			werr := conn.Write(wctx, websocket.MessageText, raw)
+			wcancel()
+			if werr != nil {
+				return
+			}
+		}
+	}
+}
+
+// handleSessionWS handles `WS /api/v1/ws/sessions/{id}`.
+// Receives declarative SessionDiff JSON text frames, routes them to SessionCoordinator,
+// and streams back 36-byte RFVF binary frames (WS BinaryMessage) plus SessionEvent JSON
+// control messages (WS TextMessage).
+func (s *Server) handleSessionWS(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticate(w, r, true, "sessions:write", protocol.RoleAdmin, protocol.RoleClient); !ok {
+		return
+	}
+
+	sessionID := strings.TrimSpace(r.PathValue("id"))
+	if sessionID == "" {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_REQUEST", "session id is required")
+		return
+	}
+
+	connCtx, cancelConn := context.WithCancel(r.Context())
+	framesCh, ctrlCh, unsub, err := s.sessions.SubscribeFrames(connCtx, sessionID)
+	if err != nil {
+		cancelConn()
+		s.writeDomainError(w, err)
+		return
+	}
+
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+	})
+	if err != nil {
+		unsub()
+		cancelConn()
+		return
+	}
+	s.wsWG.Add(1)
+	defer s.wsWG.Done()
+	conn.SetReadLimit(4 << 20)
+
+	errEvents := make(chan protocol.SessionEvent, 8)
+	writerDone := make(chan struct{})
+
+	go func() {
+		defer close(writerDone)
+		fCh := framesCh
+		cCh := ctrlCh
+		for {
+			if fCh == nil && cCh == nil {
+				cancelConn()
+				return
+			}
+			select {
+			case <-connCtx.Done():
+				return
+			case rawFrame, ok := <-fCh:
+				if !ok {
+					fCh = nil
+					continue
+				}
+				wctx, wcancel := context.WithTimeout(connCtx, wsWriteTimeout)
+				werr := conn.Write(wctx, websocket.MessageBinary, rawFrame)
+				wcancel()
+				if werr != nil {
+					cancelConn()
+					return
+				}
+			case ev, ok := <-cCh:
+				if !ok {
+					cCh = nil
+					continue
+				}
+				raw, merr := json.Marshal(ev)
+				if merr != nil {
+					continue
+				}
+				wctx, wcancel := context.WithTimeout(connCtx, wsWriteTimeout)
+				werr := conn.Write(wctx, websocket.MessageText, raw)
+				wcancel()
+				if werr != nil {
+					cancelConn()
+					return
+				}
+			case ev := <-errEvents:
+				raw, merr := json.Marshal(ev)
+				if merr != nil {
+					continue
+				}
+				wctx, wcancel := context.WithTimeout(connCtx, wsWriteTimeout)
+				werr := conn.Write(wctx, websocket.MessageText, raw)
+				wcancel()
+				if werr != nil {
+					cancelConn()
+					return
+				}
+			}
+		}
+	}()
+
+	defer func() {
+		unsub()
+		cancelConn()
+		<-writerDone
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+	}()
+
+	lastRenew := s.now()
+	renewInterval := s.cfg.SessionLeaseTTL / 3
+	if renewInterval < 5*time.Second {
+		renewInterval = 5 * time.Second
+	}
+
+	for {
+		msgType, data, err := conn.Read(connCtx)
+		if err != nil {
+			return
+		}
+		if msgType != websocket.MessageText {
+			continue
+		}
+
+		var diff protocol.SessionDiff
+		if err := json.Unmarshal(data, &diff); err != nil {
+			sendSessionError(errEvents, protocol.SessionEvent{
+				SessionID: sessionID,
+				Type:      "error",
+				Message:   "invalid SessionDiff JSON: " + err.Error(),
+				Timestamp: s.now(),
+			})
+			continue
+		}
+
+		if diff.SessionID == "" {
+			diff.SessionID = sessionID
+		}
+		if diff.Class == "" {
+			diff.Class = protocol.DiffHot
+		}
+
+		if s.now().Sub(lastRenew) >= renewInterval {
+			if _, rerr := s.sessions.RenewLease(connCtx, sessionID); rerr == nil {
+				lastRenew = s.now()
+			}
+		}
+
+		var applyErr error
+		if diff.Class == protocol.DiffResync && diff.ManifestHash != "" {
+			applyErr = s.sessions.ResyncSnapshot(connCtx, sessionID, diff.ManifestHash, diff.Epoch)
+		} else {
+			applyErr = s.sessions.ApplyDiff(connCtx, sessionID, diff)
+		}
+		if applyErr != nil {
+			sendSessionError(errEvents, protocol.SessionEvent{
+				SessionID: sessionID,
+				Type:      "error",
+				Epoch:     diff.Epoch,
+				Rev:       diff.Rev,
+				Message:   applyErr.Error(),
+				Timestamp: s.now(),
+			})
+		}
+	}
+}
+
+func sendSessionError(ch chan<- protocol.SessionEvent, ev protocol.SessionEvent) {
+	select {
+	case ch <- ev:
+	default:
+	}
+}
+
+func mustJSON(v any) json.RawMessage {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return json.RawMessage("{}")
+	}
+	return raw
+}
