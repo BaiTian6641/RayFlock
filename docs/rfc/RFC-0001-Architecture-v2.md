@@ -29,22 +29,20 @@ flowchart TB
     end
 
     subgraph ExecPlanes["三大独立执行平面（跨平台 RayFlock Worker 节点池）"]
-        LIVE["Plane 1 · RayFlock Live Worker<br/>常驻 Warm Blender + 增量 RPC<br/>亚秒级交互与静止渐进收敛"]
+        LIVE["Plane 1 · RayFlock Live Worker<br/>常驻 Warm Blender + 增量 RPC + RFVT/RFVF<br/>低分辨率旋转预览与静止渐进收敛"]
         BATCH["Plane 2 · Batch Worker<br/>动画动态抢帧 / Cycles 采样区间切片<br/>EEVEE 架构亲和渲染"]
         FIN["Plane 3 · Finalizer Worker<br/>OIIO 32-bit EXR Pass 感知合并<br/>统一 OIDN + ReplayEngine 原生合成/AgX"]
     end
 
-    EXT <-->|"本地 UDS/NamedPipe + bpy.app.timers"| COMP
-    COMP <-->|"控制流 + CAS 增量"| API
-    COMP <-->|"低延迟 Diff RPC + RFVF 二进制渐进帧"| LIVE
+    EXT <-->|"本地 Loopback HTTP / 可选 UDS + bpy.app.timers"| COMP
+    COMP <-->|"HTTPS + WSS（Diff RPC + RFVT/RFVF）"| API
     CLI <--> API
     WEB <--> API
     API <--> SCHED & CAS
     SCHED <--> DB
-    SCHED --> LIVE & BATCH & FIN
-    CAS <--> LIVE & BATCH & FIN
-    BATCH -->|"不可变 EXR 贡献 + 采样账本"| FIN
-    FIN -->|"原子成品 Artifact"| API
+    API <-->|"WSS 控制与实时帧"| LIVE & BATCH & FIN
+    CAS <-->|"HTTPS 资产与切片"| LIVE & BATCH & FIN
+    FIN -->|"HTTPS 成品 Artifact"| CAS
 ```
 
 ### 核心承诺边界
