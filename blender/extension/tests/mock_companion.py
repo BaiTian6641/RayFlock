@@ -121,7 +121,50 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, [{"job_id": "j1"}])
         if key == "POST /sessions/start":
             self.server.rev = 0
-            return self.reply(201, {"session_id": "s1", "epoch": 2, "latest_rev": 0})
+            self.server.tile_seq = 0
+            resp = {"session_id": "s1", "epoch": 2, "latest_rev": 0}
+            if getattr(self.server, "enable_tiled_sessions", False) and body.get("tiled"):
+                resp["worker_ids"] = ["wrk-blackwell-sff", "wrk-ryzen-395"]
+                resp["tile_grid"] = {
+                    "cols": 2, "rows": 1, "overscan_px": body.get("overscan_px", 0),
+                    "workers": [
+                        {"worker_id": "wrk-blackwell-sff", "label": "RTX PRO 4000", "color_hex": "#22c55e", "slot": 0},
+                        {"worker_id": "wrk-ryzen-395", "label": "Ryzen 395", "color_hex": "#f59e0b", "slot": 1},
+                    ],
+                }
+            return self.reply(201, resp)
+        if key.startswith("GET /sessions/s1/tiles?since_seq="):
+            if self.server.rev == 0:
+                return self.reply(200, {
+                    "session_id": "s1", "session_state": "WARM", "epoch": 2, "rev": 0,
+                    "canvas_w": 8, "canvas_h": 4, "total_tiles": 2, "completed_tiles": 0,
+                    "latest_seq": 0, "workers": [], "active_tiles": [], "tiles": [],
+                })
+            since = int(path.split("since_seq=")[1])
+            tile_rgba_0 = bytes([255, 0, 0, 255] * 16)
+            tile_rgba_1 = bytes([0, 255, 0, 255] * 16)
+            all_tiles = [
+                {"seq": 1, "tile_id": 0, "total_tiles": 2, "x": 0, "y": 0, "width": 4, "height": 4,
+                 "canvas_w": 8, "canvas_h": 4, "worker_id": "wrk-blackwell-sff", "color_hex": "#22c55e",
+                 "codec": 2, "flags": 5, "samples_done": 4, "samples_target": 4, "elapsed_ms": 12,
+                 "payload_base64": base64.b64encode(tile_rgba_0).decode()},
+                {"seq": 2, "tile_id": 1, "total_tiles": 2, "x": 4, "y": 0, "width": 4, "height": 4,
+                 "canvas_w": 8, "canvas_h": 4, "worker_id": "wrk-ryzen-395", "color_hex": "#f59e0b",
+                 "codec": 2, "flags": 5, "samples_done": 4, "samples_target": 4, "elapsed_ms": 15,
+                 "payload_base64": base64.b64encode(tile_rgba_1).decode()},
+            ]
+            new_tiles = [t for t in all_tiles if t["seq"] > since]
+            return self.reply(200, {
+                "session_id": "s1", "session_state": "RENDERING", "epoch": 2, "rev": self.server.rev,
+                "canvas_w": 8, "canvas_h": 4, "total_tiles": 2, "completed_tiles": 2, "latest_seq": 2,
+                "workers": [
+                    {"worker_id": "wrk-blackwell-sff", "label": "RTX PRO 4000", "color_hex": "#22c55e", "slot": 0},
+                    {"worker_id": "wrk-ryzen-395", "label": "Ryzen 395", "color_hex": "#f59e0b", "slot": 1},
+                ],
+                "active_tiles": [{"tile_id": 1, "x": 4, "y": 0, "width": 4, "height": 4,
+                                  "worker_id": "wrk-ryzen-395", "label": "Ryzen 395", "color_hex": "#f59e0b"}],
+                "tiles": new_tiles,
+            })
         if key == "POST /sessions/s1/diff":
             assert body["class"] in {"HOT", "WARM"}
             assert body["epoch"] == 2 and body["rev"] > self.server.rev

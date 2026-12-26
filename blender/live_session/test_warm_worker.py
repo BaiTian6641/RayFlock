@@ -61,6 +61,57 @@ class WarmControl(unittest.TestCase):
                 self.assertEqual((size, magic, version, codec, epoch, rev, width, height),
                                  (len(raw) - 4, b"RFVF", 1, code, 8, 2**40, 72, 56))
 
+    def test_tiled_rfvt_and_overscan(self):
+        # Exercise two sequential work-stealing tiles for the SAME (epoch, rev)
+        # with overscan guard band cropping and 52-byte RFVT binary framing.
+        tile0 = {"tile_id": 0, "total_tiles": 4, "x": 0, "y": 0, "width": 64, "height": 48,
+                 "canvas_w": 128, "canvas_h": 96, "overscan_px": 16, "worker_slot": 2}
+        tile1 = {"tile_id": 1, "total_tiles": 4, "x": 64, "y": 0, "width": 64, "height": 48,
+                 "canvas_w": 128, "canvas_h": 96, "overscan_px": 16, "worker_slot": 2}
+        commands = [
+            {"type": "diff", "diff": {"session_id": "st", "epoch": 1, "rev": 3, "class": "HOT", "tile": tile0}},
+            {"type": "diff", "diff": {"session_id": "st", "epoch": 1, "rev": 3, "class": "HOT", "tile": tile1}},
+            {"type": "shutdown"},
+        ]
+        wire = "".join(json.dumps(cmd) + "\n" for cmd in commands).encode()
+        for codec_id, codec_name in ((4, "PNG_SDR8"), (2, "RGBA8_RAW")):
+            with self.subTest(codec=codec_name), tempfile.TemporaryDirectory() as folder:
+                env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+                env.update(HOME=folder, TMPDIR=folder)
+                spec = {
+                    "session": {"session_id": "st", "engine": "CYCLES", "epoch": 1,
+                                "codec": codec_name, "resolution_x": 128, "resolution_y": 96},
+                    "sandbox_dir": folder, "samples": 1, "device_backend": "CPU", "gpu_uuids": [],
+                }
+                path = Path(folder) / "spec.json"
+                path.write_text(json.dumps(spec))
+                args = [BLENDER, "--background", "--factory-startup", "--disable-autoexec",
+                        "--python-exit-code", "1", "--python", str(WORKER), "--", "--spec", str(path)]
+                proc = subprocess.run(args, env=env, input=wire, capture_output=True, timeout=90)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                events = [json.loads(line) for line in proc.stdout.splitlines() if line.startswith(b"{")]
+                acks = [e for e in events if e["type"] == "ack_rev"]
+                self.assertEqual([a.get("tile_id") for a in acks], [0, 1], events)
+
+                raw = (Path(folder) / "frames.rfvf").read_bytes()
+                pos = 0
+                decoded = []
+                while pos < len(raw):
+                    (flen,) = struct.unpack_from(">I", raw, pos)
+                    frame = raw[pos + 4:pos + 4 + flen]
+                    pos += 4 + flen
+                    hdr = struct.unpack_from(">4sBBBBIQIIHHIHHHHHHBBBB", frame)
+                    decoded.append((hdr, frame[52:]))
+                self.assertEqual(len(decoded), 2)
+                for idx, (hdr, payload) in enumerate(decoded):
+                    magic, ver, cid, _flags, _res, epoch, rev, _sd, _st, w, h, _ms, tid, total, tx, ty, cw, ch, slot, *_ = hdr
+                    self.assertEqual((magic, ver, cid, epoch, rev, w, h, tid, total, tx, ty, cw, ch, slot),
+                                     (b"RFVT", 1, codec_id, 1, 3, 64, 48, idx, 4, idx * 64, 0, 128, 96, 2))
+                    if codec_id == 2:
+                        self.assertEqual(len(payload), 64 * 48 * 4)
+                    else:
+                        self.assertTrue(payload.startswith(b"\x89PNG"))
+
 
 if __name__ == "__main__":
     unittest.main()

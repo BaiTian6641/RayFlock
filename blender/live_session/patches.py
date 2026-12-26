@@ -106,13 +106,37 @@ def world_updates(scene, patch):
             yield env.texture_mapping, "rotation", (*env.texture_mapping.rotation[:2], rotation)
 
 
+def tile_patch(patch):
+    fields(patch, {"tile_id", "total_tiles", "x", "y", "width", "height",
+                   "canvas_w", "canvas_h", "overscan_px", "worker_slot"})
+    canvas_w = integer(patch["canvas_w"], 4, 65535)
+    canvas_h = integer(patch["canvas_h"], 4, 65535)
+    x = integer(patch.get("x", 0), 0, canvas_w - 1)
+    y = integer(patch.get("y", 0), 0, canvas_h - 1)
+    width = integer(patch["width"], 1, canvas_w - x)
+    height = integer(patch["height"], 1, canvas_h - y)
+    return {
+        "tile_id": integer(patch.get("tile_id", 0), 0, 65535),
+        "total_tiles": integer(patch["total_tiles"], 1, 65535),
+        "x": x,
+        "y": y,
+        "width": width,
+        "height": height,
+        "canvas_w": canvas_w,
+        "canvas_h": canvas_h,
+        "overscan_px": integer(patch.get("overscan_px", 0), 0, 256),
+        "worker_slot": integer(patch.get("worker_slot", 0), 0, 255),
+    }
+
+
 def apply_diff(scene, diff, root):
     """Validate and resolve all targets before mutating the scene. No RPC-supplied RNA paths."""
     fields(diff, {"session_id", "epoch", "rev", "class", "camera", "lights", "objects",
                   "shader_inputs", "world", "frame", "samples", "resolution_x", "resolution_y",
-                  "denoise", "manifest_hash"})
+                  "denoise", "manifest_hash", "tile"})
     if diff.get("class", "HOT") not in ("HOT", "WARM"):
         raise ValueError("use resync or restart for structural changes")
+    tile = tile_patch(diff["tile"]) if diff.get("tile") is not None else None
     changes = []
     camera = camera_patch(scene, diff["camera"]) if "camera" in diff else None
     for light in diff.get("lights", []):
@@ -159,3 +183,4 @@ def apply_diff(scene, diff, root):
         compat.set_camera_projection_from_patch(camera, diff["camera"])
     for target, attr, value in changes:
         setattr(target, attr, value)
+    return tile

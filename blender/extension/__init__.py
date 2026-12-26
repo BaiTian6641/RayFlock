@@ -39,31 +39,38 @@ def _unregister_keymaps():
 def register():
     import bpy
     from . import properties, ui
-    from .operators import load_post, load_pre, start_auto_connect
+    from .operators import load_post, load_pre, start_auto_connect, start_shading_watch
 
     for cls in _classes():
         bpy.utils.register_class(cls)
     properties.register_scene_props()
     bpy.types.TOPBAR_MT_render.prepend(ui.draw_render_menu)
     bpy.types.IMAGE_HT_header.append(ui.draw_image_header)
+    bpy.types.VIEW3D_HT_header.append(ui.draw_view3d_header)
     _register_keymaps()
     bpy.app.handlers.load_pre.append(load_pre)
     bpy.app.handlers.load_post.append(load_post)
     if not bpy.app.background:
         start_auto_connect(first_interval=0.4)
+        start_shading_watch()
 
 
 def unregister():
     import bpy
     from . import properties, ui
-    from .operators import load_post, load_pre, runtime, stop_auto_connect
+    from .operators import load_post, load_pre, runtime, stop_auto_connect, stop_shading_watch
 
+    stop_shading_watch()
     stop_auto_connect()
     if load_post in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(load_post)
     if load_pre in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(load_pre)
     _unregister_keymaps()
+    try:
+        bpy.types.VIEW3D_HT_header.remove(ui.draw_view3d_header)
+    except Exception:
+        pass
     try:
         bpy.types.IMAGE_HT_header.remove(ui.draw_image_header)
     except Exception:

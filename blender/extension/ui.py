@@ -81,6 +81,17 @@ def draw_image_header(self, context):
         row.operator("rayflock.open_output", text="", icon="FILE_FOLDER")
 
 
+def draw_view3d_header(self, context):
+    layout = self.layout
+    if runtime.live and runtime.live.view.area == context.area:
+        row = layout.row(align=True)
+        row.label(text="RayFlock " + (runtime.live.status or "Live"), icon="NETWORK_DRIVE")
+        prefs = preferences(context)
+        row.operator("rayflock.toggle_tiles", text="",
+                     icon="MESH_GRID", depress=bool(getattr(prefs, "show_tile_overlay", True)))
+        row.operator("rayflock.stop_live", text="", icon="CANCEL")
+
+
 class RAYFLOCK_PT_view(bpy.types.Panel):
     bl_label = "RayFlock"
     bl_space_type = "VIEW_3D"
@@ -92,10 +103,16 @@ class RAYFLOCK_PT_view(bpy.types.Panel):
         layout = self.layout
         _fleet(layout, context)
         layout.separator()
-        col = layout.column()
+        col = layout.column(align=True)
         col.enabled = not runtime.live
         col.prop(prefs, "live_mode", text="")
+        col.prop(prefs, "tiled_live")
+        col.prop(prefs, "hijack_rendered_viewport")
         layout.prop(prefs, "follow_viewport")
+        layout.prop(prefs, "show_tile_overlay")
+        layout.prop(prefs, "live_preview_samples")
+        if context.scene.render.engine in {"BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"}:
+            layout.prop(prefs, "eevee_tile_overscan")
         if runtime.live:
             row = layout.row(align=True)
             row.operator("rayflock.stop_live", text="Stop Live", icon="PAUSE")

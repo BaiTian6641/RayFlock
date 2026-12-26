@@ -4,6 +4,7 @@ stdin accepts Go's {"type":"diff","diff":SessionDiff}, apply_diff, cancel, resyn
 stdout carries JSON events (stderr when stdout is reserved for length-prefixed RFVF).
 """
 
+from collections import deque
 from datetime import datetime, timezone
 import json
 import os
@@ -115,7 +116,9 @@ class Session:
         if type(self.codec) is not int or self.codec not in frames.CODECS.values():
             raise ValueError("unsupported RFVF codec")
         self.latest = revision({"rev": config.get("latest_rev", 0)}, config.get("epoch", 1))
+        self.seen_tiles = set()
         self.pending = None
+        self.tile_queue = deque()
         self.closing = False
         self.scene = load_snapshot(config)
         self.check_resolution({})
@@ -149,7 +152,9 @@ class Session:
         self.config = config
         self.check_resolution({})
         self.latest = (epoch, 0)
+        self.seen_tiles.clear()
         self.pending = None
+        self.tile_queue.clear()
         self.event("resync_done")
 
     def command(self, cmd):
@@ -164,22 +169,34 @@ class Session:
             key = revision(cmd, self.latest[0]) if "rev" in cmd else self.latest
             if self.pending == key:
                 self.pending = None
+                self.tile_queue.clear()
             self.event("canceled", key)
         elif action in ("diff", "apply_diff"):
             diff = cmd.get("diff", {k: v for k, v in cmd.items() if k not in ("cmd", "type")})
             if not isinstance(diff, dict) or diff.get("session_id", self.session_id) != self.session_id:
                 raise ValueError("invalid session diff")
             key = revision(diff, self.latest[0])
-            if key <= self.latest:
+            raw_tile = diff.get("tile")
+            tile_id = raw_tile.get("tile_id") if isinstance(raw_tile, dict) else None
+            if key < self.latest or (key == self.latest and (tile_id is None or tile_id in self.seen_tiles)):
                 self.event("dropped", key, reason="stale")
                 return
             # Fold absolute values in order so coalescing a lens update with a
             # light update preserves both, while rendering the newest state once.
             self.check_resolution(diff)
-            patches.apply_diff(self.scene, diff, self.root)
-            if self.pending:
-                self.event("dropped", self.pending, reason="superseded")
-            self.pending = self.latest = key
+            tile = patches.apply_diff(self.scene, diff, self.root)
+            if key > self.latest:
+                if self.pending:
+                    self.event("dropped", self.pending, reason="superseded")
+                self.latest = key
+                self.seen_tiles.clear()
+                self.tile_queue.clear()
+            self.pending = key
+            if tile is not None:
+                self.seen_tiles.add(tile["tile_id"])
+                self.tile_queue.append(tile)
+            else:
+                self.tile_queue.clear()
         else:
             raise ValueError(cmd.get("message", "unknown command"))
 
@@ -201,31 +218,44 @@ class Session:
         self.event("ready", state="WARM", codec=self.codec,
                    codec_name=next(name for name, code in frames.CODECS.items() if code == self.codec),
                    resolution_x=render.resolution_x, resolution_y=render.resolution_y)
-        while self.pending or not self.closing:
-            self.drain(queue, block=self.pending is None)
+        while self.pending or self.tile_queue or not self.closing:
+            self.drain(queue, block=self.pending is None and not self.tile_queue)
             if not self.pending:
                 continue
             key = self.pending
+            tile = self.tile_queue.popleft() if self.tile_queue else None
             start = time.perf_counter()
             try:
+                if tile is not None:
+                    crop_box = frames.configure_tile_border(self.scene, tile)
+                else:
+                    self.scene.render.use_border = False
+                    self.scene.render.use_crop_to_border = False
+                    crop_box = None
                 common.render(self.scene)
                 # Blender's blocking render cannot be interrupted from the
                 # reader thread. Discard obsolete results before readback/send.
                 self.drain(queue)
                 if self.pending != key:
                     continue
-                frame, source = frames.encode(self.scene, self.codec, key, folder, start)
+                if tile is not None:
+                    frame, source = frames.encode_tile(self.scene, self.codec, key, tile, crop_box, folder, start)
+                else:
+                    frame, source = frames.encode(self.scene, self.codec, key, folder, start)
                 self.drain(queue)
                 if self.pending != key:
                     continue
             except (ValueError, RuntimeError, OSError, ImportError) as error:
                 self.event("error", key, message=str(error))
-                self.pending = None
+                if not self.tile_queue:
+                    self.pending = None
                 continue
             stream.write(struct.pack(">I", len(frame)) + frame)
             stream.flush()
-            self.event("ack_rev", key, readback=source, frame_bytes=len(frame))
-            self.pending = None
+            extra = {"tile_id": tile["tile_id"]} if tile is not None else {}
+            self.event("ack_rev", key, readback=source, frame_bytes=len(frame), **extra)
+            if not self.tile_queue:
+                self.pending = None
         self.event("closed", state="CLOSED")
 
 

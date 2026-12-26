@@ -604,6 +604,64 @@ class BlenderTests(unittest.TestCase):
                 dl_calls = [p for m, p, _ in peer.log if m == "POST" and p == "/jobs/j1/download"]
                 self.assertGreaterEqual(len(dl_calls), 3)  # 1 still + 2 animation frames
 
+    def test_rendered_shading_takeover_and_tiled_live(self):
+        extension.register()
+        self.addCleanup(extension.unregister)
+        addon = bpy.context.preferences.addons.new()
+        addon.module = extension.__name__
+        self.addCleanup(bpy.context.preferences.addons.remove, addon)
+        state = operators.runtime
+
+        area = next(a for a in bpy.context.screen.areas if a.type == "VIEW_3D")
+        orig_shading = area.spaces.active.shading.type
+        self.addCleanup(setattr, area.spaces.active.shading, "type", orig_shading)
+        self.addCleanup(setattr, self.scene.render, "engine", self.scene.render.engine)
+        self.scene.render.engine = "CYCLES"
+        self.scene.rayflock_use_cluster = True
+
+        with Peer().serve(True, True) as peer:
+            peer.enable_tiled_sessions = True
+            config = peer.discovery.parent / "rayflock/companion.json"
+            config.parent.mkdir()
+            config.write_bytes(peer.discovery.read_bytes())
+            config.chmod(0o600)
+            self.enterContext(patch.dict(os.environ, XDG_CONFIG_HOME=str(config.parents[1]),
+                                         APPDATA=str(config.parents[1])))
+
+            # Switching 3D Viewport to RENDERED is intercepted -> flipped to SOLID + starts Tiled Live.
+            area.spaces.active.shading.type = "RENDERED"
+            self.assertTrue(operators.check_rendered_shading_takeover())
+            self.assertEqual(area.spaces.active.shading.type, "SOLID")
+            self.assertIsNotNone(state.live)
+            self.assertTrue(state.live.hijacked_shading)
+            self.assertTrue(state.live.follow)
+
+            deadline = time.monotonic() + 60
+            while state.live.view.completed_tiles < 2:
+                operators._tick()
+                peer.pump()
+                self.assertFalse(state.error, state.error)
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.005)
+
+            self.assertTrue(state.live.is_tiled)
+            self.assertEqual((state.live.view.canvas_w, state.live.view.canvas_h), (8, 4))
+            # Left half red (wrk-blackwell-sff), right half green (wrk-ryzen-395).
+            self.assertAlmostEqual(float(state.live.view.canvas_buf[0, 0, 0]), 1.0, places=3)
+            self.assertAlmostEqual(float(state.live.view.canvas_buf[0, 6, 1]), 1.0, places=3)
+            self.assertEqual(len(state.live.view.active_tiles), 1)
+            self.assertEqual(state.live.view.active_tiles[0]["color_hex"], "#f59e0b")
+
+            # Switching shading to WIREFRAME exits hijacked Rendered session cleanly.
+            area.spaces.active.shading.type = "WIREFRAME"
+            deadline = time.monotonic() + 5
+            while state.live is not None or state.task is not None:
+                operators._tick()
+                peer.pump()
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.002)
+            self.assertEqual(peer.log[-1][1], "/sessions/s1/stop")
+
 
 if __name__ == "__main__":
     print("Testing Blender", bpy.app.version_string, sys.version)

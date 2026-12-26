@@ -124,16 +124,23 @@ def _submit(client, jobs, reports, is_set, fallback, *, watch=False, scene=None,
 
 
 class LiveSession:
-    def __init__(self, client, scene, area, prefs):
+    def __init__(self, client, scene, area, prefs, *, force_overlay=False, force_follow=False, hijacked_shading=False):
         self.client = client
         self.scene = scene
         self.prefs = prefs
-        self.view = LiveView(area, prefs.live_mode)
+        mode = "POST_VIEW_OVERLAY" if force_overlay else prefs.live_mode
+        self.follow = True if force_follow else bool(prefs.follow_viewport)
+        self.hijacked_shading = hijacked_shading
+        self.tiled_requested = bool(getattr(prefs, "tiled_live", True))
+        self.is_tiled = False
+        self.view = LiveView(area, mode, show_tile_overlay=bool(getattr(prefs, "show_tile_overlay", True)))
         self.capture = None
         self.session_id = ""
         self.status = "Preparing snapshot"
         self.stopping = False
         self.uploading = False
+        self.tile_seq = 0
+        self.refine_at = 0.0
 
     def close_local(self):
         if self.capture:
@@ -147,7 +154,7 @@ class LiveSession:
         # then release the old worker and re-open on the new manifest.
         if self.capture:
             self.capture.close()
-        self.capture = Capture(self.scene, self.view.area, self.prefs.follow_viewport, self.view)
+        self.capture = Capture(self.scene, self.view.area, self.follow, self.view)
         self.capture.start()
         report = preflight.inspect_scene(self.scene, self.view.image)
         engine = preflight.engine(self.scene)
@@ -163,17 +170,31 @@ class LiveSession:
             return
         self.capture.sample(time.monotonic())
         projection = self.capture.projection
-        session = yield from self.client.start_session({
+        req = {
             "name": self.scene.name, "engine": engine, "blender_version": preflight.version_string(),
             "manifest_hash": uploaded["manifest_hash"], "cas_hashes": uploaded["cas_hashes"],
             "resolution_x": projection["resolution_x"], "resolution_y": projection["resolution_y"],
-        })
+        }
+        if self.tiled_requested:
+            req["tiled"] = True
+            req["codec"] = "PNG_SDR8"
+            if engine == "BLENDER_EEVEE":
+                req["overscan_px"] = int(getattr(self.prefs, "eevee_tile_overscan", 32))
+        session = yield from self.client.start_session(req)
         self.session_id = session["session_id"]
+        self.is_tiled = bool(session.get("tile_grid"))
         self.capture.epoch = session.get("epoch") or 1
         self.capture.rev = session.get("latest_rev", 0)
         self.fence = FrameFence(self.capture.epoch, self.capture.rev)
         self.seq = 0
-        self.status = "Waiting for first frame"
+        self.tile_seq = 0
+        self.refine_at = 0.0
+        if self.is_tiled:
+            grid = session["tile_grid"]
+            self.view.workers = grid.get("workers") or []
+            self.status = f"Tiled Live · {len(self.view.workers)} node(s)"
+        else:
+            self.status = "Waiting for first frame"
         _redraw()
 
     def run(self):
@@ -183,14 +204,23 @@ class LiveSession:
         if not self.stopping:
             self.view.open()
         first = True
-        next_poll = 0
+        next_poll = 0.0
         while not self.stopping:
             if (bpy.context.scene != self.scene or self.view.area not in list(bpy.context.screen.areas)
                     or self.view.area.type != "VIEW_3D"):
                 break
+            if self.hijacked_shading:
+                shading = self.view.area.spaces.active.shading.type
+                if shading in {"WIREFRAME", "MATERIAL"}:
+                    break
+                if shading == "RENDERED":
+                    self.view.area.spaces.active.shading.type = "SOLID"
+            self.view.show_tile_overlay = bool(getattr(self.prefs, "show_tile_overlay", True))
             self.view.check_overlay()
             now = time.monotonic()
-            if self.capture.follow != self.prefs.follow_viewport:
+            want_follow = True if self.hijacked_shading else bool(self.prefs.follow_viewport)
+            if self.capture.follow != want_follow:
+                self.follow = want_follow
                 self.capture.force_resync()
             self.capture.sample(now)
             diff = self.capture.flush(self.session_id, now, immediate=first)
@@ -201,25 +231,55 @@ class LiveSession:
                 yield from self._snapshot()
                 first = True
                 continue
+            target_samples = max(1, int(getattr(self.prefs, "live_preview_samples", 16)))
             if diff:
+                if self.is_tiled:
+                    draft = min(4, target_samples)
+                    diff["samples"] = draft
+                    self.refine_at = (now + 0.35) if target_samples > draft else 0.0
                 self.fence.advance(diff["epoch"], diff["rev"])
                 yield from self.client.push_diff(diff)
+            elif self.is_tiled and self.refine_at and now >= self.refine_at:
+                self.refine_at = 0.0
+                self.capture.rev += 1
+                refine_diff = {
+                    "session_id": self.session_id,
+                    "epoch": self.capture.epoch,
+                    "rev": self.capture.rev,
+                    "class": "HOT",
+                    "samples": target_samples,
+                }
+                self.fence.advance(refine_diff["epoch"], refine_diff["rev"])
+                yield from self.client.push_diff(refine_diff)
+
             if now >= next_poll:
-                next_poll = now + 0.08
-                # Binary mode reads the same latest slot with header and bytes
-                # atomically paired, even when its on-disk path is replaced.
+                next_poll = now + (0.06 if self.is_tiled else 0.08)
                 try:
-                    frame = yield from self.client.frame(self.session_id, self.seq)
+                    if self.is_tiled:
+                        batch = yield from self.client.tiles(self.session_id, self.tile_seq)
+                        if batch is not None:
+                            new_seq = int(batch.get("latest_seq") or 0)
+                            if new_seq > self.tile_seq:
+                                self.tile_seq = new_seq
+                            self.view.apply_tile_batch(batch)
+                            done = int(batch.get("completed_tiles") or 0)
+                            tot = int(batch.get("total_tiles") or 0)
+                            n_workers = len(batch.get("workers") or self.view.workers)
+                            rev = int(batch.get("rev") or self.capture.rev)
+                            self.status = f"Rev {rev} · {done}/{tot} tiles · {n_workers} node(s)"
+                            _redraw()
+                    else:
+                        frame = yield from self.client.frame(self.session_id, self.seq)
+                        if frame is not None and frame.seq > self.seq:
+                            self.seq = frame.seq
+                            if self.fence.accept(frame):
+                                self.view.display(frame)
+                                self.status = (f"Revision {frame.rev} · {frame.samples_done}/"
+                                               f"{frame.samples_target} samples · {frame.elapsed_ms} ms")
+                                _redraw()
                 except TimeoutError:
                     yield
                     continue
-                if frame is not None and frame.seq > self.seq:
-                    self.seq = frame.seq
-                    if self.fence.accept(frame):
-                        self.view.display(frame)
-                        self.status = (f"Revision {frame.rev} · {frame.samples_done}/"
-                                       f"{frame.samples_target} samples · {frame.elapsed_ms} ms")
-                        _redraw()
             yield
 
 
@@ -332,6 +392,56 @@ def stop_auto_connect():
     if runtime.auto_task:
         runtime.auto_task.close()
         runtime.auto_task = None
+
+
+def check_rendered_shading_takeover():
+    """Intercept 3D Viewport Rendered shading mode and route it to RayFlock Tiled Live."""
+    if runtime.live or runtime.task:
+        return False
+    scene = getattr(bpy.context, "scene", None)
+    if scene is None or not getattr(scene, "rayflock_use_cluster", False):
+        return False
+    try:
+        prefs = preferences(bpy.context)
+    except Exception:
+        return False
+    if not getattr(prefs, "hijack_rendered_viewport", True):
+        return False
+    wm = getattr(bpy.context, "window_manager", None)
+    if not wm:
+        return False
+    for window in wm.windows:
+        for area in window.screen.areas:
+            if area.type == "VIEW_3D" and area.spaces.active.shading.type == "RENDERED":
+                try:
+                    client = _client(bpy.context)
+                except Exception as error:
+                    runtime.error = f"RayFlock Companion offline: {error}"
+                    return False
+                # Flip local shading to SOLID immediately to avoid local GPU burn.
+                area.spaces.active.shading.type = "SOLID"
+                live = LiveSession(
+                    client, scene, area, prefs,
+                    force_overlay=True, force_follow=True, hijacked_shading=True,
+                )
+                runtime.schedule(live.run(), "", live)
+                return True
+    return False
+
+
+def _shading_watch_tick():
+    check_rendered_shading_takeover()
+    return 0.1
+
+
+def start_shading_watch():
+    if not bpy.app.timers.is_registered(_shading_watch_tick):
+        bpy.app.timers.register(_shading_watch_tick, first_interval=0.2, persistent=True)
+
+
+def stop_shading_watch():
+    if bpy.app.timers.is_registered(_shading_watch_tick):
+        bpy.app.timers.unregister(_shading_watch_tick)
 
 
 def _tick():
@@ -586,6 +696,20 @@ class RAYFLOCK_OT_force_resync(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class RAYFLOCK_OT_toggle_tiles(bpy.types.Operator):
+    bl_idname = "rayflock.toggle_tiles"
+    bl_label = "Toggle Cinebench Tile Overlay"
+    bl_description = "Show or hide color-coded worker tile brackets in the 3D Viewport"
+
+    def execute(self, context):
+        prefs = preferences(context)
+        prefs.show_tile_overlay = not prefs.show_tile_overlay
+        if runtime.live:
+            runtime.live.view.show_tile_overlay = prefs.show_tile_overlay
+        _redraw()
+        return {"FINISHED"}
+
+
 class RAYFLOCK_OT_monitor(bpy.types.Operator):
     bl_idname = "rayflock.monitor"
     bl_label = "Open Web Monitor"
@@ -606,4 +730,4 @@ CLASSES = (RAYFLOCK_OT_connect, RAYFLOCK_OT_preflight, RAYFLOCK_OT_submit,
            RAYFLOCK_OT_render_image, RAYFLOCK_OT_render_animation,
            RAYFLOCK_OT_cancel_render, RAYFLOCK_OT_open_output,
            RAYFLOCK_OT_start_live, RAYFLOCK_OT_stop_live,
-           RAYFLOCK_OT_force_resync, RAYFLOCK_OT_monitor)
+           RAYFLOCK_OT_force_resync, RAYFLOCK_OT_toggle_tiles, RAYFLOCK_OT_monitor)

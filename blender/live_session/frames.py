@@ -11,6 +11,7 @@ from adapters import compat
 from runtime import common
 
 HEADER = struct.Struct(">4sBBBBIQIIHHI")
+TILE_HEADER = struct.Struct(">4sBBBBIQIIHHIHHHHHHBBBB")
 CODECS = {"WEBP_SDR8": 1, "RGBA8_RAW": 2, "RGBA16F_ZSTD": 3, "PNG_SDR8": 4}
 MAX_PAYLOAD = 64 * 1024 * 1024
 
@@ -100,6 +101,174 @@ def readback(scene, codec, folder):
     else:
         data = zstd(pixels.astype("<f2").tobytes())
     return data, "viewer" if viewer else "save_render"
+
+
+def configure_tile_border(scene, tile):
+    """Configure Blender's render border (with optional EEVEE overscan guard band).
+
+    tile['x'], tile['y'] use top-left pixel coordinates; Blender's border_min_y
+    is bottom-up. Returns (crop_x, crop_y, tile_w, tile_h) in top-down space.
+    """
+    r = scene.render
+    W, H = tile["canvas_w"], tile["canvas_h"]
+    x, y, w, h = tile["x"], tile["y"], tile["width"], tile["height"]
+    ov = tile.get("overscan_px", 0)
+    ox0 = max(0, x - ov)
+    ox1 = min(W, x + w + ov)
+    oy0 = max(0, y - ov)
+    oy1 = min(H, y + h + ov)
+
+    r.resolution_x = W
+    r.resolution_y = H
+    r.resolution_percentage = 100
+    r.use_border = True
+    r.use_crop_to_border = True
+    r.border_min_x = ox0 / W
+    r.border_max_x = ox1 / W
+    r.border_min_y = (H - oy1) / H
+    r.border_max_y = (H - oy0) / H
+    # Disable per-tile compositor passes on EEVEE so full-frame effects (e.g. Glare) never create seams.
+    if r.engine != "CYCLES":
+        r.use_compositing = False
+    return x - ox0, y - oy0, w, h
+
+
+def _crop_pixels(pixels, crop_x, crop_y, target_w, target_h):
+    """Crop overscan guard band cleanly from a top-down (H, W, C) array."""
+    rh, rw = pixels.shape[:2]
+    cx = min(max(0, crop_x), max(0, rw - target_w))
+    cy = min(max(0, crop_y), max(0, rh - target_h))
+    cropped = pixels[cy:cy + target_h, cx:cx + target_w]
+    if cropped.shape[0] == target_h and cropped.shape[1] == target_w:
+        return np.ascontiguousarray(cropped)
+    # Handle ±1px border-fraction rounding by edge-padding cleanly.
+    out = np.zeros((target_h, target_w, pixels.shape[2]), dtype=pixels.dtype)
+    ch = min(target_h, cropped.shape[0])
+    cw = min(target_w, cropped.shape[1])
+    out[:ch, :cw] = cropped[:ch, :cw]
+    if cw < target_w and cw > 0:
+        out[:ch, cw:] = out[:ch, cw - 1:cw]
+    if ch < target_h and ch > 0:
+        out[ch:, :] = out[ch - 1:ch, :]
+    return out
+
+
+def _readback_tile(scene, codec, crop_box, folder):
+    crop_x, crop_y, target_w, target_h = crop_box
+    r = scene.render
+    settings = r.image_settings
+    image = bpy.data.images["Render Result"]
+
+    # Fast path: zero overscan + encoded SDR output -> save_render directly.
+    if crop_x == 0 and crop_y == 0 and codec in (1, 4):
+        fmt = "WEBP" if codec == 1 else "PNG"
+        compat.set_image_format(settings, fmt, 8, quality=82)
+        settings.color_mode = "RGBA"
+        path = folder / ("tile." + fmt.lower())
+        image.save_render(str(path), scene=scene)
+        # Verify exact dimensions when using OIIO (handles ±1px border rounding).
+        try:
+            import OpenImageIO as oiio
+            inp = oiio.ImageInput.open(str(path))
+            if inp:
+                spec = inp.spec()
+                exact = (spec.width == target_w and spec.height == target_h)
+                if exact:
+                    inp.close()
+                    return path.read_bytes(), "save_render_tile"
+                raw = inp.read_image(oiio.UINT8)
+                inp.close()
+                if raw is not None:
+                    cropped = _crop_pixels(raw, 0, 0, target_w, target_h)
+                    return _encode_oiio_u8(cropped, codec, folder), "oiio_tile_crop"
+        except ImportError:
+            return path.read_bytes(), "save_render_tile"
+
+    import OpenImageIO as oiio
+
+    if codec in (1, 4, 2):
+        compat.set_image_format(settings, "PNG", 8)
+        settings.color_mode = "RGBA"
+        path = folder / "tile_raw.png"
+        image.save_render(str(path), scene=scene)
+        inp = oiio.ImageInput.open(str(path))
+        if not inp:
+            raise OSError(oiio.geterror())
+        try:
+            pixels = inp.read_image(oiio.UINT8)
+        finally:
+            inp.close()
+        if pixels is None:
+            raise RuntimeError("failed to read rendered tile PNG")
+        if pixels.shape[2] == 3:
+            alpha = np.full(pixels.shape[:2] + (1,), 255, dtype=np.uint8)
+            pixels = np.concatenate([pixels, alpha], axis=2)
+        cropped = _crop_pixels(pixels, crop_x, crop_y, target_w, target_h)
+        if codec == 2:
+            return cropped.tobytes(), "oiio_tile_raw"
+        return _encode_oiio_u8(cropped, codec, folder), "oiio_tile_crop"
+
+    # RGBA16F_ZSTD linear tile
+    compat.set_image_format(settings, "OPEN_EXR", 16, "NONE")
+    settings.color_mode = "RGBA"
+    path = folder / "tile_linear.exr"
+    image.save_render(str(path), scene=scene)
+    inp = oiio.ImageInput.open(str(path))
+    if not inp:
+        raise OSError(oiio.geterror())
+    try:
+        pixels = inp.read_image(oiio.FLOAT)
+    finally:
+        inp.close()
+    cropped = _crop_pixels(pixels, crop_x, crop_y, target_w, target_h)
+    return zstd(cropped.astype("<f2").tobytes()), "oiio_tile_exr"
+
+
+def _encode_oiio_u8(pixels, codec, folder):
+    import OpenImageIO as oiio
+
+    h, w, ch = pixels.shape
+    ext = "webp" if codec == 1 else "png"
+    out_path = folder / f"tile_out.{ext}"
+    spec = oiio.ImageSpec(w, h, ch, oiio.UINT8)
+    if codec == 1:
+        spec.attribute("Compression", "webp:82")
+    out = oiio.ImageOutput.create(str(out_path))
+    if not out:
+        raise OSError(oiio.geterror())
+    try:
+        if not out.open(str(out_path), spec):
+            raise OSError(out.geterror())
+        if not out.write_image(pixels):
+            raise OSError(out.geterror())
+    finally:
+        out.close()
+    return out_path.read_bytes()
+
+
+def encode_tile(scene, codec, revision, tile, crop_box, folder, start):
+    """Encode a rendered tile as a 52-byte RFVT binary frame."""
+    r = scene.render
+    cycles = r.engine == "CYCLES"
+    samples = scene.cycles.samples if cycles else scene.eevee.taa_render_samples
+    payload, source = _readback_tile(scene, codec, crop_box, folder)
+    if not payload or len(payload) > MAX_PAYLOAD:
+        raise ValueError("invalid RFVT payload size")
+    flags = 1 | 4  # final, RGBA
+    if cycles and scene.cycles.use_denoising:
+        flags |= 2
+    if codec in (1, 4):
+        flags |= 8  # display-referred
+    header = TILE_HEADER.pack(
+        b"RFVT", 1, codec, flags, 0,
+        *revision, samples, samples,
+        tile["width"], tile["height"], common.elapsed_ms(start),
+        tile["tile_id"], tile["total_tiles"],
+        tile["x"], tile["y"],
+        tile["canvas_w"], tile["canvas_h"],
+        tile.get("worker_slot", 0), 0, 0, 0,
+    )
+    return header + payload, source
 
 
 def encode(scene, codec, revision, folder, start):

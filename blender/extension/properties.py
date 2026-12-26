@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import bpy
-from bpy.props import BoolProperty, EnumProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
 
 
 def preferences(context):
@@ -37,13 +37,33 @@ class RayFlockPreferences(bpy.types.AddonPreferences):
     )
     live_mode: EnumProperty(
         name="Live View",
-        items=[("IMAGE_EDITOR", "Image Editor", "Dock a color-managed preview"),
-               ("POST_VIEW_OVERLAY", "Viewport Overlay", "Show the remote frame under 3D gizmos")],
-        default="IMAGE_EDITOR",
+        items=[("POST_VIEW_OVERLAY", "Viewport Overlay", "Render directly inside the active 3D Viewport"),
+               ("IMAGE_EDITOR", "Image Editor", "Dock a separate color-managed preview")],
+        default="POST_VIEW_OVERLAY",
     )
     follow_viewport: BoolProperty(
         name="Follow Viewport", default=False,
         description="Track the 3D view instead of the scene camera",
+    )
+    hijack_rendered_viewport: BoolProperty(
+        name="Take Over Rendered Shading", default=True,
+        description="Automatically route 3D Viewport Rendered shading mode to RayFlock tiled cluster rendering",
+    )
+    tiled_live: BoolProperty(
+        name="Multi-Node Tiled Live", default=True,
+        description="Distribute live viewport tiles dynamically across all ready cluster nodes",
+    )
+    show_tile_overlay: BoolProperty(
+        name="Cinebench Tile Overlay", default=True,
+        description="Draw color-coded worker brackets and node labels over active tiles in the 3D Viewport",
+    )
+    live_preview_samples: IntProperty(
+        name="Live Preview Samples", default=16, min=1, max=256,
+        description="Target samples when the 3D Viewport settles after camera movement",
+    )
+    eevee_tile_overscan: IntProperty(
+        name="EEVEE Tile Overscan (px)", default=32, min=0, max=128,
+        description="Guard-band pixels around EEVEE tiles to eliminate screen-space raytracing seams",
     )
     auto_connect: BoolProperty(
         name="Auto-Connect on Startup", default=True,
@@ -63,6 +83,11 @@ class RayFlockPreferences(bpy.types.AddonPreferences):
         layout.prop(self, "fidelity_tier")
         layout.prop(self, "live_mode")
         layout.prop(self, "follow_viewport")
+        layout.prop(self, "hijack_rendered_viewport")
+        layout.prop(self, "tiled_live")
+        layout.prop(self, "show_tile_overlay")
+        layout.prop(self, "live_preview_samples")
+        layout.prop(self, "eevee_tile_overscan")
         layout.prop(self, "auto_connect")
         layout.prop(self, "auto_open_render_view")
         layout.operator("rayflock.connect")

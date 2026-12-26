@@ -241,6 +241,10 @@ class CompanionClient:
         path = _session_path(session_id) + "/frame?" + urlencode(query)
         return self._request("GET", path, raw=raw, timeout=POLL_TIMEOUT)
 
+    def tiles(self, session_id, since_seq=0):
+        path = _session_path(session_id) + "/tiles?" + urlencode({"since_seq": since_seq})
+        return self._request("GET", path, timeout=POLL_TIMEOUT)
+
     def stop_session(self, session_id, *, delete=False):
         path = _session_path(session_id)
         if delete:

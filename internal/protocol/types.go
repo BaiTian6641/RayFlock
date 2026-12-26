@@ -546,23 +546,23 @@ type TaskFailure struct {
 
 // Warm Live Session types.
 type TileRegion struct {
-	TileID     int `json:"tile_id,omitempty"`
-	TotalTiles int `json:"total_tiles,omitempty"`
-	X          int `json:"x,omitempty"`
-	Y          int `json:"y,omitempty"`
-	Width      int `json:"width,omitempty"`
-	Height     int `json:"height,omitempty"`
-	CanvasW    int `json:"canvas_w,omitempty"`
-	CanvasH    int `json:"canvas_h,omitempty"`
+	TileID     int `json:"tile_id"`
+	TotalTiles int `json:"total_tiles"`
+	X          int `json:"x"`
+	Y          int `json:"y"`
+	Width      int `json:"width"`
+	Height     int `json:"height"`
+	CanvasW    int `json:"canvas_w"`
+	CanvasH    int `json:"canvas_h"`
 	OverscanPx int `json:"overscan_px,omitempty"`
-	WorkerSlot int `json:"worker_slot,omitempty"`
+	WorkerSlot int `json:"worker_slot"`
 }
 
 type SessionWorkerInfo struct {
 	WorkerID string `json:"worker_id,omitempty"`
 	Label    string `json:"label,omitempty"`
 	ColorHex string `json:"color_hex,omitempty"`
-	Slot     int    `json:"slot,omitempty"`
+	Slot     int    `json:"slot"`
 }
 
 type TileGridSpec struct {
