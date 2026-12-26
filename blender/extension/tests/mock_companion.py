@@ -60,7 +60,63 @@ class Handler(BaseHTTPRequestHandler):
                                     "manifest_hash": DIGEST, "cas_hashes": [DIGEST]})
         if key == "POST /jobs/submit":
             assert body["manifest_hash"] == DIGEST
+            self.server.job_mode = body.get("mode", "STILL_CLUSTER_CYCLES")
+            self.server.job_polls = 0
+            self.server.job_canceled = False
             return self.reply(201, {"job_id": "j1"})
+        if key == "GET /jobs/j1":
+            self.server.job_polls += 1
+            mode = getattr(self.server, "job_mode", "STILL_CLUSTER_CYCLES")
+            if getattr(self.server, "job_canceled", False):
+                return self.reply(200, {"job": {"job_id": "j1", "state": "CANCELED"}, "tasks": [], "artifacts": []})
+            if mode == "ANIMATION_POOL":
+                if self.server.job_polls == 1:
+                    return self.reply(200, {
+                        "job": {"job_id": "j1", "state": "RUNNING", "progress_pct": 50.0,
+                                "completed_frames": 1, "total_frames": 2,
+                                "completed_samples": 16, "total_samples": 32},
+                        "tasks": [{"assigned_worker_id": "wrk-ryzen-395", "state": "RUNNING"}],
+                        "artifacts": [{"artifact_id": "art-f1", "kind": "FRAME_OUTPUT",
+                                       "name": "frame-1.png", "frame_num": 1}],
+                    })
+                return self.reply(200, {
+                    "job": {"job_id": "j1", "state": "COMPLETED", "progress_pct": 100.0,
+                            "completed_frames": 2, "total_frames": 2,
+                            "completed_samples": 32, "total_samples": 32,
+                            "final_artifact_id": "art-f2"},
+                    "tasks": [],
+                    "artifacts": [
+                        {"artifact_id": "art-f1", "kind": "FRAME_OUTPUT", "name": "frame-1.png", "frame_num": 1},
+                        {"artifact_id": "art-f2", "kind": "FRAME_OUTPUT", "name": "frame-2.png", "frame_num": 2},
+                    ],
+                })
+            if self.server.job_polls == 1:
+                return self.reply(200, {
+                    "job": {"job_id": "j1", "state": "RUNNING", "progress_pct": 50.0,
+                            "completed_frames": 0, "total_frames": 1,
+                            "completed_samples": 64, "total_samples": 128},
+                    "tasks": [{"assigned_worker_id": "wrk-blackwell-sff", "state": "RUNNING"}],
+                    "artifacts": [],
+                })
+            return self.reply(200, {
+                "job": {"job_id": "j1", "state": "COMPLETED", "progress_pct": 100.0,
+                        "completed_frames": 1, "total_frames": 1,
+                        "completed_samples": 128, "total_samples": 128,
+                        "final_artifact_id": "art-final"},
+                "tasks": [],
+                "artifacts": [{"artifact_id": "art-final", "kind": "FINAL_OUTPUT",
+                               "name": "frame-1.png", "frame_num": 1}],
+            })
+        if key == "POST /jobs/j1/cancel":
+            self.server.job_canceled = True
+            return self.reply(200, {"job_id": "j1", "state": "CANCELED"})
+        if key == "POST /jobs/j1/download":
+            dest = Path(body["dest_path"])
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            data = getattr(self.server, "sample_png_bytes", b"\x89PNG\r\n\x1a\n")
+            dest.write_bytes(data)
+            return self.reply(200, {"ok": True, "job_id": "j1", "artifact_name": body.get("artifact_name", "final"),
+                                    "dest_path": str(dest), "content_type": "image/png", "bytes": len(data)})
         if key == "GET /jobs?limit=3":
             return self.reply(200, [{"job_id": "j1"}])
         if key == "POST /sessions/start":

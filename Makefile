@@ -5,7 +5,7 @@ VERSION ?= v0.1.0-rc1
 LDFLAGS := -s -w -X github.com/BaiTian6641/RayFlock/cmd/rayflock/version.Version=$(VERSION)
 BLENDER ?= /Applications/Blender.app/Contents/MacOS/Blender
 
-.PHONY: all build test test-race test-pure lint vuln web check-web web-qa extension runtime release clean license-check ci-blender blender-integration blender-smoke qualify
+.PHONY: all build test test-race test-pure lint vuln web check-web web-qa extension runtime desktop-macos desktop-windows release clean license-check ci-blender blender-integration blender-smoke qualify
 
 all: build
 
@@ -47,6 +47,14 @@ web-qa:
 
 runtime:
 	python3 deploy/package_runtime.py
+
+desktop-macos:
+	./desktop/macos/build_macos_apps.sh
+
+desktop-windows:
+	mkdir -p dist
+	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags "-H=windowsgui -s -w" -o dist/RayFlock-Controller-win64.exe ./cmd/rayflock-controller-win
+	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags "-H=windowsgui -s -w" -o dist/RayFlock-Worker-win64.exe ./cmd/rayflock-worker-win
 
 # GitHub's Linux runners cache only the archive. Check it against the official
 # release checksums on each use, including restores in the publishing job.

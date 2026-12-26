@@ -108,6 +108,12 @@ def _session_path(session_id):
     return "/sessions/" + quote(session_id, safe="")
 
 
+def _job_path(job_id):
+    if not job_id or job_id in (".", "..") or "/" in job_id or "\\" in job_id:
+        raise ValueError("Missing or invalid job ID")
+    return "/jobs/" + quote(job_id, safe="")
+
+
 def _discover():
     """Read a per-user Companion endpoint without following a substituted symlink."""
     roots = [os.environ.get("XDG_CONFIG_HOME"), Path.home() / ".config"]
@@ -207,6 +213,17 @@ class CompanionClient:
     def jobs(self, **filters):
         query = "?" + urlencode(filters, doseq=True) if filters else ""
         return self._request("GET", "/jobs" + query)
+
+    def job_detail(self, job_id):
+        return self._request("GET", _job_path(job_id), timeout=10)
+
+    def cancel_job(self, job_id):
+        return self._request("POST", _job_path(job_id) + "/cancel", timeout=10)
+
+    def download_artifact(self, job_id, dest_path, artifact_name="final"):
+        return self._request("POST", _job_path(job_id) + "/download",
+                             {"artifact_name": artifact_name, "dest_path": str(dest_path)},
+                             timeout=120)
 
     def start_session(self, request):
         return self._request("POST", "/sessions/start", request, timeout=85)

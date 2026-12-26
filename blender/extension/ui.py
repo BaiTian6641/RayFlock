@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+from pathlib import Path
 import textwrap
 
 import bpy
@@ -23,20 +24,61 @@ def _fleet(layout, context):
                  icon="FILE_REFRESH" if runtime.fleet else "LINKED")
     row.operator("rayflock.monitor", text="Web Monitor", icon="URL")
     _message(layout, context, runtime.fleet)
-    _message(layout, context, runtime.message)
+    if runtime.tracker:
+        box = layout.box()
+        _message(box, context, runtime.tracker.status_line)
+        box.operator("rayflock.cancel_render", text="Cancel Render", icon="CANCEL")
+    else:
+        _message(layout, context, runtime.message)
+    if runtime.last_output_path and not runtime.tracker:
+        row = layout.row(align=True)
+        row.label(text=Path(runtime.last_output_path).name, icon="IMAGE_DATA")
+        row.operator("rayflock.open_output", text="", icon="FILE_FOLDER")
     _message(layout, context, runtime.error, True)
 
 
-def _jobs(layout, prefs):
+def _jobs(layout, context, prefs):
+    if hasattr(context.scene, "rayflock_use_cluster"):
+        layout.prop(context.scene, "rayflock_use_cluster", toggle=True, icon="NETWORK_DRIVE")
     layout.prop(prefs, "fidelity_tier")
     grid = layout.grid_flow(columns=2, even_columns=True, align=True)
-    for mode, title, icon in (
-        ("STILL_SINGLE", "Still", "RENDER_STILL"),
-        ("STILL_CLUSTER_CYCLES", "Cluster Cycles", "NETWORK_DRIVE"),
-        ("ANIMATION_POOL", "Animation", "RENDER_ANIMATION"),
-        ("RENDER_SET", "Render Set", "RENDERLAYERS"),
+    for mode, title, icon, watch in (
+        ("STILL_SINGLE", "Still", "RENDER_STILL", True),
+        ("STILL_CLUSTER_CYCLES", "Cluster Cycles", "NETWORK_DRIVE", True),
+        ("ANIMATION_POOL", "Animation", "RENDER_ANIMATION", True),
+        ("RENDER_SET", "Render Set", "RENDERLAYERS", False),
     ):
-        grid.operator("rayflock.submit", text=title, icon=icon).mode = mode
+        op = grid.operator("rayflock.submit", text=title, icon=icon)
+        op.mode = mode
+        op.watch = watch
+
+
+def draw_render_menu(self, context):
+    layout = self.layout
+    if hasattr(context.scene, "rayflock_use_cluster"):
+        badge = f" ({runtime.ready_workers}/{runtime.total_workers} ready)" if runtime.connected else ""
+        layout.prop(context.scene, "rayflock_use_cluster",
+                    text="Use RayFlock Cluster" + badge, icon="NETWORK_DRIVE")
+        if context.scene.rayflock_use_cluster:
+            op = layout.operator("rayflock.render_image", text="Render Image (RayFlock)", icon="RENDER_STILL")
+            op.force_cluster = True
+            op = layout.operator("rayflock.render_animation", text="Render Animation (RayFlock)", icon="RENDER_ANIMATION")
+            op.force_cluster = True
+            if runtime.tracker:
+                layout.operator("rayflock.cancel_render", text="Cancel RayFlock Render", icon="CANCEL")
+        layout.separator()
+
+
+def draw_image_header(self, context):
+    layout = self.layout
+    if runtime.tracker:
+        row = layout.row(align=True)
+        row.label(text=runtime.tracker.status_line, icon="NETWORK_DRIVE")
+        row.operator("rayflock.cancel_render", text="Cancel", icon="CANCEL")
+    elif runtime.last_output_path:
+        row = layout.row(align=True)
+        row.label(text="RayFlock: " + Path(runtime.last_output_path).name, icon="CHECKMARK")
+        row.operator("rayflock.open_output", text="", icon="FILE_FOLDER")
 
 
 class RAYFLOCK_PT_view(bpy.types.Panel):
@@ -64,7 +106,7 @@ class RAYFLOCK_PT_view(bpy.types.Panel):
         else:
             layout.operator("rayflock.start_live", icon="PLAY")
         layout.separator()
-        _jobs(layout, prefs)
+        _jobs(layout, context, prefs)
 
 
 class RAYFLOCK_PT_render(bpy.types.Panel):
@@ -76,5 +118,5 @@ class RAYFLOCK_PT_render(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         _fleet(layout, context)
-        _jobs(layout, preferences(context))
+        _jobs(layout, context, preferences(context))
         layout.operator("rayflock.preflight", icon="CHECKMARK")

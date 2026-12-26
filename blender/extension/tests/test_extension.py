@@ -518,6 +518,92 @@ class BlenderTests(unittest.TestCase):
                 self.assertGreater(self.view.image.pixels[0], 0.1)
                 self.assertEqual(self.view.image.use_view_as_render, fmt == "OPEN_EXR")
 
+    def test_auto_connect_and_native_render_return(self):
+        extension.register()
+        self.addCleanup(extension.unregister)
+        addon = bpy.context.preferences.addons.new()
+        addon.module = extension.__name__
+        self.addCleanup(bpy.context.preferences.addons.remove, addon)
+        state = operators.runtime
+
+        # Prepare a real 4x4 PNG payload for mock Companion downloads.
+        sample = bpy.data.images.new("SamplePNG", 4, 4, alpha=True)
+        self.addCleanup(bpy.data.images.remove, sample)
+        sample.pixels[:] = [0.2, 0.8, 0.4, 1.0] * 16
+        with tempfile.TemporaryDirectory() as folder:
+            sample_path = Path(folder) / "sample.png"
+            sample.save_render(str(sample_path), scene=self.scene)
+            sample_bytes = sample_path.read_bytes()
+
+            with Peer().serve(True, True) as peer:
+                peer.sample_png_bytes = sample_bytes
+                config = peer.discovery.parent / "rayflock/companion.json"
+                config.parent.mkdir()
+                config.write_bytes(peer.discovery.read_bytes())
+                config.chmod(0o600)
+                self.enterContext(patch.dict(os.environ, XDG_CONFIG_HOME=str(config.parents[1]),
+                                             APPDATA=str(config.parents[1])))
+
+                # 1. Auto-connect discovers Companion without manual button press.
+                deadline = time.monotonic() + 3
+                while not state.connected:
+                    operators._auto_connect_tick()
+                    peer.pump()
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.002)
+                self.assertEqual((state.ready_workers, state.total_workers), (1, 1))
+                self.assertIn("1 of 1 ready", state.fleet)
+
+                # 2. Local fallback when scene.rayflock_use_cluster is disabled.
+                self.scene.rayflock_use_cluster = False
+                with patch.object(operators, "_invoke_native_render", return_value={"FINISHED"}) as native_render:
+                    self.assertEqual(bpy.ops.rayflock.render_image(), {"FINISHED"})
+                    native_render.assert_called_once_with(animation=False)
+                self.scene.rayflock_use_cluster = True
+
+                # 3. F12 Still render submits, tracks progress, downloads to scene filepath, and loads into Blender.
+                self.addCleanup(setattr, self.scene.render, "engine", self.scene.render.engine)
+                self.addCleanup(setattr, self.scene.render, "filepath", self.scene.render.filepath)
+                self.scene.render.engine = "CYCLES"
+                self.scene.render.image_settings.file_format = "PNG"
+                out_prefix = str(Path(folder) / "still_out" / "shot_")
+                self.scene.render.filepath = out_prefix
+                self.scene.frame_set(1)
+                self.assertEqual(bpy.ops.rayflock.render_image(), {"FINISHED"})
+                deadline = time.monotonic() + 60
+                while state.task is not None:
+                    operators._tick()
+                    peer.pump()
+                    self.assertFalse(state.error, state.error)
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.005)
+                expected_still = Path(bpy.path.abspath(self.scene.render.frame_path(frame=1)))
+                self.assertTrue(expected_still.is_file(), f"missing returned still {expected_still}")
+                self.assertEqual(state.last_output_path, str(expected_still))
+                img = bpy.data.images.get("RayFlock Render")
+                self.assertIsNotNone(img)
+                self.assertEqual(tuple(img.size), (4, 4))
+
+                # 4. Ctrl+F12 Animation render streams BOTH frames back to scene.render.frame_path.
+                self.addCleanup(setattr, self.scene, "frame_start", self.scene.frame_start)
+                self.addCleanup(setattr, self.scene, "frame_end", self.scene.frame_end)
+                self.scene.frame_start = 1
+                self.scene.frame_end = 2
+                self.scene.render.filepath = str(Path(folder) / "anim_out" / "frame_")
+                self.assertEqual(bpy.ops.rayflock.render_animation(), {"FINISHED"})
+                deadline = time.monotonic() + 60
+                while state.task is not None:
+                    operators._tick()
+                    peer.pump()
+                    self.assertFalse(state.error, state.error)
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.005)
+                for fnum in (1, 2):
+                    fp = Path(bpy.path.abspath(self.scene.render.frame_path(frame=fnum)))
+                    self.assertTrue(fp.is_file(), f"missing returned animation frame {fnum}: {fp}")
+                dl_calls = [p for m, p, _ in peer.log if m == "POST" and p == "/jobs/j1/download"]
+                self.assertGreaterEqual(len(dl_calls), 3)  # 1 still + 2 animation frames
+
 
 if __name__ == "__main__":
     print("Testing Blender", bpy.app.version_string, sys.version)

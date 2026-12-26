@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """RayFlock commands. All IPC is pumped by a single, short-lived Blender timer."""
 
+import sys
 import tempfile
 import time
 from urllib.parse import urlsplit
@@ -14,14 +15,22 @@ from .diff_capture import Capture
 from .ipc_client import CompanionClient
 from .live_view import LiveView
 from .properties import preferences
+from .render_return import RenderTracker
 from .rfvf import FrameFence
 
 
 def _redraw():
+    wm = getattr(bpy.context, "window_manager", None)
+    if wm:
+        for window in wm.windows:
+            for area in window.screen.areas:
+                if area.type in {"VIEW_3D", "PROPERTIES", "IMAGE_EDITOR", "TOPBAR"}:
+                    area.tag_redraw()
+        return
     screen = bpy.context.screen
     if screen:
         for area in screen.areas:
-            if area.type in {"VIEW_3D", "PROPERTIES"}:
+            if area.type in {"VIEW_3D", "PROPERTIES", "IMAGE_EDITOR", "TOPBAR"}:
                 area.tag_redraw()
 
 
@@ -39,17 +48,21 @@ def _upload(client, reports):
         return (yield from client.upload_manifest(request))
 
 
-def _refresh(client):
+def _refresh(client, *, silent=False):
     health = yield from client.health()
     runtime.manager_url = health["manager_url"]
     cluster = yield from client.cluster_status()
     total = len(cluster.get("nodes") or [])
     ready = cluster["ready_workers"]
+    runtime.connected = True
+    runtime.ready_workers = ready
+    runtime.total_workers = total
     runtime.fleet = f"{ready} of {total} ready · {cluster['total_vram_mb'] / 1024:.1f} GiB VRAM"
-    runtime.message = "Connected to Companion"
+    if not silent and not runtime.tracker:
+        runtime.message = "Connected to Companion"
 
 
-def _submit(client, jobs, reports, is_set, fallback):
+def _submit(client, jobs, reports, is_set, fallback, *, watch=False, scene=None, open_window=True):
     uploaded = yield from _upload(client, reports)
     for job in jobs:
         job["manifest_hash"] = uploaded["manifest_hash"]
@@ -71,10 +84,43 @@ def _submit(client, jobs, reports, is_set, fallback):
             raise RuntimeError(f"{i} of {len(jobs)} submitted · {error}") from error
     if is_set:
         runtime.message = f"Submitted {len(jobs)} Render Set jobs"
-    else:
-        runtime.message = "Submitted " + result["job_id"]
+        return
+    job_id = result["job_id"]
+    if not watch or scene is None:
+        runtime.message = "Submitted " + job_id
         if fallback:
             runtime.message += " · full-frame fallback"
+        return
+
+    spec = jobs[0]["spec"]
+    frame_start = int(spec["frame_start"])
+    frame_end = int(spec["frame_end"])
+    frame_step = max(1, int(spec.get("frame_step") or 1))
+    total_frames = max(1, ((frame_end - frame_start) // frame_step) + 1)
+    tracker = RenderTracker(
+        client=client,
+        scene=scene,
+        job_id=job_id,
+        mode=jobs[0]["mode"],
+        output_format=spec["output_format"],
+        frame_start=frame_start,
+        total_frames=total_frames,
+        total_samples=int(spec.get("samples") or 1),
+        open_window=open_window,
+        on_update=_redraw,
+    )
+    runtime.tracker = tracker
+    try:
+        saved = yield from tracker.run()
+        if saved:
+            runtime.last_output_path = saved
+            runtime.last_output_dir = tracker.output_dir
+        runtime.message = tracker.status_line
+        if fallback:
+            runtime.message += " · full-frame fallback"
+    finally:
+        runtime.tracker = None
+        _redraw()
 
 
 class LiveSession:
@@ -178,11 +224,14 @@ class LiveSession:
 
 
 class Runtime:
-    """Own the active request or session, including teardown on file load."""
+    """Own the active request, render tracker, or live session, including teardown on file load."""
 
     def __init__(self):
-        self.task = self.stream = self.live = None
+        self.task = self.stream = self.live = self.tracker = self.auto_task = None
+        self.connected = False
+        self.ready_workers = self.total_workers = 0
         self.fleet = self.manager_url = self.message = self.error = ""
+        self.last_output_path = self.last_output_dir = ""
 
     def schedule(self, task, message, live=None):
         self.error = ""
@@ -206,6 +255,10 @@ class Runtime:
     def reset(self):
         if bpy.app.timers.is_registered(_tick):
             bpy.app.timers.unregister(_tick)
+        if self.auto_task:
+            self.auto_task.close()
+        if self.tracker:
+            self.tracker.finish_wm_progress()
         if self.task:
             self.task.close()
         if self.live:
@@ -225,6 +278,60 @@ class Runtime:
 
 
 runtime = Runtime()
+
+
+def _auto_connect_tick():
+    """Silently auto-connect and refresh Companion fleet status without blocking Blender."""
+    try:
+        prefs = preferences(bpy.context)
+    except Exception:
+        return 5.0
+    if not getattr(prefs, "auto_connect", True):
+        if runtime.auto_task:
+            runtime.auto_task.close()
+            runtime.auto_task = None
+        return 5.0
+
+    if runtime.auto_task is not None:
+        try:
+            next(runtime.auto_task)
+            return 0.025
+        except StopIteration:
+            runtime.auto_task = None
+            _redraw()
+            return 5.0
+        except Exception:
+            runtime.auto_task = None
+            runtime.connected = False
+            runtime.ready_workers = 0
+            runtime.total_workers = 0
+            if runtime.fleet:
+                runtime.fleet = ""
+                _redraw()
+            return 10.0
+
+    if runtime.task or runtime.live:
+        return 5.0
+    try:
+        client = _client(bpy.context)
+    except Exception:
+        runtime.connected = False
+        return 10.0
+    runtime.auto_task = _refresh(client, silent=True)
+    return 0.025
+
+
+def start_auto_connect(first_interval=0.4):
+    if not bpy.app.timers.is_registered(_auto_connect_tick):
+        bpy.app.timers.register(_auto_connect_tick, first_interval=first_interval, persistent=True)
+
+
+def stop_auto_connect():
+    if bpy.app.timers.is_registered(_auto_connect_tick):
+        bpy.app.timers.unregister(_auto_connect_tick)
+    if runtime.auto_task:
+        runtime.auto_task.close()
+        runtime.auto_task = None
 
 
 def _tick():
@@ -264,6 +371,12 @@ def load_pre(*args):
     runtime.reset()
 
 
+@persistent
+def load_post(*args):
+    if not bpy.app.background:
+        start_auto_connect(first_interval=0.3)
+
+
 class _Action:
     @classmethod
     def poll(cls, context):
@@ -300,6 +413,31 @@ class RAYFLOCK_OT_preflight(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _launch_submit(operator, context, client, mode, *, watch=False):
+    is_set = mode == "RENDER_SET"
+    targets = (preflight.render_matrix(bpy.data.scenes) if is_set else
+               [(context.scene, context.scene.camera, context.view_layer)])
+    reports, jobs = {}, []
+    prefs = preferences(context)
+    for scene, camera, layer in targets:
+        if scene.name not in reports:
+            reports[scene.name] = preflight.inspect_scene(scene)
+        job = preflight.job_request(scene, camera, layer, "STILL_SINGLE" if is_set else mode,
+                                    prefs.fidelity_tier, reports[scene.name])
+        jobs.append(job)
+    if not jobs:
+        raise ValueError("No cameras found for the Render Set")
+    fallback = not is_set and jobs[0]["mode"] != mode
+    if fallback:
+        operator.report({"WARNING"}, "Sample splitting unavailable. Submitting one full frame")
+    runtime.schedule(
+        _submit(client, jobs, reports.values(), is_set, fallback,
+                watch=watch and not is_set, scene=context.scene,
+                open_window=getattr(prefs, "auto_open_render_view", True)),
+        "Saving snapshot",
+    )
+
+
 class RAYFLOCK_OT_submit(_Action, bpy.types.Operator):
     bl_idname = "rayflock.submit"
     bl_label = "Submit Network Render"
@@ -310,24 +448,101 @@ class RAYFLOCK_OT_submit(_Action, bpy.types.Operator):
         ("ANIMATION_POOL", "Animation", "Distribute the scene's animation range"),
         ("RENDER_SET", "Render Set", "Submit one still per scene, camera and view layer"),
     ])
+    watch: bpy.props.BoolProperty(
+        name="Track & Return Result",
+        default=False,
+        description="Poll render progress and automatically return outputs into Blender",
+    )
 
     def run(self, context, client):
-        is_set = self.mode == "RENDER_SET"
-        targets = (preflight.render_matrix(bpy.data.scenes) if is_set else
-                   [(context.scene, context.scene.camera, context.view_layer)])
-        reports, jobs = {}, []
-        for scene, camera, layer in targets:
-            if scene.name not in reports:
-                reports[scene.name] = preflight.inspect_scene(scene)
-            job = preflight.job_request(scene, camera, layer, "STILL_SINGLE" if is_set else self.mode,
-                                        preferences(context).fidelity_tier, reports[scene.name])
-            jobs.append(job)
-        if not jobs:
-            raise ValueError("No cameras found for the Render Set")
-        fallback = not is_set and jobs[0]["mode"] != self.mode
-        if fallback:
-            self.report({"WARNING"}, "Sample splitting unavailable. Submitting one full frame")
-        runtime.schedule(_submit(client, jobs, reports.values(), is_set, fallback), "Saving snapshot")
+        _launch_submit(self, context, client, self.mode, watch=self.watch)
+
+
+def _invoke_native_render(*, animation=False):
+    if animation:
+        return bpy.ops.render.render("INVOKE_DEFAULT", animation=True)
+    return bpy.ops.render.render("INVOKE_DEFAULT", use_viewport=True)
+
+
+class RAYFLOCK_OT_render_image(bpy.types.Operator):
+    bl_idname = "rayflock.render_image"
+    bl_label = "Render Image (RayFlock)"
+    bl_description = "Render current frame via RayFlock cluster (or locally when cluster mode is off)"
+
+    force_local: bpy.props.BoolProperty(default=False)
+    force_cluster: bpy.props.BoolProperty(default=False)
+
+    def execute(self, context):
+        use_cluster = self.force_cluster or (
+            not self.force_local and bool(getattr(context.scene, "rayflock_use_cluster", False))
+        )
+        if not use_cluster:
+            return _invoke_native_render(animation=False)
+        if runtime.task or runtime.live:
+            self.report({"INFO"}, "A RayFlock render or Live session is already active")
+            return {"CANCELLED"}
+        try:
+            client = _client(context)
+            _launch_submit(self, context, client, "STILL_CLUSTER_CYCLES", watch=True)
+        except Exception as error:
+            self.report({"ERROR"}, f"RayFlock render failed: {error}")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class RAYFLOCK_OT_render_animation(bpy.types.Operator):
+    bl_idname = "rayflock.render_animation"
+    bl_label = "Render Animation (RayFlock)"
+    bl_description = "Render animation frame range across RayFlock cluster and stream frames back locally"
+
+    force_local: bpy.props.BoolProperty(default=False)
+    force_cluster: bpy.props.BoolProperty(default=False)
+
+    def execute(self, context):
+        use_cluster = self.force_cluster or (
+            not self.force_local and bool(getattr(context.scene, "rayflock_use_cluster", False))
+        )
+        if not use_cluster:
+            return _invoke_native_render(animation=True)
+        if runtime.task or runtime.live:
+            self.report({"INFO"}, "A RayFlock render or Live session is already active")
+            return {"CANCELLED"}
+        try:
+            client = _client(context)
+            _launch_submit(self, context, client, "ANIMATION_POOL", watch=True)
+        except Exception as error:
+            self.report({"ERROR"}, f"RayFlock animation render failed: {error}")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class RAYFLOCK_OT_cancel_render(bpy.types.Operator):
+    bl_idname = "rayflock.cancel_render"
+    bl_label = "Cancel RayFlock Render"
+    bl_description = "Cancel the currently running RayFlock cluster render job"
+
+    @classmethod
+    def poll(cls, context):
+        return runtime.tracker is not None and not runtime.tracker.canceling
+
+    def execute(self, context):
+        runtime.tracker.canceling = True
+        runtime.tracker.status_line = f"Canceling {runtime.tracker.job_id}..."
+        _redraw()
+        return {"FINISHED"}
+
+
+class RAYFLOCK_OT_open_output(bpy.types.Operator):
+    bl_idname = "rayflock.open_output"
+    bl_label = "Open Output Folder"
+    bl_description = "Open the local folder containing returned RayFlock render outputs"
+
+    @classmethod
+    def poll(cls, context):
+        return bool(runtime.last_output_dir)
+
+    def execute(self, context):
+        return bpy.ops.wm.path_open(filepath=runtime.last_output_dir)
 
 
 class RAYFLOCK_OT_start_live(_Action, bpy.types.Operator):
@@ -387,5 +602,8 @@ class RAYFLOCK_OT_monitor(bpy.types.Operator):
         return bpy.ops.wm.url_open(url=runtime.manager_url)
 
 
-CLASSES = (RAYFLOCK_OT_connect, RAYFLOCK_OT_preflight, RAYFLOCK_OT_submit, RAYFLOCK_OT_start_live,
-           RAYFLOCK_OT_stop_live, RAYFLOCK_OT_force_resync, RAYFLOCK_OT_monitor)
+CLASSES = (RAYFLOCK_OT_connect, RAYFLOCK_OT_preflight, RAYFLOCK_OT_submit,
+           RAYFLOCK_OT_render_image, RAYFLOCK_OT_render_animation,
+           RAYFLOCK_OT_cancel_render, RAYFLOCK_OT_open_output,
+           RAYFLOCK_OT_start_live, RAYFLOCK_OT_stop_live,
+           RAYFLOCK_OT_force_resync, RAYFLOCK_OT_monitor)

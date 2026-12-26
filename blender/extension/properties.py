@@ -45,6 +45,14 @@ class RayFlockPreferences(bpy.types.AddonPreferences):
         name="Follow Viewport", default=False,
         description="Track the 3D view instead of the scene camera",
     )
+    auto_connect: BoolProperty(
+        name="Auto-Connect on Startup", default=True,
+        description="Automatically connect to the local RayFlock Companion and refresh cluster readiness",
+    )
+    auto_open_render_view: BoolProperty(
+        name="Show Result in Image Editor", default=True,
+        description="Automatically open Blender's Image Editor to display live render progress and finished frames",
+    )
 
     def draw(self, context):
         layout = self.layout
@@ -55,4 +63,19 @@ class RayFlockPreferences(bpy.types.AddonPreferences):
         layout.prop(self, "fidelity_tier")
         layout.prop(self, "live_mode")
         layout.prop(self, "follow_viewport")
+        layout.prop(self, "auto_connect")
+        layout.prop(self, "auto_open_render_view")
         layout.operator("rayflock.connect")
+
+
+def register_scene_props():
+    bpy.types.Scene.rayflock_use_cluster = BoolProperty(
+        name="Use RayFlock Cluster",
+        default=True,
+        description="Route Render Image (F12) and Render Animation (Ctrl+F12) to the RayFlock cluster",
+    )
+
+
+def unregister_scene_props():
+    if hasattr(bpy.types.Scene, "rayflock_use_cluster"):
+        del bpy.types.Scene.rayflock_use_cluster
