@@ -79,7 +79,7 @@ func newRenderCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			hc, err := conn.httpClient(baseURL, tlsFP, 5*time.Minute)
+			hc, err := conn.httpClient(baseURL, tlsFP, 60*time.Second)
 			if err != nil {
 				return err
 			}
@@ -289,6 +289,7 @@ func newLiveCmd() *cobra.Command {
 	var conn clientConnOpts
 	var sessionID string
 	var manifestHash string
+	var codec string
 	var name string
 	var blenderVersion string
 	var engine string
@@ -329,12 +330,20 @@ func newLiveCmd() *cobra.Command {
 			tok := conn.resolveToken()
 
 			createdSession := false
+			if sessionID != "" && cmd.Flags().Changed("codec") {
+				return errors.New("--codec is only available when creating a session")
+			}
 			var sess protocol.WarmSession
 			if sessionID == "" {
 				if manifestHash == "" {
 					return errors.New("must specify either --session <id> or --manifest-hash <64-hex>")
 				}
+				normalized, ok := protocol.NormalizeFrameCodecName(codec)
+				if !ok {
+					return fmt.Errorf("unsupported live frame codec %q", codec)
+				}
 				createReq := protocol.CreateSessionRequest{
+					Codec:           normalized,
 					Name:            name,
 					ManifestHash:    manifestHash,
 					BlenderVersion:  blenderVersion,
@@ -504,6 +513,7 @@ func newLiveCmd() *cobra.Command {
 
 	addConnFlags(cmd, &conn)
 	cmd.Flags().StringVar(&sessionID, "session", "", "Attach to an existing warm session ID")
+	cmd.Flags().StringVar(&codec, "codec", "WEBP_SDR8", "New session frame codec (WEBP_SDR8, PNG_SDR8, RGBA8_RAW, RGBA16F_ZSTD)")
 	cmd.Flags().StringVar(&manifestHash, "manifest-hash", "", "CAS manifest SHA-256 hash when creating a new live session")
 	cmd.Flags().StringVar(&name, "name", "cli-live", "Session display name")
 	cmd.Flags().StringVar(&blenderVersion, "blender-version", "5.3.1", "Target Blender version")
@@ -668,6 +678,94 @@ func resolveManifestBlob(root *os.Root, entry protocol.ManifestEntry) (localBlob
 	return localBlobUpload{}, fmt.Errorf("missing blob %s under %q", sha, root.Name())
 }
 
+// Tracer reports carry closure diagnostics in addition to the manifest.
+// Preserve the original file bytes, including whitespace and extension fields,
+// because the tracer and the autoexec signature cover that exact byte stream.
+type tracedManifest struct {
+	protocol.Manifest
+	OK            *bool             `json:"ok"`
+	MissingAssets []json.RawMessage `json:"missing_assets"`
+	Preflight     struct {
+		MissingFiles []json.RawMessage `json:"missing_files"`
+	} `json:"preflight"`
+}
+
+func (m tracedManifest) checkClosure() error {
+	if m.OK != nil && !*m.OK {
+		return errors.New("asset tracer reported failure")
+	}
+	if len(m.MissingAssets) != 0 || len(m.Preflight.MissingFiles) != 0 {
+		return errors.New("incomplete manifest: missing assets")
+	}
+	for _, note := range m.PreFlightNotes {
+		if strings.HasPrefix(strings.TrimSpace(note), "MISSING:") {
+			return fmt.Errorf("incomplete manifest: %s", note)
+		}
+	}
+	return nil
+}
+
+func readTracedManifest(path string, root *os.Root) (protocol.Manifest, []byte, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return protocol.Manifest{}, nil, err
+	}
+	var report struct {
+		tracedManifest
+		ManifestPath   string          `json:"manifest_path"`
+		ManifestHash   string          `json:"manifest_hash"`
+		ManifestSHA256 string          `json:"manifest_sha256"`
+		Inline         *tracedManifest `json:"manifest"`
+	}
+	if err := json.Unmarshal(raw, &report); err != nil {
+		return protocol.Manifest{}, nil, err
+	}
+	if err := report.checkClosure(); err != nil {
+		return protocol.Manifest{}, nil, err
+	}
+	m := report.tracedManifest
+	if report.ManifestPath != "" {
+		// A report can refer only to a file inside the chosen staging root.
+		name := report.ManifestPath
+		if filepath.IsAbs(name) {
+			base, err := filepath.Abs(root.Name())
+			if err != nil {
+				return protocol.Manifest{}, nil, err
+			}
+			name, err = filepath.Rel(base, name)
+			if err != nil {
+				return protocol.Manifest{}, nil, err
+			}
+		}
+		raw, err = root.ReadFile(name)
+		if err != nil {
+			return protocol.Manifest{}, nil, err
+		}
+		sum := sha256.Sum256(raw)
+		for _, d := range []string{report.ManifestHash, report.ManifestSHA256} {
+			if d != "" && !strings.EqualFold(d, hex.EncodeToString(sum[:])) {
+				return protocol.Manifest{}, nil, errors.New("tracer manifest SHA-256 mismatch")
+			}
+		}
+		m = tracedManifest{}
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return protocol.Manifest{}, nil, err
+		}
+		if err := m.checkClosure(); err != nil {
+			return protocol.Manifest{}, nil, err
+		}
+	}
+	if report.Inline != nil {
+		if err := report.Inline.checkClosure(); err != nil {
+			return protocol.Manifest{}, nil, err
+		}
+		if !protocol.ManifestsEqual(report.Inline.Manifest, m.Manifest) {
+			return protocol.Manifest{}, nil, errors.New("tracer report differs from manifest file")
+		}
+	}
+	return m.Manifest, raw, protocol.ValidateManifest(m.Manifest)
+}
+
 func prepareAndUploadCAS(
 	ctx context.Context,
 	hc *http.Client,
@@ -688,19 +786,10 @@ func prepareAndUploadCAS(
 	}
 
 	var manifest protocol.Manifest
+	var manifestBytes []byte
 	localBySHA := make(map[string]localBlobUpload)
 
 	if strings.EqualFold(filepath.Ext(inputPath), ".json") {
-		raw, err := os.ReadFile(inputPath)
-		if err != nil {
-			return protocol.Manifest{}, "", nil, 0, fmt.Errorf("read manifest %q: %w", inputPath, err)
-		}
-		if err := json.Unmarshal(raw, &manifest); err != nil {
-			return protocol.Manifest{}, "", nil, 0, fmt.Errorf("decode manifest %q: %w", inputPath, err)
-		}
-		if err := protocol.ValidateManifest(manifest); err != nil {
-			return protocol.Manifest{}, "", nil, 0, err
-		}
 		if baseDir == "" {
 			baseDir = filepath.Dir(inputPath)
 		}
@@ -709,6 +798,10 @@ func prepareAndUploadCAS(
 			return protocol.Manifest{}, "", nil, 0, err
 		}
 		defer func() { _ = root.Close() }()
+		manifest, manifestBytes, err = readTracedManifest(inputPath, root)
+		if err != nil {
+			return protocol.Manifest{}, "", nil, 0, fmt.Errorf("read manifest %q: %w", inputPath, err)
+		}
 		for _, e := range manifest.Entries {
 			blob, err := resolveManifestBlob(root, e)
 			if err != nil {
@@ -781,12 +874,12 @@ func prepareAndUploadCAS(
 		if err := protocol.ValidateManifest(manifest); err != nil {
 			return protocol.Manifest{}, "", nil, 0, err
 		}
+		manifestBytes, err = json.Marshal(manifest)
+		if err != nil {
+			return protocol.Manifest{}, "", nil, 0, err
+		}
 	}
 
-	manifestBytes, err := json.Marshal(manifest)
-	if err != nil {
-		return protocol.Manifest{}, "", nil, 0, err
-	}
 	mSum := sha256.Sum256(manifestBytes)
 	manifestHash := hex.EncodeToString(mSum[:])
 
@@ -883,7 +976,7 @@ func uploadFileSingleZstd(ctx context.Context, hc *http.Client, baseURL, token s
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	resp, err := hc.Do(req)
+	resp, err := transferClient(hc).Do(req)
 	if err != nil {
 		return err
 	}
@@ -920,7 +1013,7 @@ func uploadBytesSingleZstd(ctx context.Context, hc *http.Client, baseURL, token 
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	resp, err := hc.Do(req)
+	resp, err := transferClient(hc).Do(req)
 	if err != nil {
 		return err
 	}
@@ -1005,7 +1098,7 @@ func uploadFileChunkedZstd(ctx context.Context, hc *http.Client, baseURL, token 
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
-		resp, err := hc.Do(req)
+		resp, err := transferClient(hc).Do(req)
 		if err != nil {
 			return err
 		}
@@ -1127,7 +1220,7 @@ func downloadJobArtifact(ctx context.Context, hc *http.Client, baseURL, token, j
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	resp, err := hc.Do(req)
+	resp, err := transferClient(hc).Do(req)
 	if err != nil {
 		return err
 	}

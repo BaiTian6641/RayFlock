@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/BaiTian6641/RayFlock/internal/companion"
+	"github.com/BaiTian6641/RayFlock/internal/contracts"
 	"github.com/BaiTian6641/RayFlock/internal/protocol"
 	"github.com/BaiTian6641/RayFlock/internal/testutil"
 	"github.com/BaiTian6641/RayFlock/internal/worker"
@@ -155,5 +156,76 @@ func TestNativeMergeAndLiveSession(t *testing.T) {
 	}
 	if err := srv.sessions.CloseSession(ctx, sess.SessionID, "done"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestWorkerConnOrderedSwitch(t *testing.T) {
+	wc := &workerConn{push: make(chan protocol.WorkerServerMsg, 1)}
+	start := func(id string) error {
+		return wc.enqueue(protocol.WorkerServerMsg{Type: "start_session", Session: &protocol.WarmSession{SessionID: id}})
+	}
+	if start("A") != nil || wc.getActiveSession() != "" || !wc.acknowledgeSession("A") {
+		t.Fatal("first activation")
+	}
+	if start("B") == nil || wc.getActiveSession() != "A" {
+		t.Fatal("failed enqueue changed route")
+	}
+	<-wc.push
+	if start("B") != nil || wc.getActiveSession() != "" {
+		t.Fatal("late A frame can reach B")
+	}
+	wc.acknowledgeSession("")
+	wc.endSession("wrong", true)
+	wc.endSession("A", false)
+	if wc.acknowledgeSession("B") || wc.acknowledgeSession("A") || wc.getActiveSession() != "" {
+		t.Fatal("early activation")
+	}
+	wc.endSession("A", true)
+	if wc.getActiveSession() != "" || wc.acknowledgeSession("A") {
+		t.Fatal("close promoted an unacknowledged stream")
+	}
+	if !wc.acknowledgeSession("B") || wc.getActiveSession() != "B" {
+		t.Fatal("B failed to activate")
+	}
+}
+
+type observedWorkerEvents struct {
+	contracts.SessionCoordinator
+	conn *workerConn
+	seen []string
+}
+
+func (s *observedWorkerEvents) HandleWorkerEvent(ctx context.Context, workerID string, ev protocol.SessionEvent) error {
+	s.seen = append(s.seen, ev.Type+"@"+s.conn.getActiveSession())
+	return s.SessionCoordinator.(workerSessionEventHandler).HandleWorkerEvent(ctx, workerID, ev)
+}
+
+func TestWorkerTerminalEventsReachCoordinatorBeforeRouteClear(t *testing.T) {
+	ctx := t.Context()
+	srv, err := NewServer(Config{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+	conn := &workerConn{workerID: "gpu", push: make(chan protocol.WorkerServerMsg, 8), cancel: func() {}}
+	srv.registerWorkerConn(ctx, protocol.WorkerRecord{WorkerID: "gpu", Status: protocol.WorkerReady}, conn)
+	events := &observedWorkerEvents{SessionCoordinator: srv.sessions, conn: conn}
+	srv.sessions = events
+	for _, kind := range []string{"closed", "error"} {
+		id := "session-" + kind
+		if err := srv.store.CreateSessionWithPins(ctx, protocol.WarmSession{SessionID: id, AssignedWorkerID: "gpu", Engine: protocol.EngineCycles}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if !conn.acknowledgeSession(id) {
+			t.Fatal("cannot activate", id)
+		}
+		ev := protocol.SessionEvent{Type: kind, SessionID: id, State: protocol.SessionClosed, Epoch: 1}
+		if !srv.handleWorkerSessionEvent(ctx, conn, ev) || len(events.seen) != 1 || events.seen[0] != kind+"@"+id || conn.getActiveSession() != "" {
+			t.Fatalf("incorrect event forwarding or routing: %v", events.seen)
+		}
+		if _, err := srv.sessions.RenewLease(ctx, id); err == nil {
+			t.Fatal("renewed terminal session", id)
+		}
+		events.seen = nil
 	}
 }

@@ -1409,3 +1409,278 @@ func TestManagerWSWorkerOwnershipAndReplacement(t *testing.T) {
 		t.Fatalf("replacement lost: %+v %v", w, err)
 	}
 }
+
+func sendWorkerJSON(t *testing.T, c *websocket.Conn, msg protocol.WorkerClientMsg) {
+	t.Helper()
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Write(t.Context(), websocket.MessageText, raw); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readWorkerCommand(t *testing.T, c *websocket.Conn, typ string) protocol.WorkerServerMsg {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	_, raw, err := c.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var msg protocol.WorkerServerMsg
+	if err := json.Unmarshal(raw, &msg); err != nil || msg.Type != typ {
+		t.Fatalf("expected %s, got %s (%v)", typ, raw, err)
+	}
+	return msg
+}
+
+func TestManagerWorkerSessionSwitchAndClose(t *testing.T) {
+	const ttl = 600 * time.Millisecond
+	srv, admin, ts := newHandlerManager(t, manager.Config{SessionLeaseTTL: ttl})
+	ctx := t.Context()
+	c := dialHandler(t, ts, admin, "worker")
+	caps, err := worker.NewMockBlenderExecutor(worker.MockExecutorConfig{WorkerID: "gpu", Profile: worker.ProfileBlackwell24GB}).Probe(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendWorkerJSON(t, c, protocol.WorkerClientMsg{Type: "hello", Capabilities: &caps, Heartbeat: &protocol.WorkerHeartbeat{Status: protocol.WorkerReady}})
+	readWorkerCommand(t, c, "hello_ack")
+	put := func(raw []byte) string {
+		t.Helper()
+		hash := testutil.SHA256Hex(raw)
+		if _, err := srv.CAS().PutStream(ctx, hash, int64(len(raw)), protocol.CodecIdentity, bytes.NewReader(raw)); err != nil {
+			t.Fatal(err)
+		}
+		return hash
+	}
+	manifest, err := json.Marshal(protocol.Manifest{SchemaVersion: 1, MainBlendPath: "scene.blend", BlenderVersion: "5.3.1", Entries: []protocol.ManifestEntry{
+		{VirtualPath: "scene.blend", SHA256: put([]byte("scene")), SizeBytes: 5},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := protocol.CreateSessionRequest{ManifestHash: put(manifest), BlenderVersion: "5.3.1", Engine: protocol.EngineCycles}
+	url := ts.URL + "/api/v1/sessions"
+	start := func() string {
+		t.Helper()
+		var s protocol.WarmSession
+		if st := doJSON(t, ts.Client(), "POST", url, admin, req, &s); st != http.StatusCreated {
+			t.Fatal(st)
+		}
+		if cmd := readWorkerCommand(t, c, "start_session"); cmd.Session == nil || cmd.Session.SessionID != s.SessionID {
+			t.Fatal("wrong start command")
+		}
+		return s.SessionID
+	}
+	event := func(id, kind string, state protocol.SessionState) {
+		t.Helper()
+		sendWorkerJSON(t, c, protocol.WorkerClientMsg{Type: "session_event", SessionEvent: &protocol.SessionEvent{Type: kind, SessionID: id, Epoch: 1, State: state}})
+	}
+	frame := func(payload string) {
+		t.Helper()
+		data, err := protocol.EncodeBinaryFrame(protocol.BinaryFrameHeader{Codec: protocol.FrameCodecPNGSDR8, Epoch: 1, Width: 1, Height: 1}, []byte(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Write(ctx, websocket.MessageBinary, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a := start()
+	event(a, "state_changed", protocol.SessionWarm)
+	waitForCondition(t, 2*time.Second, "warm A", func() bool {
+		s, err := srv.Store().GetSession(ctx, a)
+		return err == nil && s.State == protocol.SessionWarm
+	})
+	if st := doJSON(t, ts.Client(), "DELETE", url+"/"+a, admin, nil, nil); st != http.StatusOK {
+		t.Fatal(st)
+	}
+	readWorkerCommand(t, c, "stop_session")
+	b := start()
+	viewer := dialHandler(t, ts, admin, "sessions/"+b)
+	frame("late A")
+	sendWorkerJSON(t, c, protocol.WorkerClientMsg{Type: "heartbeat", Heartbeat: &protocol.WorkerHeartbeat{Status: protocol.WorkerReady, ActiveSessionID: b}})
+	event(b, "state_changed", protocol.SessionWarm)
+	frame("premature B")
+	event(a, "closed", protocol.SessionClosed)
+	frame("still awaiting B")
+	event(b, "state_changed", protocol.SessionWarm)
+	frame("authorized B")
+	readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	for {
+		typ, data, err := viewer.Read(readCtx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if typ == websocket.MessageBinary {
+			if got := string(data[protocol.RFVFHeaderSize:]); got != "authorized B" {
+				t.Fatalf("frame leaked into B: %s", got)
+			}
+			break
+		}
+	}
+	event(b, "closed", protocol.SessionClosed)
+	waitForCondition(t, 2*time.Second, "worker closed B", func() bool {
+		s, err := srv.Store().GetSession(ctx, b)
+		return err == nil && s.State == protocol.SessionClosed
+	})
+	closed, err := srv.Store().GetSession(ctx, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, _, err := viewer.Read(readCtx); err != nil {
+			if readCtx.Err() != nil {
+				t.Fatalf("viewer remained open: %v", err)
+			}
+			break
+		}
+	}
+	time.Sleep(ttl/3 + 20*time.Millisecond)
+	after, err := srv.Store().GetSession(ctx, b)
+	if err != nil || !after.LeaseExpiresAt.Equal(closed.LeaseExpiresAt) {
+		t.Fatal("closed session kept renewing", err)
+	}
+}
+
+func TestManagerWorkerPolicyOwnership(t *testing.T) {
+	srv, admin, ts := newHandlerManager(t, manager.Config{})
+	for _, id := range []string{"mine", "other"} {
+		if err := srv.Store().UpsertWorker(t.Context(), protocol.WorkerRecord{WorkerID: id, Status: protocol.WorkerReady,
+			GPUDevices: []protocol.GPUDeviceInfo{{UUID: "one", Enabled: true}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var token struct{ Token string }
+	if st := doJSON(t, ts.Client(), "POST", ts.URL+"/api/v1/tokens", admin, map[string]any{"role": "worker", "subject_id": "mine"}, &token); st != http.StatusCreated {
+		t.Fatal(st)
+	}
+	url := ts.URL + "/api/v1/nodes/"
+	var rec protocol.WorkerRecord
+	patch := map[string]any{"status": "idle_paused", "enabled_gpu_uuids": []string{}, "local_override_mode": "force_paused", "cpu_thread_limit": 4, "vram_reserved_user_mb": 800, "allow_autoexec": true}
+	if st := doJSON(t, ts.Client(), "PUT", url+"mine/policy", token.Token, patch, &rec); st != http.StatusOK || rec.Status != protocol.WorkerIdlePaused ||
+		len(rec.GPUDevices) != 1 || rec.GPUDevices[0].Enabled || rec.CPUThreadLimit != 4 || rec.VRAMReservedUserMB != 800 ||
+		!rec.AllowAutoexec || rec.LocalOverrideMode != "force_paused" {
+		t.Fatalf("own policy status %d: %+v", st, rec)
+	}
+	for input, want := range map[string]protocol.WorkerStatus{
+		"PAUSED_BY_USER": protocol.WorkerIdlePaused, "DRAINING": protocol.WorkerDraining,
+		"OFFLINE": protocol.WorkerOffline, "READY": protocol.WorkerReady,
+	} {
+		if st := doJSON(t, ts.Client(), "PUT", url+"mine/policy", token.Token, map[string]any{"status": input}, &rec); st != http.StatusOK || rec.Status != want {
+			t.Fatalf("status %s: HTTP %d, got %s", input, st, rec.Status)
+		}
+	}
+	for _, test := range []struct {
+		id    string
+		patch map[string]any
+	}{
+		{"other", patch},
+		{"mine", map[string]any{"schedule_grid": map[string]any{}}},
+		{"mine", map[string]any{"shared_mounts": map[string]string{"foo": "bar"}}},
+		{"mine", map[string]any{"schedule_grid": nil}},
+		{"mine", map[string]any{"status": "maintenance"}},
+		{"mine", map[string]any{"status": "detected"}},
+	} {
+		if st := doJSON(t, ts.Client(), "PUT", url+test.id+"/policy", token.Token, test.patch, nil); st != http.StatusForbidden {
+			t.Fatalf("%+v: %d", test, st)
+		}
+	}
+	if st := doJSON(t, ts.Client(), "PUT", url+"other/policy", admin, map[string]any{"status": "maintenance", "shared_mounts": map[string]string{"foo": "bar"}}, &rec); st != http.StatusOK || rec.SharedMounts["foo"] != "bar" {
+		t.Fatal("admin policy rejected", st)
+	}
+}
+
+type codecSessions struct {
+	contracts.SessionCoordinator
+	codecs chan string
+}
+
+func (s *codecSessions) CreateSession(_ context.Context, req protocol.CreateSessionRequest, _ string) (protocol.WarmSession, error) {
+	s.codecs <- req.Codec
+	return protocol.WarmSession{SessionID: "viewport"}, nil
+}
+func TestManagerSessionCodec(t *testing.T) {
+	s := &codecSessions{codecs: make(chan string, 3)}
+	_, admin, ts := newHandlerManager(t, manager.Config{Sessions: s})
+	for raw, want := range map[string]string{"": "WEBP_SDR8", " rgba16f_zstd ": "RGBA16F_ZSTD", "unknown": ""} {
+		st := doJSON(t, ts.Client(), "POST", ts.URL+"/api/v1/sessions", admin, map[string]any{"codec": raw}, nil)
+		if want == "" {
+			if st != http.StatusBadRequest || len(s.codecs) != 0 {
+				t.Fatal("invalid codec accepted", st)
+			}
+		} else if st != http.StatusCreated || len(s.codecs) != 1 || <-s.codecs != want {
+			t.Fatal("codec not forwarded", raw, st)
+		}
+	}
+}
+
+func TestManagerAdminKeyProvisioningAndRotation(t *testing.T) {
+	srv, admin, ts := newHandlerManager(t, manager.Config{})
+	hc := ts.Client()
+	api := ts.URL + "/api/v1"
+	first, second := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32)
+	mint := func(role string, key []byte) string {
+		t.Helper()
+		var resp struct{ Record protocol.AuthTokenRecord }
+		if st := doJSON(t, hc, "POST", api+"/tokens", admin, map[string]any{"role": role, "subject_id": "signer", "pubkey_ed25519": key}, &resp); st != http.StatusCreated {
+			t.Fatal(st)
+		}
+		return resp.Record.TokenID
+	}
+	one, duplicate := mint("admin", first), mint("admin", first)
+	mint("client", second)
+	past := time.Now().Add(-time.Hour)
+	if err := srv.Store().CreateToken(t.Context(), protocol.AuthTokenRecord{
+		TokenID: "expired", Role: protocol.RoleAdmin, TokenPrefix: "expired", TokenHash: []byte{1}, SubjectID: "former", PubKeyEd25519: second, ExpiresAt: &past,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pin, err := srv.CreateStartupPairingPIN(t.Context(), "node", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var join struct {
+		Token string   `json:"worker_token"`
+		Keys  [][]byte `json:"admin_public_keys"`
+	}
+	if st := doJSON(t, hc, "POST", api+"/nodes/join", "", map[string]any{"worker_id": "node", "pin": pin}, &join); st != http.StatusOK || len(join.Keys) != 1 || !bytes.Equal(join.Keys[0], first) {
+		t.Fatalf("join keys %x status %d", join.Keys, st)
+	}
+	c := dialHandler(t, ts, join.Token, "worker")
+	sendWorkerJSON(t, c, protocol.WorkerClientMsg{Type: "hello"})
+	check := func(want ...[]byte) {
+		t.Helper()
+		msg := readWorkerCommand(t, c, "hello_ack")
+		if msg.Timestamp.IsZero() || msg.AdminPublicKeys == nil || len(msg.AdminPublicKeys) != len(want) {
+			t.Fatalf("bad hello_ack keys: %x want %x", msg.AdminPublicKeys, want)
+		}
+		for _, key := range want {
+			found := false
+			for _, got := range msg.AdminPublicKeys {
+				found = found || bytes.Equal(got, key)
+			}
+			if !found {
+				t.Fatal("missing key", key)
+			}
+		}
+	}
+	check(first)
+	two := mint("admin", second)
+	check(first, second)
+	revoke := func(id string) {
+		t.Helper()
+		if st := doJSON(t, hc, "DELETE", api+"/tokens/"+id, admin, nil, nil); st != http.StatusNoContent {
+			t.Fatal(st)
+		}
+	}
+	revoke(one)
+	check(first, second)
+	revoke(duplicate)
+	check(second)
+	revoke(two)
+	check()
+}

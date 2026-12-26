@@ -16,38 +16,12 @@ permissions:
   contents: write
 
 jobs:
+  # Run the complete CI workflow on this exact release commit. Its success
+  # requires license-and-sdk, web-monitor (including E2E), go-qa and blender-integration.
   verify-qa:
-    runs-on: ubuntu-latest
+    uses: ./.github/workflows/ci.yml
     permissions:
       contents: read
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Verify SPDX and Blender import boundary
-        run: make license-check
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - name: Build offline RayFlock Monitor SPA
-        working-directory: web
-        run: |
-          npm ci
-          npx tsc --noEmit
-          npm test
-          npm run build
-
-      - name: Race tests
-        run: go test -race -count=1 ./...
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-web-dist
-          path: web/dist
-          if-no-files-found: error
 
   build-release:
     needs: [verify-qa]
@@ -72,7 +46,7 @@ jobs:
       - name: Download verified Monitor SPA
         uses: actions/download-artifact@v4
         with:
-          name: release-web-dist
+          name: web-dist
           path: web/dist
       - run: make check-web
 
@@ -90,24 +64,14 @@ jobs:
             GOOS="$GOOS" GOARCH="$GOARCH" CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" -o "dist/rayflock_${GOOS}_${GOARCH}${EXT}" ./cmd/rayflock
           done
 
-      - name: Package universal pure-Python RayFlock Blender Extension
+      - uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/blender-download
+          key: blender-5.3.1-linux-x64
+      - name: Rebuild dist/rayflock_blender_extension.zip with verified Blender
         run: |
-          python3 - <<'PY'
-          import os, zipfile
-          src = "blender/extension"
-          out = "dist/rayflock_blender_extension.zip"
-          exclude = {"tests", "__pycache__"}
-          with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-              for root, dirs, files in os.walk(src):
-                  dirs[:] = [d for d in sorted(dirs) if d not in exclude]
-                  for fn in sorted(files):
-                      if fn.endswith(".pyc"):
-                          continue
-                      full = os.path.join(root, fn)
-                      arc = os.path.relpath(full, src)
-                      zf.write(full, arc)
-          print("Built", out)
-          PY
+          make ci-blender
+          make extension BLENDER="$RUNNER_TEMP/blender/blender"
 
       - name: Package GPL-3.0-or-later Blender runtime
         run: make runtime

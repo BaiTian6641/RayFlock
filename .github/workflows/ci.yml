@@ -2,6 +2,7 @@
 name: RayFlock CI
 
 on:
+  workflow_call:
   push:
     branches: [main]
   pull_request:
@@ -28,10 +29,13 @@ jobs:
         run: PYTHONPATH=sdk/python python3 -m unittest discover -s sdk/python/tests -v
 
   web-monitor:
-    name: RayFlock Monitor SPA (TS + Vitest + Vite)
+    name: RayFlock Monitor SPA and live Manager E2E
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -44,11 +48,41 @@ jobs:
           npx tsc --noEmit
           npm test
           npm run build
+      - name: Test the built Monitor against the Manager and a mock worker
+        run: node --test web/e2e/monitor.e2e.mjs
       - name: Upload built web/dist artifact
         uses: actions/upload-artifact@v4
         with:
           name: web-dist
           path: web/dist
+          if-no-files-found: error
+
+  blender-integration:
+    name: Blender 5.3.1 extension, live worker and golden renders
+    # Gate 4C checks hardware EEVEE even when Cycles uses CPU. Select an
+    # ephemeral GPU-backed Ubuntu x64 runner when the default has no GPU.
+    runs-on: ${{ vars.RAYFLOCK_BLENDER_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    env:
+      VK_LOADER_DRIVERS_DISABLE: "*lavapipe*,*lvp*,*swrast*"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/blender-download
+          key: blender-5.3.1-linux-x64
+      - name: Install and verify headless Blender
+        run: make ci-blender
+      - name: Validate and build the extension, run Python, Go smoke and CPU golden tests
+        run: |
+          unset DISPLAY WAYLAND_DISPLAY
+          make blender-integration BLENDER="$RUNNER_TEMP/blender/blender"
 
   go-qa:
     name: Go Race Tests, Chaos, Fuzz, Lint & VulnCheck

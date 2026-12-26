@@ -2,8 +2,11 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -52,6 +55,9 @@ func TestManifestClosureBeforeCAS(t *testing.T) {
 	if err := writePrivateJSON(manifestPath, manifest); err != nil {
 		t.Fatal(err)
 	}
+	rawManifest := checkPrivateFile(t, manifestPath)
+	digest := testutil.SHA256Hex(rawManifest)
+	var sawExactManifest atomic.Bool
 	var requests, uploads, submits atomic.Int32
 	ts := newCLITestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
@@ -69,8 +75,15 @@ func TestManifestClosureBeforeCAS(t *testing.T) {
 			if err != nil || !strings.HasSuffix(r.URL.Path, testutil.SHA256Hex(raw)) {
 				t.Error("wrong uploaded hash", err)
 			}
+			if strings.HasSuffix(r.URL.Path, digest) && bytes.Equal(raw, rawManifest) {
+				sawExactManifest.Store(true)
+			}
 			uploads.Add(1)
 		case r.URL.Path == "/api/v1/jobs":
+			var job protocol.CreateJobRequest
+			if err := json.NewDecoder(r.Body).Decode(&job); err != nil || job.ManifestHash != digest {
+				t.Errorf("submitted manifest hash %q, want %s: %v", job.ManifestHash, digest, err)
+			}
 			submits.Add(1)
 			_, _ = io.WriteString(w, `{"job_id":"job-1","state":"QUEUED"}`)
 		default:
@@ -81,10 +94,42 @@ func TestManifestClosureBeforeCAS(t *testing.T) {
 	if _, _, err := execCLI(t, args...); err != nil {
 		t.Fatal(err)
 	}
-	if uploads.Load() != 4 || submits.Load() != 1 {
+	if uploads.Load() != 4 || submits.Load() != 1 || !sawExactManifest.Load() {
 		t.Fatalf("uploads %d submits %d", uploads.Load(), submits.Load())
 	}
+	report := map[string]any{"ok": true, "manifest_path": manifestPath, "manifest_sha256": digest, "manifest": manifest}
+	reportPath := filepath.Join(dir, "report.json")
+	if err := writePrivateJSON(reportPath, report); err != nil {
+		t.Fatal(err)
+	}
+	args[2] = reportPath
+	sawExactManifest.Store(false)
+	if _, _, err := execCLI(t, args...); err != nil || !sawExactManifest.Load() {
+		t.Fatalf("tracer digest not preserved: %v", err)
+	}
 	requests.Store(0)
+	report["manifest_sha256"] = strings.Repeat("0", 64)
+	if err := writePrivateJSON(reportPath, report); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := execCLI(t, args...); err == nil {
+		t.Fatal("accepted mismatched trace digest")
+	}
+	args[2] = manifestPath
+	for _, extra := range []string{
+		`"ok":false`, `"missing_assets":["texture.png"]`, `"preflight_notes":["ok","MISSING: library.blend"]`, `"preflight":{"missing_files":["tex.png"]}`,
+	} {
+		invalid := append([]byte("{"+extra+","), rawManifest[1:]...)
+		if err := writePrivateFile(manifestPath, invalid); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := execCLI(t, args...); err == nil {
+			t.Errorf("accepted incomplete tracer output %s", extra)
+		}
+	}
+	if err := writePrivateFile(manifestPath, rawManifest); err != nil {
+		t.Fatal(err)
+	}
 	last := filepath.Join(dir, "cas", "other.png")
 	if err := os.WriteFile(last, []byte("bytes-for-cas/wrong.png"), 0o600); err != nil {
 		t.Fatal(err)
@@ -108,6 +153,7 @@ func TestInternalCredentialsAndDurableWorkerJoin(t *testing.T) {
 	dir := t.TempDir()
 	workerDir := t.TempDir()
 	path := filepath.Join(workerDir, "auth", "external.token")
+	key := bytes.Repeat([]byte{42}, 32)
 	var first internalCredentials
 	for i := range 2 {
 		srv, err := manager.NewServer(manager.Config{DataDir: dir})
@@ -118,12 +164,20 @@ func TestInternalCredentialsAndDurableWorkerJoin(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		service := auth.NewService(srv.Store())
+		if i == 0 {
+			if _, _, err := service.MintTokenWithPubKey(ctx, protocol.RoleAdmin, "artist", []string{"*"}, 0, false, key); err != nil {
+				t.Fatal(err)
+			}
+		}
 		creds, err := loadInternalCredentials(ctx, srv, dir, "local")
 		if err != nil {
 			t.Fatal(err)
 		}
 		checkPrivateFile(t, filepath.Join(dir, "internal_creds.json"))
-		service := auth.NewService(srv.Store())
+		if len(creds.AdminPublicKeys) != 1 || !bytes.Equal(creds.AdminPublicKeys[0], key) {
+			t.Fatal("embedded worker missing admin key")
+		}
 		for _, tc := range []struct {
 			token, subject, scope string
 			role                  protocol.Role
@@ -153,25 +207,30 @@ func TestInternalCredentialsAndDurableWorkerJoin(t *testing.T) {
 				t.Fatal("startup PIN was reusable")
 			}
 			ts.Close()
-		} else if creds != first {
+		} else if creds.WorkerToken != first.WorkerToken || creds.CompanionToken != first.CompanionToken {
 			t.Fatal("internal credentials changed on restart")
 		}
-		checkPrivateFile(t, path+".json")
+		if _, err := os.Stat(path + ".json"); !os.IsNotExist(err) {
+			t.Fatal("unexpected metadata sidecar")
+		}
 		conn := clientConnOpts{}
 		var id string
-		if err := restoreEnrollment(path, &conn, &id); err != nil || conn.ManagerURL != os.Getenv("RAYFLOCK_MANAGER") || id != "external" {
+		saved, err := restoreEnrollment(path, &conn, &id)
+		if err != nil || conn.ManagerURL != os.Getenv("RAYFLOCK_MANAGER") || id != "external" {
 			t.Fatalf("restore enrollment: %s %s %v", conn.ManagerURL, id, err)
 		}
+		if len(saved.AdminPublicKeys) != 1 || !bytes.Equal(saved.AdminPublicKeys[0], key) {
+			t.Fatal("enrolled worker missing admin key")
+		}
 		conn.ManagerURL = "https://another-manager"
-		if err := restoreEnrollment(path, &conn, &id); err == nil {
+		if _, err := restoreEnrollment(path, &conn, &id); err == nil {
 			t.Fatal("another Manager could receive the saved credential")
 		}
-		saved := strings.TrimSpace(string(checkPrivateFile(t, path)))
-		token, err := workerCredential(ctx, nil, "", "external", path, "", "", "", false)
-		if err != nil || token != saved {
-			t.Fatalf("reuse failed: %v", err)
+		var disk workerEnrollment
+		if err := json.Unmarshal(checkPrivateFile(t, path), &disk); err != nil || disk.WorkerToken != saved.WorkerToken || disk.TLSFingerprintSHA256 != srv.TLSFingerprintSHA256() {
+			t.Fatalf("invalid persisted enrollment: %v", err)
 		}
-		principal, err := service.VerifyBearer(ctx, token, "worker:connect")
+		principal, err := service.VerifyBearer(ctx, saved.WorkerToken, "worker:connect")
 		if err != nil || principal.SubjectID != "external" {
 			t.Fatalf("external token: %v", err)
 		}
@@ -195,7 +254,8 @@ func TestJoinTokenAndCyclesOnly(t *testing.T) {
 	if _, _, err := execCLI(t, "worker", "join", "--manager", ts.URL, "--data-dir", dir); err != nil {
 		t.Fatal(err)
 	}
-	if string(checkPrivateFile(t, filepath.Join(dir, "worker.token"))) != "rf_wrk_canary\n" {
+	var saved workerEnrollment
+	if err := json.Unmarshal(checkPrivateFile(t, filepath.Join(dir, "worker.token")), &saved); err != nil || saved.WorkerToken != "rf_wrk_canary" || saved.EnrolledAt.IsZero() {
 		t.Fatal("default token file")
 	}
 	cmd := newWorkerCmd()
@@ -294,5 +354,128 @@ func TestTOFUPinBeforeBearer(t *testing.T) {
 	}
 	if hits.Load() != 2 {
 		t.Fatal("sent bearer before checking pin")
+	}
+}
+
+func TestAtomicEnrollmentTrustAndLegacyPairs(t *testing.T) {
+	t.Setenv("RAYFLOCK_MANAGER", "")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "worker.token")
+	key := bytes.Repeat([]byte{7}, 32)
+	fp := strings.Repeat("bc", 32)
+	var invalid atomic.Bool
+	ts := newCLITestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		keys := [][]byte{key}
+		if invalid.Load() {
+			keys = [][]byte{{1}}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"worker_id": "gpu", "worker_token": "rf_wrk_123", "tls_fingerprint_sha256": fp, "admin_public_keys": keys})
+	}))
+	args := []string{"worker", "join", "--manager", ts.URL, "--worker-id", "gpu", "--data-dir", dir, "--pin", "123456"}
+	if _, _, err := execCLI(t, args...); err != nil {
+		t.Fatal(err)
+	}
+	original := checkPrivateFile(t, path)
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 1 {
+		t.Fatal("expected a single enrollment", files, err)
+	}
+	var conn clientConnOpts
+	var id string
+	saved, err := restoreEnrollment(path, &conn, &id)
+	if err != nil || conn.ManagerURL != ts.URL || id != "gpu" || saved.WorkerToken != "rf_wrk_123" || conn.TLSFP != fp || len(saved.AdminPublicKeys) != 1 || !bytes.Equal(saved.AdminPublicKeys[0], key) || saved.EnrolledAt.IsZero() {
+		t.Fatalf("incomplete worker enrollment: %v", err)
+	}
+	conn.TLSFP = strings.Repeat("aa", 32)
+	if _, err := restoreEnrollment(path, &conn, &id); err == nil {
+		t.Fatal("accepted changed TLS pin")
+	}
+	invalid.Store(true)
+	if _, _, err := execCLI(t, args...); err == nil || !bytes.Equal(original, checkPrivateFile(t, path)) {
+		t.Fatal("failed rotation damaged previous enrollment")
+	}
+
+	for _, tc := range []struct{ record, meta string }{
+		{"rf_wrk_orphan", ""}, {"", `{"manager_url":"https://host","worker_id":"gpu"}`},
+		{"rf_wrk_orphan", `{"manager_url":"https://host","worker_id":"gpu","worker_token":"rf_wrk_other"}`},
+		{`{"worker_token":"rf_wrk_bad","worker_id":"gpu","enrolled_at":"2026-01-01T00:00:00Z"}`, ""},
+		{`{"worker_token":"rf_wrk_bad","manager_url":"https://host","enrolled_at":"2026-01-01T00:00:00Z"}`, ""},
+		{`{"worker_id":"gpu","manager_url":"https://host","enrolled_at":"2026-01-01T00:00:00Z"}`, ""},
+	} {
+		p := filepath.Join(t.TempDir(), "worker.token")
+		if tc.record != "" {
+			if err := writePrivateFile(p, []byte(tc.record)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if tc.meta != "" {
+			if err := writePrivateFile(p+".json", []byte(tc.meta)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := restoreEnrollment(p, &clientConnOpts{}, new(string)); err == nil {
+			t.Fatalf("accepted orphan %+v", tc)
+		}
+	}
+	legacy := filepath.Join(t.TempDir(), "legacy")
+	if err := writePrivateFile(legacy, []byte("rf_wrk_old\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateFile(legacy+".json", []byte(`{"manager_url":"https://host","worker_id":"gpu"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restoreEnrollment(legacy, &clientConnOpts{ManagerURL: "https://other"}, new(string)); err == nil {
+		t.Fatal("migrated mismatched pair")
+	}
+	for range 2 {
+		e, err := restoreEnrollment(legacy, &clientConnOpts{}, new(string))
+		if err != nil || e.WorkerToken != "rf_wrk_old" || e.WorkerID != "gpu" || !json.Valid(checkPrivateFile(t, legacy)) {
+			t.Fatal("legacy migration", err)
+		}
+	}
+	if _, err := os.Stat(legacy + ".json"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("legacy metadata remains")
+	}
+}
+
+func TestTransferClientDeadlines(t *testing.T) {
+	ts := newCLITestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			// Keep the upload open past the control client's total deadline.
+			time.Sleep(50 * time.Millisecond)
+			_, _ = io.Copy(io.Discard, r.Body)
+		}
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		time.Sleep(50 * time.Millisecond)
+		_, _ = io.WriteString(w, "large payload")
+	}))
+	control, err := (clientConnOpts{}).httpClient(ts.URL, "", 60*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := transferClient(control)
+	tr := stream.Transport.(*http.Transport)
+	if stream.Timeout != 0 || control.Timeout != time.Minute || tr.ResponseHeaderTimeout != time.Minute || tr.DialContext == nil || tr.TLSHandshakeTimeout == 0 || stream.CheckRedirect == nil {
+		t.Fatal("missing transport limits or incorrect total timeout")
+	}
+	control.Timeout = 10 * time.Millisecond
+	path := filepath.Join(t.TempDir(), "render.png")
+	if err := downloadJobArtifact(t.Context(), control, ts.URL, "", "job", "image", path); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "large payload" {
+		t.Fatal("artifact truncated", err)
+	}
+	if err := uploadBytesSingleZstd(t.Context(), control, ts.URL, "", []byte("scene"), testutil.SHA256Hex([]byte("scene")), "application/json"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := doJSONRequest(t.Context(), companionClient(control), ts.URL, "", "GET", "/api/v1/health", nil, nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("unbounded control request", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := downloadJobArtifact(ctx, control, ts.URL, "", "job", "image", path); !errors.Is(err, context.Canceled) {
+		t.Fatal("ignored cancellation", err)
 	}
 }

@@ -188,6 +188,7 @@ func (o clientConnOpts) httpClient(baseURL, tlsFP string, timeout time.Duration)
 	transport.ForceAttemptHTTP2 = true
 	transport.MaxIdleConns = 32
 	transport.IdleConnTimeout = 60 * time.Second
+	transport.ResponseHeaderTimeout = 60 * time.Second
 	return &http.Client{
 		Transport: transport,
 		Timeout:   timeout,
@@ -195,6 +196,31 @@ func (o clientConnOpts) httpClient(baseURL, tlsFP string, timeout time.Duration)
 		// or downgrade a pinned HTTPS connection to plaintext.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}, nil
+}
+
+// Share the pinned transport (including its dial and TLS handshake limits)
+// and redirect policy. The request context bounds the lifetime of the body.
+func transferClient(control *http.Client) *http.Client {
+	stream := *control
+	stream.Timeout = 0
+	return &stream
+}
+
+// Companion accepts one client for both JSON calls and streaming requests.
+// Keep the control client's total deadline off blob bodies and WS upgrades.
+type companionTransport struct{ control *http.Client }
+
+func (t companionTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodPut || req.Header.Get("Upgrade") != "" || strings.Contains(req.URL.Path, "/cas/blobs/") {
+		return t.control.Transport.RoundTrip(req)
+	}
+	return t.control.Do(req)
+}
+
+func companionClient(control *http.Client) *http.Client {
+	stream := transferClient(control)
+	stream.Transport = companionTransport{control}
+	return stream
 }
 
 func doJSONRequest(
