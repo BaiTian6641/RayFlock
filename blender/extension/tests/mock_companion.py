@@ -1,0 +1,170 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""A single-threaded local HTTP peer, advanced between Blender timer ticks."""
+
+import base64
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler
+import json
+from pathlib import Path
+import select
+import socket
+import struct
+import tempfile
+import time
+from unittest.mock import patch
+
+from extension import ipc_client
+
+TOKEN = "rf_ipc_test"
+PAYLOAD = bytes([255, 0, 0, 255, 0, 255, 0, 255] * 2)
+DIGEST = "1" * 64
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, code, data=None, seq=None):
+        self.send_response(code)
+        if seq is not None:
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("X-RayFlock-Frame-Seq", str(seq))
+            self.send_header("Content-Length", str(len(data)))
+        elif data is not None:
+            data = json.dumps(data).encode()
+            self.send_header("Transfer-Encoding", "chunked")
+            data = b"%x\r\n" % len(data) + data + b"\r\n0\r\n\r\n"
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if data:
+            self.wfile.write(data)
+
+    def handle_request(self):
+        if self.headers.get("Authorization") != "Bearer " + TOKEN:
+            return self.reply(401, {"code": "UNAUTHORIZED", "message": "Invalid token"})
+        assert self.path.startswith("/ipc/v1/")
+        path = self.path[len("/ipc/v1"):]
+        length = int(self.headers.get("Content-Length", 0))
+        body = json.loads(self.rfile.read(length)) if length else None
+        self.server.log.append((self.command, path, body))
+        key = self.command + " " + path
+        if key == "GET /health":
+            return self.reply(200, {"status": "ok", "manager_url": "https://manager:8443"})
+        if key == "GET /cluster/status":
+            return self.reply(200, {"nodes": [{}], "ready_workers": 1, "total_vram_mb": 24576})
+        if key == "POST /cas/upload-manifest":
+            assert Path(body["files"][0]["local_path"]).is_file()
+            return self.reply(200, {"manifest": {"main_blend_path": body["main_blend_path"]},
+                                    "manifest_hash": DIGEST, "cas_hashes": [DIGEST]})
+        if key == "POST /jobs/submit":
+            assert body["manifest_hash"] == DIGEST
+            return self.reply(201, {"job_id": "j1"})
+        if key == "GET /jobs?limit=3":
+            return self.reply(200, [{"job_id": "j1"}])
+        if key == "POST /sessions/start":
+            self.server.rev = 0
+            return self.reply(201, {"session_id": "s1", "epoch": 2, "latest_rev": 0})
+        if key == "POST /sessions/s1/diff":
+            assert body["class"] in {"HOT", "WARM"}
+            assert body["epoch"] == 2 and body["rev"] > self.server.rev
+            self.server.rev = body["rev"]
+            return self.reply(202, {"queued": True, "epoch": 2, "rev": self.server.rev})
+        if key.startswith("GET /sessions/s1/frame?since_seq="):
+            rev = self.server.rev
+            if not rev or f"since_seq={rev}&" in path:
+                return self.reply(204)
+            fields = (1, 2, 5, 0, 2, rev, 8, 8, 2, 2, 333)
+            if path.endswith("&format=raw"):
+                assert self.headers["Accept"] == "application/octet-stream"
+                return self.reply(200, struct.pack(">4sBBBBIQIIHHI", b"RFVF", *fields) + PAYLOAD, rev)
+            names = ("Version Codec Flags Reserved Epoch Rev SamplesDone SamplesTarget Width "
+                     "Height ElapsedMS").split()
+            result = {"session_id": "s1", "frame_seq": rev, "header": dict(zip(names, fields)),
+                      "payload_size": len(PAYLOAD), "payload_file_path": str(self.server.slot),
+                      "session_state": "WARM", "dropped_stale": 0}
+            self.server.slot.write_bytes(PAYLOAD)
+            if "include_payload=false" not in path:
+                result["payload_base64"] = base64.b64encode(PAYLOAD).decode()
+            return self.reply(200, result)
+        if key in {"POST /sessions/s1/stop", "DELETE /sessions/s1"}:
+            return self.reply(200, {"stopped": True})
+        return self.reply(404, {"message": key})
+
+    do_GET = do_DELETE = do_POST = handle_request
+
+
+class Peer:
+    def __init__(self):
+        self.log = []
+        self.rev = 0
+        self.client = self.server = self.listener = None
+
+    def pump(self):
+        if self.listener and not self.server and select.select([self.listener], [], [], 0)[0]:
+            self.server, _ = self.listener.accept()
+        if self.server and select.select([self.server], [], [], 0)[0]:
+            with self.server:
+                self.server.settimeout(0.2)
+                Handler(self.server, self.address, self)
+            self.server = None
+
+    def run(self, operation):
+        while True:
+            try:
+                next(operation)
+            except StopIteration as result:
+                return result.value
+            self.pump()
+            time.sleep(0.001)
+
+    def pair(self, family, kind):
+        # Connected sockets exercise the real HTTP bytes, nonblocking send,
+        # receive, chunked decoding and EOF even when bind(2) is sandboxed.
+        assert family == self.family and kind == socket.SOCK_STREAM
+        client, self.server = socket.socketpair()
+        expected = self.address
+
+        class Connected(socket.socket):
+            def connect_ex(self, address):
+                assert address == expected
+                return 0
+
+        return Connected(fileno=client.detach(), family=socket.AF_UNIX)
+
+    @contextmanager
+    def serve(self, unix, paired=False):
+        with tempfile.TemporaryDirectory() as folder:
+            self.slot = Path(folder) / "session_s1_latest.rgba8"
+            self.family = socket.AF_UNIX if unix else socket.AF_INET
+            self.address = str(Path(folder) / "ipc") if unix else ("127.0.0.1", 4567 if paired else 0)
+            try:
+                if not paired:
+                    self.listener = socket.socket(self.family, socket.SOCK_STREAM)
+                    self.listener.bind(self.address)
+                    self.listener.listen()
+                    self.address = self.listener.getsockname()
+                info = {"token": TOKEN, "transport": "unix" if unix else "tcp"}
+                if unix:
+                    info["socket_path"] = self.address
+                    self.endpoint = "http+unix://" + self.address
+                else:
+                    info["address"] = "%s:%s" % self.address
+                    self.endpoint = "http://" + info["address"]
+                self.discovery = Path(folder) / "discovery.json"
+                self.discovery.write_text(json.dumps(info))
+                if paired:
+                    with patch.object(ipc_client, "socket", wraps=socket) as module:
+                        module.socket = self.pair
+                        module.AF_INET, module.AF_UNIX = socket.AF_INET, socket.AF_UNIX
+                        module.SOCK_STREAM = socket.SOCK_STREAM
+                        module.SOL_SOCKET, module.SO_ERROR = socket.SOL_SOCKET, socket.SO_ERROR
+                        yield self
+                else:
+                    yield self
+            finally:
+                if self.listener:
+                    self.listener.close()
+                if self.server:
+                    self.server.close()
