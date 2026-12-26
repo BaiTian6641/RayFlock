@@ -2,6 +2,8 @@
 package protocol
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"path"
 	"strings"
@@ -133,5 +135,46 @@ func ValidateManifest(m Manifest) error {
 	if !mainFound {
 		return fmt.Errorf("%w: main_blend_path %q missing from manifest entries", ErrInvalidRequest, mainPath)
 	}
+	for _, note := range m.PreFlightNotes {
+		trimmed := strings.TrimSpace(note)
+		if strings.HasPrefix(strings.ToUpper(trimmed), "MISSING:") {
+			return fmt.Errorf("%w: incomplete asset closure (%s)", ErrInvalidRequest, trimmed)
+		}
+	}
 	return nil
+}
+
+// ManifestsEqual compares two manifests after normalizing optional empty vs nil slices.
+func ManifestsEqual(a, b Manifest) bool {
+	if len(a.PreFlightNotes) == 0 {
+		a.PreFlightNotes = nil
+	}
+	if len(b.PreFlightNotes) == 0 {
+		b.PreFlightNotes = nil
+	}
+	if len(a.Entries) == 0 {
+		a.Entries = nil
+	}
+	if len(b.Entries) == 0 {
+		b.Entries = nil
+	}
+	ab, aerr := json.Marshal(a)
+	bb, berr := json.Marshal(b)
+	return aerr == nil && berr == nil && bytes.Equal(ab, bb)
+}
+
+// NormalizeFrameCodecName validates and canonicalizes a live-session RFVF codec name.
+func NormalizeFrameCodecName(raw string) (string, bool) {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "", "WEBP_SDR8":
+		return "WEBP_SDR8", true
+	case "RGBA8_RAW":
+		return "RGBA8_RAW", true
+	case "RGBA16F_ZSTD":
+		return "RGBA16F_ZSTD", true
+	case "PNG_SDR8":
+		return "PNG_SDR8", true
+	default:
+		return "", false
+	}
 }

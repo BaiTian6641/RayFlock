@@ -251,7 +251,7 @@ type WorkerPolicy struct {
 	VRAMReservedUserMB *int64            `json:"vram_reserved_user_mb,omitempty"`
 	CPUThreadLimit     *int              `json:"cpu_thread_limit,omitempty"`
 	AllowAutoexec      *bool             `json:"allow_autoexec,omitempty"`
-	EnabledGPUUUIDs    []string          `json:"enabled_gpu_uuids,omitempty"`
+	EnabledGPUUUIDs    []string          `json:"enabled_gpu_uuids"`
 	SharedMounts       map[string]string `json:"shared_mounts,omitempty"`
 }
 
@@ -563,14 +563,15 @@ type WarmSession struct {
 }
 
 type CreateSessionRequest struct {
-	Name           string       `json:"name"`
-	ManifestHash   string       `json:"manifest_hash"`
-	BlenderVersion string       `json:"blender_version"`
-	Engine         RenderEngine `json:"engine"`
-	PreferredWorker string      `json:"preferred_worker,omitempty"`
-	CASHashes      []string     `json:"cas_hashes,omitempty"`
-	ResolutionX    int          `json:"resolution_x,omitempty"`
-	ResolutionY    int          `json:"resolution_y,omitempty"`
+	Name            string       `json:"name"`
+	ManifestHash    string       `json:"manifest_hash"`
+	BlenderVersion  string       `json:"blender_version"`
+	Engine          RenderEngine `json:"engine"`
+	PreferredWorker string       `json:"preferred_worker,omitempty"`
+	CASHashes       []string     `json:"cas_hashes,omitempty"`
+	ResolutionX     int          `json:"resolution_x,omitempty"`
+	ResolutionY     int          `json:"resolution_y,omitempty"`
+	Codec           string       `json:"codec,omitempty"` // WEBP_SDR8, RGBA8_RAW, RGBA16F_ZSTD, PNG_SDR8
 }
 
 type SessionPatch struct {
@@ -712,13 +713,14 @@ type TaskProgress struct {
 }
 
 type TaskExecResult struct {
-	OutputPath    string   `json:"output_path"`
-	Passes        []string `json:"passes,omitempty"`
-	PeakVRAMMB    int64    `json:"peak_vram_mb"`
-	DurationMS    int64    `json:"duration_ms"`
-	SamplesPerSec float64  `json:"samples_per_sec"`
-	ErrorClass    ErrorClass `json:"error_class,omitempty"`
-	ErrorDetail   string   `json:"error_detail,omitempty"`
+	OutputPath      string     `json:"output_path"`
+	FileOutputPaths []string   `json:"file_output_paths,omitempty"`
+	Passes          []string   `json:"passes,omitempty"`
+	PeakVRAMMB      int64      `json:"peak_vram_mb"`
+	DurationMS      int64      `json:"duration_ms"`
+	SamplesPerSec   float64    `json:"samples_per_sec"`
+	ErrorClass      ErrorClass `json:"error_class,omitempty"`
+	ErrorDetail     string     `json:"error_detail,omitempty"`
 }
 
 type FinalizeSliceInput struct {
@@ -758,20 +760,23 @@ type WarmSessionStartSpec struct {
 	GPUUUIDs      []string    `json:"gpu_uuids,omitempty"`
 	ResolutionX   int         `json:"resolution_x"`
 	ResolutionY   int         `json:"resolution_y"`
+	Codec         string      `json:"codec,omitempty"`
 	AllowAutoexec bool        `json:"allow_autoexec"`
 }
 
 // Worker WebSocket control messages (Manager <-> Worker).
 type WorkerServerMsg struct {
-	Type           string                `json:"type"` // assign_task, cancel_task, start_session, session_diff, session_resync, stop_session, policy_update, ping
-	Task           *Task                 `json:"task,omitempty"`
-	Job            *Job                  `json:"job,omitempty"`
-	Slices         []SampleContribution  `json:"slices,omitempty"`
-	CancelTaskID   string                `json:"cancel_task_id,omitempty"`
-	Session        *WarmSession          `json:"session,omitempty"`
-	Diff           *SessionDiff          `json:"diff,omitempty"`
-	Policy         *WorkerPolicy         `json:"policy,omitempty"`
-	Timestamp      time.Time             `json:"timestamp"`
+	Type            string               `json:"type"` // hello_ack, assign_task, cancel_task, start_session, session_diff, session_resync, stop_session, policy_update, ping
+	Task            *Task                `json:"task,omitempty"`
+	Job             *Job                 `json:"job,omitempty"`
+	Slices          []SampleContribution `json:"slices,omitempty"`
+	CancelTaskID    string               `json:"cancel_task_id,omitempty"`
+	Session         *WarmSession         `json:"session,omitempty"`
+	SessionCodec    string               `json:"session_codec,omitempty"`
+	Diff            *SessionDiff         `json:"diff,omitempty"`
+	Policy          *WorkerPolicy        `json:"policy,omitempty"`
+	AdminPublicKeys [][]byte             `json:"admin_public_keys,omitempty"`
+	Timestamp       time.Time            `json:"timestamp"`
 }
 
 type WorkerClientMsg struct {

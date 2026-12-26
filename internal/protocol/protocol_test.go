@@ -123,4 +123,25 @@ func TestValidateManifest(t *testing.T) {
 	if err := ValidateManifest(collision); !errors.Is(err, ErrPathCaseCollision) {
 		t.Fatalf("expected ErrPathCaseCollision, got %v", err)
 	}
+
+	incomplete := good
+	incomplete.PreFlightNotes = []string{"MISSING: //textures/missing.png"}
+	if err := ValidateManifest(incomplete); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("expected ErrInvalidRequest for MISSING preflight note, got %v", err)
+	}
+
+	a := good
+	a.PreFlightNotes = nil
+	b := good
+	b.PreFlightNotes = []string{}
+	if !ManifestsEqual(a, b) {
+		t.Fatal("ManifestsEqual should treat nil and empty PreFlightNotes identically")
+	}
+
+	if got, ok := NormalizeFrameCodecName("rgba16f_zstd"); !ok || got != "RGBA16F_ZSTD" {
+		t.Fatalf("NormalizeFrameCodecName HDR failed: %q %v", got, ok)
+	}
+	if _, ok := NormalizeFrameCodecName("INVALID_CODEC"); ok {
+		t.Fatal("NormalizeFrameCodecName accepted invalid codec")
+	}
 }
