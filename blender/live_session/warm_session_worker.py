@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """WarmSessionStartSpec plus codec, frame_path (or frame_fd), optional cas_root and snapshots.
-stdin accepts {"cmd":"apply_diff","diff":SessionDiff}, cancel, resync, ping and shutdown.
-stdout carries JSON events. The binary stream uses a uint32 BE length before each RFVF.
+stdin accepts Go's {"type":"diff","diff":SessionDiff}, apply_diff, cancel, resync, ping and shutdown.
+stdout carries JSON events (stderr when stdout is reserved for length-prefixed RFVF).
 """
 
 from datetime import datetime, timezone
@@ -66,7 +66,11 @@ def frame_stream(config):
     if config.get("frame_addr"):
         return _TCPFrameWriter(config["frame_addr"])
     if config.get("frame_mode") == "stdout":
-        return os.fdopen(os.dup(1), "wb")
+        # Go reads a binary length starting at byte zero. Keep JSON and Blender
+        # render logs off this descriptor, including during snapshot loading.
+        stream = os.fdopen(os.dup(1), "wb")
+        os.dup2(2, 1)
+        return stream
     if "frame_fd" in config:
         return os.fdopen(os.dup(config["frame_fd"]), "wb")
     path = Path(config.get("frame_path") or config.get("frame_output_path") or
@@ -81,6 +85,10 @@ def load_snapshot(config):
     scene.render.use_persistent_data = True
     scene.render.use_border = False
     scene.render.resolution_percentage = 100
+    # A session may override just one axis, leaving the other at snapshot size.
+    for field in ("resolution_x", "resolution_y"):
+        if field in config:
+            setattr(scene.render, field, patches.integer(config[field], 4, 65535))
     if scene.render.engine == "CYCLES":
         compat.configure_cycles_sampling(scene, config.get("seed", scene.cycles.seed),
                                          config.get("samples", 2), False, 0, 0)
@@ -98,12 +106,13 @@ def revision(data, default_epoch):
 
 class Session:
     def __init__(self, config):
+        config = {**config.get("session", {}), **config}
         self.config = config
         self.session_id = config.get("session_id", "")
         self.root = Path(config.get("cas_root") or Path(config.get("sandbox_dir", ".")) / "cas").resolve()
         codec = config.get("codec", "WEBP_SDR8")
-        self.codec = frames.CODECS[codec.upper()] if isinstance(codec, str) else codec
-        if self.codec not in frames.CODECS.values():
+        self.codec = frames.CODECS.get(codec.upper()) if isinstance(codec, str) else codec
+        if type(self.codec) is not int or self.codec not in frames.CODECS.values():
             raise ValueError("unsupported RFVF codec")
         self.latest = revision({"rev": config.get("latest_rev", 0)}, config.get("epoch", 1))
         self.pending = None
@@ -138,6 +147,7 @@ class Session:
             bpy.ops.wm.read_factory_settings(use_empty=False)
         self.scene = load_snapshot(config)
         self.config = config
+        self.check_resolution({})
         self.latest = (epoch, 0)
         self.pending = None
         self.event("resync_done")
@@ -155,7 +165,7 @@ class Session:
             if self.pending == key:
                 self.pending = None
             self.event("canceled", key)
-        elif action == "apply_diff":
+        elif action in ("diff", "apply_diff"):
             diff = cmd.get("diff", {k: v for k, v in cmd.items() if k not in ("cmd", "type")})
             if not isinstance(diff, dict) or diff.get("session_id", self.session_id) != self.session_id:
                 raise ValueError("invalid session diff")
@@ -187,7 +197,10 @@ class Session:
                 self.event("error", message=str(error))
 
     def run(self, queue, stream, folder):
-        self.event("ready", state="WARM", codec=self.codec)
+        render = self.scene.render
+        self.event("ready", state="WARM", codec=self.codec,
+                   codec_name=next(name for name, code in frames.CODECS.items() if code == self.codec),
+                   resolution_x=render.resolution_x, resolution_y=render.resolution_y)
         while self.pending or not self.closing:
             self.drain(queue, block=self.pending is None)
             if not self.pending:
@@ -218,10 +231,10 @@ class Session:
 
 def main():
     config = common.read_spec()
-    session = Session(config)
     commands = Queue()
     shm = "/dev/shm" if sys.platform.startswith("linux") and os.access("/dev/shm", os.W_OK) else None
     with tempfile.TemporaryDirectory(dir=shm) as folder, frame_stream(config) as stream:
+        session = Session(config)
         reader = threading.Thread(target=read_commands, args=(commands,), daemon=True)
         reader.start()
         session.run(commands, stream, Path(folder))

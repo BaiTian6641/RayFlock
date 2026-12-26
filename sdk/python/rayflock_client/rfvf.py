@@ -46,7 +46,7 @@ FRAME_FLAG_DENOISED: int = 1 << 1
 FRAME_FLAG_HAS_ALPHA: int = 1 << 2
 FRAME_FLAG_DISPLAY_REFERRED: int = 1 << 3
 
-MAX_FRAME_PAYLOAD_BYTES: int = 64 * 1024 * 1024
+MAX_PAYLOAD = MAX_FRAME_PAYLOAD_BYTES = 64 << 20
 
 _HEADER_STRUCT = struct.Struct(">4sBBBBIQIIHHI")
 _REV_STRUCT = struct.Struct(">IQ")
@@ -99,19 +99,21 @@ class RFVFFrame:
     payload: bytes
 
 
+def _validate(version: int, codec: int, flags: int, reserved: int, size: int) -> None:
+    if version != RFVF_VERSION:
+        raise RFVFError(f"unsupported RFVF version {version}")
+    if codec not in VALID_FRAME_CODECS:
+        raise RFVFError(f"unknown RFVF frame codec {codec}")
+    if reserved != 0 or flags & ~0x0F:
+        raise RFVFError("invalid RFVF reserved byte or flags")
+    if size > MAX_PAYLOAD:
+        raise RFVFError(f"payload exceeds max {MAX_PAYLOAD} bytes ({size})")
+
+
 def encode_rfvf(header: RFVFHeader, payload: Union[bytes, bytearray, memoryview]) -> bytes:
     """Serialize an RFVFHeader and payload into exact 36-byte big-endian wire format."""
     version = RFVF_VERSION if header.version == 0 else header.version
-    if version != RFVF_VERSION:
-        raise RFVFError(f"unsupported RFVF version {version}")
-    if header.codec not in VALID_FRAME_CODECS:
-        raise RFVFError(f"unknown RFVF frame codec 0x{header.codec:02x}")
-
-    payload_bytes = bytes(payload)
-    if len(payload_bytes) > MAX_FRAME_PAYLOAD_BYTES:
-        raise RFVFError(
-            f"payload exceeds max {MAX_FRAME_PAYLOAD_BYTES} bytes ({len(payload_bytes)})"
-        )
+    _validate(version, header.codec, header.flags, header.reserved, memoryview(payload).nbytes)
 
     try:
         hdr_bytes = _HEADER_STRUCT.pack(
@@ -131,12 +133,12 @@ def encode_rfvf(header: RFVFHeader, payload: Union[bytes, bytearray, memoryview]
     except struct.error as exc:
         raise RFVFError(f"RFVF header field out of range: {exc}") from exc
 
-    return hdr_bytes + payload_bytes
+    return hdr_bytes + bytes(payload)
 
 
 def decode_rfvf(raw: Union[bytes, bytearray, memoryview]) -> RFVFFrame:
     """Parse and validate a 36-byte big-endian RFVF binary frame."""
-    view = memoryview(raw)
+    view = memoryview(raw).cast("B")
     if len(view) < RFVF_HEADER_SIZE:
         raise RFVFError(f"short RFVF frame ({len(view)} < {RFVF_HEADER_SIZE})")
 
@@ -157,14 +159,7 @@ def decode_rfvf(raw: Union[bytes, bytearray, memoryview]) -> RFVFFrame:
 
     if magic != RFVF_MAGIC:
         raise RFVFError(f"bad RFVF magic {magic!r}")
-    if version != RFVF_VERSION:
-        raise RFVFError(f"unsupported RFVF version {version}")
-    if codec not in VALID_FRAME_CODECS:
-        raise RFVFError(f"unsupported RFVF codec 0x{codec:02x}")
-
-    payload_len = len(view) - RFVF_HEADER_SIZE
-    if payload_len > MAX_FRAME_PAYLOAD_BYTES:
-        raise RFVFError(f"RFVF payload too large ({payload_len} > {MAX_FRAME_PAYLOAD_BYTES})")
+    _validate(version, codec, flags, reserved, len(view) - RFVF_HEADER_SIZE)
 
     hdr = RFVFHeader(
         version=version,
@@ -184,9 +179,10 @@ def decode_rfvf(raw: Union[bytes, bytearray, memoryview]) -> RFVFFrame:
 
 def peek_rfvf_revision(raw: Union[bytes, bytearray, memoryview]) -> Tuple[int, int]:
     """Extract (epoch, rev) from a raw RFVF frame without copying payload bytes."""
-    view = memoryview(raw)
-    if len(view) < RFVF_HEADER_SIZE or bytes(view[0:4]) != RFVF_MAGIC or view[4] != RFVF_VERSION:
+    view = memoryview(raw).cast("B")
+    if len(view) < RFVF_HEADER_SIZE or view[:4] != RFVF_MAGIC:
         raise RFVFError("invalid RFVF frame header")
+    _validate(view[4], view[5], view[6], view[7], len(view) - RFVF_HEADER_SIZE)
     epoch, rev = _REV_STRUCT.unpack_from(view, 8)
     return int(epoch), int(rev)
 

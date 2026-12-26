@@ -4,13 +4,16 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import replace
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import socket
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from rayflock_client import (
     FRAME_CODEC_PNG_SDR8,
@@ -18,6 +21,7 @@ from rayflock_client import (
     FRAME_FLAG_DENOISED,
     FRAME_FLAG_DISPLAY_REFERRED,
     FRAME_FLAG_FINAL,
+    MAX_FRAME_PAYLOAD_BYTES,
     RFVF_HEADER_SIZE,
     RFVF_VERSION,
     RFVFError,
@@ -343,6 +347,31 @@ class TestRFVFParity(unittest.TestCase):
             with self.assertRaises(RFVFError):
                 decode_rfvf(raw)
 
+    def test_reserved_flags_codecs_and_size(self) -> None:
+        head = RFVFHeader(1, 7, 11, 1, 1, 1, 1, 42, flags=0x0F)
+        for codec in range(1, 5):
+            valid = replace(head, codec=codec)
+            self.assertEqual(decode_rfvf(encode_rfvf(valid, b"rgba")).header, valid)
+        for field, offset, value in (("codec", 5, 0), ("codec", 5, 5),
+                                     ("reserved", 7, 1), ("flags", 6, 0x10), ("flags", 6, 0x80)):
+            with self.subTest(field=field, value=value):
+                with self.assertRaises(RFVFError):
+                    encode_rfvf(replace(head, **{field: value}), b"x")
+                bad = bytearray(encode_rfvf(head, b"x"))
+                bad[offset] = value
+                for read in (decode_rfvf, peek_rfvf_revision):
+                    with self.assertRaises(RFVFError):
+                        read(bad)
+        self.assertEqual(MAX_FRAME_PAYLOAD_BYTES, 64 << 20)
+        large = bytearray(RFVF_HEADER_SIZE + MAX_FRAME_PAYLOAD_BYTES + 1)
+        large[:RFVF_HEADER_SIZE] = encode_rfvf(head, b"")
+        self.assertEqual(peek_rfvf_revision(memoryview(large)[:-1]), (7, 11))
+        with self.assertRaises(RFVFError):
+            encode_rfvf(head, memoryview(large)[RFVF_HEADER_SIZE:])
+        for read in (decode_rfvf, peek_rfvf_revision):
+            with self.assertRaises(RFVFError):
+                read(large)
+
     def test_monotonic_revision_guard(self) -> None:
         guard = RFVFRevisionGuard()
         guard.advance_target(1, 5)
@@ -364,16 +393,30 @@ class TestRFVFParity(unittest.TestCase):
 class TestRayFlockClient(unittest.TestCase):
     def setUp(self) -> None:
         self.state = _MockManagerState()
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(self.state))
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
+        handler = _make_handler(self.state)
+        try:
+            self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        except PermissionError:
+            # Sandboxed test runners may prohibit bind(). Keep the same HTTP
+            # handler, request bytes and responses on already connected sockets.
+            self.server = ThreadingHTTPServer(("127.0.0.1", 12345), handler, bind_and_activate=False)
+            self.addCleanup(self.server.server_close)
+            connection = patch("http.client.HTTPConnection.connect", lambda conn: self._connect_pair(conn))
+            connection.start()
+            self.addCleanup(connection.stop)
+        else:
+            self.addCleanup(self.server.server_close)
+            self.addCleanup(self.server.shutdown)
+            threading.Thread(target=self.server.serve_forever, daemon=True).start()
         host, port = self.server.server_address
         self.base_url = f"http://{host}:{port}"
         self.client = RayFlockClient(self.base_url, token=self.state.expected_token, timeout=5.0)
 
-    def tearDown(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
+    def _connect_pair(self, conn):
+        self.assertEqual((conn.host, conn.port), self.server.server_address)
+        conn.sock, peer = socket.socketpair()
+        conn.sock.settimeout(conn.timeout)
+        self.server.process_request(peer, self.server.server_address)
 
     def test_full_client_lifecycle(self) -> None:
         # 1. Health & nodes & policy.

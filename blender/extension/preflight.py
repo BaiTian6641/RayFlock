@@ -2,9 +2,19 @@
 """Read-only preflight, portable job descriptions and a disposable snapshot."""
 
 from dataclasses import dataclass
+import importlib.util
+import inspect
+import json
+import os
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
 
 import bpy
+
+from . import standalone
 
 
 def version_string():
@@ -62,11 +72,10 @@ def inspect_scene(scene, live_image=None, version=None):
     crypto = any(getattr(layer, "use_pass_cryptomatte_" + kind, False)
                  for layer in scene.view_layers for kind in ("object", "material", "asset"))
     osl = _uses_osl(scene)
-    dirty = [im.name for im in bpy.data.images
-             if im != live_image and im.source != "VIEWER" and im.is_dirty]
+    dirty = [im.name for im in standalone.dirty_images() if im != live_image]
     notes = []
     if dirty:
-        notes.append("Save or pack modified images before submitting · " + ", ".join(dirty))
+        notes.append("Include unsaved images in snapshot · " + ", ".join(dirty))
     if crypto:
         notes.append("Cryptomatte requires full-frame rendering")
     if osl:
@@ -138,36 +147,108 @@ def render_set_request(jobs):
                          for job in jobs]}
 
 
-def save_snapshot(path):
-    result = bpy.ops.wm.save_as_mainfile(filepath=str(path), copy=True,
-                                         relative_remap=False, compress=False)
-    if "FINISHED" not in result or not Path(path).is_file():
-        raise RuntimeError("Could not export a RayFlock snapshot")
-
-
-def upload_request(folder, notes):
-    """Keep project-relative paths intact. The Companion owns hashing and CAS."""
-    main = "rayflock_snapshot.blend"
-    snapshot = Path(folder) / main
-    files = {main: {"virtual_path": main, "local_path": str(snapshot), "category": "blend"}}
-    project = Path(bpy.data.filepath).parent.resolve() if bpy.data.filepath else None
-    bundled = Path(bpy.utils.system_resource("DATAFILES"))
-    runtime_paths = {im.filepath for im in bpy.data.images if getattr(im, "is_runtime_data", False)}
-    for path in sorted(set(bpy.utils.blend_paths(packed=False))):
-        if not path or path in runtime_paths or Path(path).is_relative_to(bundled):
+def _tracer_path(scripts_dir):
+    for root in (scripts_dir, os.environ.get("RAYFLOCK_BLENDER_SCRIPTS"), Path(__file__).resolve().parents[1]):
+        if not root:
             continue
-        if not path.startswith("//"):
-            # Absolute workstation paths cannot be resolved by a portable
-            # snapshot. Never silently send an arbitrary file outside the project.
-            raise ValueError(f"Pack the asset or make it project-relative · {path}")
-        local = Path(bpy.path.abspath(path)).resolve()
-        if not project or not local.is_relative_to(project) or not local.is_file():
-            raise ValueError(f"Pack or resolve the external asset {path}")
-        virtual = local.relative_to(project).as_posix()
-        if virtual == main:
-            raise ValueError(f"Snapshot name collides with {path}")
-        files[virtual] = {"virtual_path": virtual, "local_path": str(local),
-                          "category": "linked_blend" if virtual.endswith(".blend") else ""}
-    save_snapshot(snapshot)
-    return {"main_blend_path": main, "blender_version": version_string(),
-            "files": list(files.values()), "preflight_notes": notes}
+        # Never search relative to a potentially untrusted .blend or working directory.
+        directory = Path(root).expanduser()
+        if not directory.is_absolute() or str(root).startswith("//"):
+            raise ValueError("Choose an absolute, trusted RayFlock scripts directory")
+        path = directory / "asset_tracer" / "tracer.py"
+        if path.is_file():
+            return path.resolve()
+    return None
+
+
+def _load_tracer(path):
+    name = __package__ + "._asset_tracer"
+    previous = sys.modules.get(name)
+    if previous and Path(previous.__file__) == path:
+        return previous
+    # Switching script directories must also switch the relative helper imports.
+    for key in list(sys.modules):
+        if key == name or key.startswith(name + "."):
+            del sys.modules[key]
+    spec = importlib.util.spec_from_file_location(name, path, submodule_search_locations=[str(path.parent)])
+    tracer = importlib.util.module_from_spec(spec)
+    sys.modules[name] = tracer
+    try:
+        spec.loader.exec_module(tracer)
+    except Exception:
+        del sys.modules[name]
+        raise
+    return tracer
+
+
+def _run_child(command, env):
+    # No pipe backpressure while the timer yields. Closing the task also stops
+    # the snapshot writer before TemporaryDirectory removes its staging tree.
+    with tempfile.TemporaryFile() as log, subprocess.Popen(
+            command, env=env, stdout=log, stderr=subprocess.STDOUT) as process:
+        deadline = time.monotonic() + 300
+        try:
+            while process.poll() is None:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Blender snapshot processing timed out")
+                yield
+        finally:
+            if process.poll() is None:
+                process.kill()
+        if process.returncode:
+            log.seek(max(0, log.tell() - 2048))
+            raise RuntimeError("Blender snapshot failed · " + log.read().decode(errors="replace"))
+
+
+def _traced_request(folder, notes, tracer, report):
+    if not report["ok"]:
+        raise RuntimeError("RayFlock asset tracing failed")
+    missing = report["preflight"]["missing_files"]
+    if missing:
+        raise ValueError("Resolve missing assets before submitting · " + ", ".join(missing))
+
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    tracer.validate_manifest(manifest)
+    files = []
+    for entry in manifest["entries"]:
+        # Only the private staging tree is authoritative for local paths. Companion
+        # hashes these bytes again and returns the canonical manifest and CAS pins.
+        sha = entry["sha256"]
+        blob = folder / "blobs" / sha[:2] / sha
+        if (not blob.is_file() or blob.resolve() != blob
+                or blob.stat().st_size != entry["size_bytes"]):
+            raise ValueError(f"Missing or invalid staged asset · {entry['virtual_path']}")
+        files.append({"virtual_path": entry["virtual_path"], "category": entry["category"],
+                      "local_path": str(blob)})
+    request = {"main_blend_path": manifest["main_blend_path"], "files": files,
+               "blender_version": manifest["blender_version"],
+               "preflight_notes": list(dict.fromkeys([*notes, *manifest.get("preflight_notes", [])]))}
+    if manifest.get("ocio_config_path"):
+        request["ocio_config_path"] = manifest["ocio_config_path"]
+    return request
+
+
+def prepare_upload(folder, notes, scripts_dir=""):
+    folder = Path(folder).resolve()
+    path = _tracer_path(scripts_dir)
+    if path:
+        tracer = _load_tracer(path)
+        if "background_runner" in inspect.signature(tracer.trace_current_blend).parameters:
+            report = yield from tracer.trace_current_blend(
+                folder, in_process=False, smart_unpack=True, background_runner=_run_child)
+        else:
+            # Older separately installed scripts only offer a blocking entry point.
+            report = tracer.trace_current_blend(folder, in_process=False, smart_unpack=True)
+        return _traced_request(folder, notes, tracer, report)
+    return (yield from standalone.upload_request(folder, notes, version_string(), _run_child))
+
+
+def upload_request(folder, notes, scripts_dir=""):
+    """Synchronous entry point for headless callers without a Blender timer."""
+    steps = prepare_upload(folder, notes, scripts_dir)
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
+        time.sleep(0.025)

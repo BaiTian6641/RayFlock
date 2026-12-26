@@ -138,6 +138,7 @@ def parse_ocio_config(text: str) -> tuple[list[str], dict[str, str], list[str]]:
             if p and p not in search_paths:
                 search_paths.append(p)
 
+    transform = None
     idx = 0
     total = len(lines)
     while idx < total:
@@ -199,11 +200,14 @@ def parse_ocio_config(text: str) -> tuple[list[str], dict[str, str], list[str]]:
                     break
             continue
 
-        # FileTransform src: references (both flow and block YAML forms)
-        for m in _SRC_FLOW_RE.finditer(raw_line):
-            ref = m.group(1) or m.group(2) or m.group(3)
-            if ref:
-                add_ref(ref)
+        # ColorSpaceTransform and DisplayViewTransform also use src, but name
+        # a color space. Only FileTransform refers to a file (flow or block).
+        tag = re.search(r"!<(\w+Transform)>", raw_line)
+        if tag:
+            transform = tag.group(1)
+        if transform == "FileTransform":
+            for m in _SRC_FLOW_RE.finditer(raw_line):
+                add_ref(m.group(1) or m.group(2) or m.group(3))
 
         # Fallback: any explicit LUT/ICC file path reference on the line
         for m in _GENERIC_LUT_REF_RE.finditer(raw_line):

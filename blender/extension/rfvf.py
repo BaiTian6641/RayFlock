@@ -30,7 +30,7 @@ class Frame:
     def __post_init__(self):
         if self.version != 1 or self.codec not in (WEBP, RGBA8, RGBA16F_ZSTD, PNG):
             raise ValueError("Unsupported RFVF version or codec")
-        if self.reserved or self.flags & ~15 or not self.width or not self.height:
+        if self.reserved != 0 or self.flags & ~0x0F or not self.width or not self.height:
             raise ValueError("Invalid RFVF reserved fields or dimensions")
         if not 0 < len(self.payload) <= MAX_PAYLOAD:
             raise ValueError("Invalid RFVF payload length")
@@ -39,12 +39,13 @@ class Frame:
 
 
 def parse_frame(raw, seq=0):
+    raw = memoryview(raw).cast("B")
     if not HEADER.size <= len(raw) <= HEADER.size + MAX_PAYLOAD:
         raise ValueError("Invalid RFVF frame length")
     magic, *fields = HEADER.unpack_from(raw)
     if magic != b"RFVF":
         raise ValueError("Invalid RFVF magic")
-    return Frame(*fields, raw[HEADER.size:], seq)
+    return Frame(*fields, bytes(raw[HEADER.size:]), seq)
 
 
 def parse_poll(response):
@@ -53,6 +54,8 @@ def parse_poll(response):
     if not 0 < size <= MAX_PAYLOAD:
         raise ValueError("Invalid frame slot length")
     if response.get("payload_base64"):
+        if len(response["payload_base64"]) != 4 * ((size + 2) // 3):
+            raise ValueError("Invalid encoded frame slot length")
         data = base64.b64decode(response["payload_base64"], validate=True)
     else:
         with open(response["payload_file_path"], "rb") as stream:

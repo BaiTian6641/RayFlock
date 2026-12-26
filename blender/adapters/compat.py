@@ -127,24 +127,25 @@ def device_block(device, info):
 
 
 def configure_cycles_device(scene, preferred_backend, gpu_uuids=None, cpu_threads=0):
-    """Select exactly the requested Cycles persistent device IDs. Never silently use CPU."""
+    """None allows the preferred backend. An explicit empty allowlist selects CPU."""
     backend = (preferred_backend or "CPU").upper()
     scene.render.threads_mode = "FIXED" if cpu_threads else "AUTO"
     if cpu_threads:
         scene.render.threads = cpu_threads
-    if backend == "CPU":
+    # Apply the owner's opt-out before probing or setting a possibly absent backend.
+    if backend == "CPU" or (gpu_uuids is not None and len(gpu_uuids) == 0):
         scene.cycles.device = "CPU"
-        return backend
+        return "CPU"
     prefs = bpy.context.preferences.addons["cycles"].preferences
     prefs.compute_device_type = backend
     prefs.refresh_devices()
-    requested = set(gpu_uuids or ())
+    requested = set() if gpu_uuids is None else set(gpu_uuids)
     hardware = nvidia_devices(prefs.devices)
     selected = set()
     for device in prefs.devices:
         info = hardware.get(device.id, {})
         ids = {device.id, info.get("uuid", device.id)}
-        device.use = device.type == backend and (not requested or bool(ids & requested))
+        device.use = device.type == backend and (gpu_uuids is None or bool(ids & requested))
         if device.use:
             blocked = device_block(device, info)
             if blocked:

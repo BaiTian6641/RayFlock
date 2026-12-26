@@ -203,6 +203,7 @@ class TestOCIOAndUSDUnit(unittest.TestCase):
                     "    name: sRGB_view",
                     "    from_scene_reference: !<GroupTransform>",
                     "      children:",
+                    "        - !<ColorSpaceTransform> {src: Linear Rec.709, dst: sRGB}",
                     "        - !<FileTransform> {src: srgb_to_lin.spi1d, direction: inverse}",
                     "        - !<FileTransform> {src: ../external_luts/grade.cube}",
                     "",
@@ -346,6 +347,39 @@ def _ensure_mat_node_tree(mat):
     return mat.node_tree
 
 
+def _check_dirty_packed_image(root: Path) -> None:
+    from asset_tracer import tracer
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    original = root / "red.png"
+    _write_png(original, (1, 0, 0, 1))
+    image = bpy.data.images.load(str(original))
+    image.use_fake_user = True
+    image.pack()
+    packed = bytes(image.packed_file.data)
+    image.pixels[:] = [0, 1, 0, 1] * (16 * 16)
+    assert image.is_dirty and bytes(image.packed_file.data) == packed
+
+    report = tracer.trace_current_blend(
+        root / "stage", smart_unpack=True, smart_unpack_min_bytes=1, in_process=False
+    )
+    assert image.is_dirty and bytes(image.packed_file.data) == packed
+    assert report["preflight"]["dirty_images_extracted"] == [image.name]
+    assert not report["preflight"]["unpacked_assets"]
+    entry, = (e for e in report["manifest"]["entries"] if e["category"] == "image")
+    sha = entry["sha256"]
+    blob = Path(report["blobs_dir"]) / sha[:2] / sha
+    assert sha == sha256_bytes(blob.read_bytes()) != sha256_bytes(packed)
+
+    # Check the actual relocated texture through the rewritten datablock as well.
+    sandbox = root / "sandbox"
+    main, _ = tracer.materialize_sandbox_from_blobs(report["manifest_path"], report["blobs_dir"], sandbox)
+    bpy.ops.wm.open_mainfile(filepath=str(main), load_ui=False, use_scripts=False)
+    traced = bpy.data.images["red.png"]
+    assert traced.packed_file is None and traced.filepath == "//" + entry["virtual_path"]
+    assert list(traced.pixels[:]) == [0, 1, 0, 1] * (16 * 16)
+
+
 def _run_blender_e2e_suite() -> None:
     import numpy as np
     import PyOpenColorIO as ocio  # type: ignore[import-not-found]
@@ -353,6 +387,7 @@ def _run_blender_e2e_suite() -> None:
 
     with tempfile.TemporaryDirectory(prefix="rf_stream_k_e2e_") as tmp_root:
         root = Path(tmp_root).resolve()
+        _check_dirty_packed_image(root)
         src_dir = root / "src_project"
         tex_dir = src_dir / "textures"
         seq_dir = src_dir / "seq"

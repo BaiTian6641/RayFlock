@@ -27,17 +27,15 @@ def _redraw():
 
 def _client(context):
     prefs = preferences(context)
-    return CompanionClient.from_file(prefs.endpoint.strip(), bpy.path.abspath(prefs.token_file))
+    token_file = bpy.path.abspath(prefs.token_file) if prefs.token_file else ""
+    return CompanionClient.from_file(prefs.endpoint.strip(), token_file)
 
 
 def _upload(client, reports):
-    notes = []
-    for report in reports:
-        if report.dirty_images:
-            raise ValueError(report.notes[0])
-        notes.extend(report.notes)
+    notes = list(dict.fromkeys(note for report in reports for note in report.notes))
+    scripts_dir = preferences(bpy.context).rayflock_scripts_dir
     with tempfile.TemporaryDirectory(prefix="rayflock-submit-") as folder:
-        request = preflight.upload_request(folder, list(dict.fromkeys(notes)))
+        request = yield from preflight.prepare_upload(folder, notes, scripts_dir)
         return (yield from client.upload_manifest(request))
 
 

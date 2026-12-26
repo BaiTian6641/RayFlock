@@ -20,7 +20,12 @@ class RayFlockPreferences(bpy.types.AddonPreferences):
     )
     token_file: StringProperty(
         name="Token or Discovery File", subtype="FILE_PATH",
-        description="Companion secret file or discovery JSON with address and token",
+        description="Leave blank to find rayflock/companion.json in your user configuration directory",
+    )
+    rayflock_scripts_dir: StringProperty(
+        name="RayFlock Scripts", subtype="DIR_PATH",
+        description="Trusted absolute path to the Blender scripts containing asset_tracer. "
+                    "Leave blank to use RAYFLOCK_BLENDER_SCRIPTS or the sibling scripts",
     )
     fidelity_tier: EnumProperty(
         name="Fidelity",
@@ -46,6 +51,7 @@ class RayFlockPreferences(bpy.types.AddonPreferences):
         layout.use_property_split = True
         layout.prop(self, "endpoint")
         layout.prop(self, "token_file")
+        layout.prop(self, "rayflock_scripts_dir")
         layout.prop(self, "fidelity_tier")
         layout.prop(self, "live_mode")
         layout.prop(self, "follow_viewport")
