@@ -145,3 +145,45 @@ func TestValidateManifest(t *testing.T) {
 		t.Fatal("NormalizeFrameCodecName accepted invalid codec")
 	}
 }
+
+func TestTileFrameWireFormat(t *testing.T) {
+	h := TileFrameHeader{
+		BinaryFrameHeader: BinaryFrameHeader{Version: 1, Codec: FrameCodecPNGSDR8, Flags: FrameFlagFinal, Epoch: 7,
+			Rev: 1<<48 + 5, SamplesDone: 4, SamplesTarget: 8, Width: 320, Height: 180, ElapsedMS: 1234},
+		TileID: 5, TotalTiles: 16, TileX: 320, TileY: 180, CanvasW: 1280, CanvasH: 720, WorkerSlot: 2,
+	}
+	payload := []byte("pixels")
+	raw, err := EncodeTileFrame(h, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := EncodeBinaryFrame(h.BinaryFrameHeader, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []byte{0, 5, 0, 16, 1, 64, 0, 180, 5, 0, 2, 208, 2, 0, 0, 0}
+	if string(raw[:4]) != "RFVT" || !bytes.Equal(raw[4:36], full[4:36]) || !bytes.Equal(raw[36:52], want) ||
+		!bytes.Equal(raw[52:], payload) || !IsTileFrame(raw) || IsTileFrame(full) {
+		t.Fatalf("bad RFVT layout: %x", raw)
+	}
+	if got, err := DecodeTileFrameHeader(raw); err != nil || got != h {
+		t.Fatalf("header %+v: %v", got, err)
+	}
+	for _, buf := range [][]byte{raw[:52], full[:36]} {
+		if epoch, rev, err := PeekFrameRevision(buf); err != nil || epoch != h.Epoch || rev != h.Rev {
+			t.Fatalf("peek: %d %d %v", epoch, rev, err)
+		}
+	}
+	for n := range RFVTHeaderSize {
+		if _, _, err := PeekFrameRevision(raw[:n]); !errors.Is(err, ErrInvalidFrame) {
+			t.Fatalf("accepted %d bytes", n)
+		}
+	}
+	for _, pos := range []int{0, 4, 5, 7, 36, 40, 51} {
+		bad := bytes.Clone(raw)
+		bad[pos] = 255
+		if _, err := DecodeTileFrameHeader(bad); !errors.Is(err, ErrInvalidFrame) {
+			t.Errorf("accepted corruption at byte %d", pos)
+		}
+	}
+}

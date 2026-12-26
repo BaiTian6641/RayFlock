@@ -545,6 +545,33 @@ type TaskFailure struct {
 }
 
 // Warm Live Session types.
+type TileRegion struct {
+	TileID     int `json:"tile_id,omitempty"`
+	TotalTiles int `json:"total_tiles,omitempty"`
+	X          int `json:"x,omitempty"`
+	Y          int `json:"y,omitempty"`
+	Width      int `json:"width,omitempty"`
+	Height     int `json:"height,omitempty"`
+	CanvasW    int `json:"canvas_w,omitempty"`
+	CanvasH    int `json:"canvas_h,omitempty"`
+	OverscanPx int `json:"overscan_px,omitempty"`
+	WorkerSlot int `json:"worker_slot,omitempty"`
+}
+
+type SessionWorkerInfo struct {
+	WorkerID string `json:"worker_id,omitempty"`
+	Label    string `json:"label,omitempty"`
+	ColorHex string `json:"color_hex,omitempty"`
+	Slot     int    `json:"slot,omitempty"`
+}
+
+type TileGridSpec struct {
+	Cols       int                 `json:"cols,omitempty"`
+	Rows       int                 `json:"rows,omitempty"`
+	OverscanPx int                 `json:"overscan_px,omitempty"`
+	Workers    []SessionWorkerInfo `json:"workers,omitempty"`
+}
+
 type WarmSession struct {
 	SessionID        string       `json:"session_id"`
 	Name             string       `json:"name"`
@@ -561,6 +588,9 @@ type WarmSession struct {
 	CreatedBy        string       `json:"created_by"`
 	CreatedAt        time.Time    `json:"created_at"`
 	UpdatedAt        time.Time    `json:"updated_at"`
+
+	WorkerIDs []string      `json:"worker_ids,omitempty"`
+	TileGrid  *TileGridSpec `json:"tile_grid,omitempty"`
 }
 
 type CreateSessionRequest struct {
@@ -569,6 +599,10 @@ type CreateSessionRequest struct {
 	BlenderVersion  string       `json:"blender_version"`
 	Engine          RenderEngine `json:"engine"`
 	PreferredWorker string       `json:"preferred_worker,omitempty"`
+	Tiled           bool         `json:"tiled,omitempty"`
+	TileCols        int          `json:"tile_cols,omitempty"`
+	TileRows        int          `json:"tile_rows,omitempty"`
+	OverscanPx      int          `json:"overscan_px,omitempty"`
 	CASHashes       []string     `json:"cas_hashes,omitempty"`
 	ResolutionX     int          `json:"resolution_x,omitempty"`
 	ResolutionY     int          `json:"resolution_y,omitempty"`
@@ -637,6 +671,7 @@ type WorldPatch struct {
 }
 
 type SessionDiff struct {
+	Tile         *TileRegion            `json:"tile,omitempty"`
 	SessionID    string                 `json:"session_id"`
 	Epoch        uint64                 `json:"epoch"`
 	Rev          uint64                 `json:"rev"`
@@ -656,12 +691,18 @@ type SessionDiff struct {
 
 type SessionEvent struct {
 	SessionID string       `json:"session_id"`
-	Type      string       `json:"type"` // state_changed, ack_rev, resync_started, resync_done, error, closed
+	Type      string       `json:"type"` // state_changed, ack_rev, resync_started, resync_done, tile_assigned, tile_completed, worker_disconnected, error, closed
 	State     SessionState `json:"state,omitempty"`
 	Epoch     uint64       `json:"epoch,omitempty"`
 	Rev       uint64       `json:"rev,omitempty"`
 	Message   string       `json:"message,omitempty"`
 	Timestamp time.Time    `json:"timestamp"`
+
+	WorkerID  string              `json:"worker_id,omitempty"`
+	ColorHex  string              `json:"color_hex,omitempty"`
+	Tile      *TileRegion         `json:"tile,omitempty"`
+	ElapsedMS uint32              `json:"elapsed_ms,omitempty"`
+	Workers   []SessionWorkerInfo `json:"workers,omitempty"`
 }
 
 // Artifacts & Audit events.

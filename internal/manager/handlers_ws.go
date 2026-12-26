@@ -22,7 +22,7 @@ const (
 // handleWorkerWS handles `WS /api/v1/ws/worker`.
 // Workers authenticate with a worker bearer token (`rf_wrk_...`), exchange
 // WorkerClientMsg JSON envelopes (hello, heartbeat, task_progress, task_complete,
-// task_failed, session_event, pong), stream 36-byte RFVF binary frames for active
+// task_failed, session_event, pong), stream RFVF or RFVT frames for active
 // warm sessions, and receive WorkerServerMsg commands pushed from Scheduler & SessionCoordinator.
 func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 	principal, ok := s.authenticate(w, r, false, "worker:connect", protocol.RoleWorker, protocol.RoleAdmin)
@@ -38,7 +38,7 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 	}
 	s.wsWG.Add(1)
 	defer s.wsWG.Done()
-	conn.SetReadLimit(int64(protocol.RFVFHeaderSize + protocol.MaxFramePayloadBytes))
+	conn.SetReadLimit(int64(protocol.RFVTHeaderSize + protocol.MaxFramePayloadBytes))
 
 	connCtx, cancelConn := context.WithCancel(r.Context())
 	wc := &workerConn{
@@ -197,7 +197,18 @@ func (s *Server) handleWorkerSessionEvent(ctx context.Context, wc *workerConn, e
 		return false
 	}
 	sess, err := s.store.GetSession(ctx, ev.SessionID)
-	if err != nil || sess.AssignedWorkerID != wc.workerID || (ev.Epoch != 0 && ev.Epoch != sess.Epoch) {
+	if err != nil || (ev.Epoch != 0 && ev.Epoch != sess.Epoch) {
+		return false
+	}
+	if !s.sessionMember(sess, wc.workerID) {
+		// A secondary's lease is already gone when it acknowledges a stop.
+		wc.mu.RLock()
+		draining := wc.drainingSessions[ev.SessionID]
+		wc.mu.RUnlock()
+		if draining && ev.Type == "closed" {
+			wc.endSession(ev.SessionID, true)
+			return true
+		}
 		return false
 	}
 	// The Manager can persist CLOSED/EXPIRED before the worker drains its
@@ -385,7 +396,7 @@ func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
 
 // handleSessionWS handles `WS /api/v1/ws/sessions/{id}`.
 // Receives declarative SessionDiff JSON text frames, routes them to SessionCoordinator,
-// and streams back 36-byte RFVF binary frames (WS BinaryMessage) plus SessionEvent JSON
+// and streams back RFVF or RFVT binary frames (WS BinaryMessage) plus SessionEvent JSON
 // control messages (WS TextMessage).
 func (s *Server) handleSessionWS(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.authenticate(w, r, true, "sessions:write", protocol.RoleAdmin, protocol.RoleClient); !ok {

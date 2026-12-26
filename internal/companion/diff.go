@@ -15,6 +15,7 @@ func mergeHot(dst *protocol.SessionDiff, src protocol.SessionDiff) {
 	update(&dst.ResolutionX, src.ResolutionX)
 	update(&dst.ResolutionY, src.ResolutionY)
 	update(&dst.Denoise, src.Denoise)
+	update(&dst.Tile, src.Tile)
 	if src.Camera != nil {
 		c := *src.Camera
 		if prev := dst.Camera; prev != nil && prev.Name == c.Name {

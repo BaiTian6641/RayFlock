@@ -2,10 +2,14 @@
 package worker
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/BaiTian6641/RayFlock/internal/contracts"
 	"github.com/BaiTian6641/RayFlock/internal/protocol"
@@ -139,4 +143,52 @@ func TestWarmTerminalFailuresAndResync(t *testing.T) {
 	close(crashed.events)
 	close(crashed.frames)
 	closed("live", "unexpectedly")
+}
+
+func TestSameRevisionTilesReachWarmSubprocess(t *testing.T) {
+	reader, writer := net.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	if err := reader.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	h := &subprocessWarmSessionHandle{stdin: writer}
+	s := &activeWarmSession{session: protocol.WarmSession{SessionID: "tiled", Epoch: 1}, wake: make(chan struct{}, 1), ready: true}
+	a := &WorkerAgent{activeSession: s}
+	done := make(chan error, 1)
+	go func() { done <- a.writeSessionCommands(t.Context(), s, h) }()
+	dec := json.NewDecoder(reader)
+	for i := range 2 {
+		tile := protocol.TileRegion{TileID: i, TotalTiles: 2, X: i * 16, Width: 16, Height: 16, CanvasW: 32, CanvasH: 16, WorkerSlot: 1}
+		diff := protocol.SessionDiff{SessionID: "tiled", Epoch: 1, Rev: 7, Class: protocol.DiffHot, Tile: &tile}
+		a.handleServerMessage(t.Context(), protocol.WorkerServerMsg{Type: "session_diff", Diff: &diff})
+		var cmd struct {
+			Cmd  string
+			Diff protocol.SessionDiff
+		}
+		if err := dec.Decode(&cmd); err != nil || cmd.Cmd != "apply_diff" || cmd.Diff.Rev != 7 || cmd.Diff.Tile == nil || *cmd.Diff.Tile != tile {
+			t.Fatalf("command %d: %+v %v", i, cmd, err)
+		}
+	}
+	a.stopWarmSession(&s.session)
+	if err := awaitValue(t, done); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLengthPrefixedTileFrame(t *testing.T) {
+	raw, err := protocol.EncodeTileFrame(protocol.TileFrameHeader{
+		BinaryFrameHeader: protocol.BinaryFrameHeader{Codec: 1, Epoch: 2, Rev: 7, Width: 4, Height: 4},
+		TileID:            1, TotalTiles: 2, TileX: 4, CanvasW: 8, CanvasH: 4,
+	}, []byte("pixels"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire bytes.Buffer
+	if err := WriteLengthPrefixedRFVF(&wire, raw); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ReadLengthPrefixedRFVF(&wire); err != nil || !bytes.Equal(got, raw) {
+		t.Fatalf("frame %x: %v", got, err)
+	}
 }

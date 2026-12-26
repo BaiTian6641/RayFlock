@@ -98,7 +98,7 @@ func (a *WorkerAgent) startWarmSession(parent context.Context, msg protocol.Work
 	}
 	a.mu.Unlock()
 	if prev != nil {
-		// RFVF carries no session ID. Join the pump, handle and terminal
+		// Neither frame format carries a session ID. Join the pump, handle and terminal
 		// event write before even advertising the next session in a heartbeat.
 		<-prev.done
 	}
@@ -336,6 +336,7 @@ func (a *WorkerAgent) forwardSessionDiff(diff protocol.SessionDiff) {
 	if s == nil || s.stopping || diff.SessionID != s.session.SessionID || diff.Epoch != s.session.Epoch {
 		return
 	}
+	// Track the cancel fence separately. Successive tiles share a revision.
 	s.latestRev = max(s.latestRev, diff.Rev)
 	s.pending = append(s.pending, sessionCommand{diff: &diff})
 	s.notify()

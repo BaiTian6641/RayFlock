@@ -729,7 +729,7 @@ func (e *SubprocessBlenderExecutor) runSimpleBlenderScript(
 	return stdoutBuf.String(), nil
 }
 
-// WriteLengthPrefixedRFVF writes `[4-byte big-endian length][36B RFVF header + payload]`.
+// WriteLengthPrefixedRFVF writes a big-endian length followed by an RFVF or RFVT frame.
 func WriteLengthPrefixedRFVF(w io.Writer, frame []byte) error {
 	if _, _, err := protocol.PeekFrameRevision(frame); err != nil {
 		return err
@@ -743,15 +743,14 @@ func WriteLengthPrefixedRFVF(w io.Writer, frame []byte) error {
 	return err
 }
 
-// ReadLengthPrefixedRFVF reads `[4-byte big-endian length][36B RFVF header + payload]`
-// and validates the 36-byte RFVF header magic and bounds.
+// ReadLengthPrefixedRFVF reads one length-prefixed RFVF or RFVT frame.
 func ReadLengthPrefixedRFVF(r io.Reader) ([]byte, error) {
 	var lenBuf [4]byte
 	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
 		return nil, err
 	}
 	n := binary.BigEndian.Uint32(lenBuf[:])
-	maxLen := uint32(protocol.RFVFHeaderSize + protocol.MaxFramePayloadBytes)
+	maxLen := uint32(protocol.RFVTHeaderSize + protocol.MaxFramePayloadBytes)
 	if n < protocol.RFVFHeaderSize || n > maxLen {
 		return nil, fmt.Errorf("%w: invalid length-prefixed frame size %d", protocol.ErrInvalidFrame, n)
 	}
@@ -761,6 +760,9 @@ func ReadLengthPrefixedRFVF(r io.Reader) ([]byte, error) {
 	}
 	if _, _, err := protocol.PeekFrameRevision(frame); err != nil {
 		return nil, err
+	}
+	if !protocol.IsTileFrame(frame) && n > protocol.RFVFHeaderSize+protocol.MaxFramePayloadBytes {
+		return nil, protocol.ErrInvalidFrame
 	}
 	return frame, nil
 }

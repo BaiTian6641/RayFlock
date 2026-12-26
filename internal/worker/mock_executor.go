@@ -543,7 +543,7 @@ func (m *MockBlenderExecutor) RunFinalize(ctx context.Context, spec protocol.Fin
 }
 
 // StartWarmSession returns a deterministic MockWarmSessionHandle that emits real
-// 36-byte RFVF binary frames honoring SendDiff monotonic rev preemption and CancelRevision.
+// RFVF frames and RFVT tiles honoring revision preemption and CancelRevision.
 func (m *MockBlenderExecutor) StartWarmSession(ctx context.Context, spec protocol.WarmSessionStartSpec) (contracts.WarmSessionHandle, error) {
 	m.sessionCalls.Add(1)
 	if err := ctx.Err(); err != nil {
@@ -595,7 +595,7 @@ func (m *MockBlenderExecutor) StartWarmSession(ctx context.Context, spec protoco
 }
 
 // MockWarmSessionHandle simulates a warm Blender live-viewport daemon with monotonic
-// (epoch, rev) preemption, CancelRevision suppression, and 36B RFVF binary emission.
+// (epoch, rev) preemption and CancelRevision suppression.
 type MockWarmSessionHandle struct {
 	sessionID  string
 	width      uint16
@@ -606,6 +606,7 @@ type MockWarmSessionHandle struct {
 	mu            sync.Mutex
 	latestEpoch   uint64
 	latestRev     uint64
+	tileSamples   int
 	canceledEpoch uint64
 	canceledRev   uint64
 	pendingDiff   *protocol.SessionDiff
@@ -640,6 +641,13 @@ func (h *MockWarmSessionHandle) SendDiff(ctx context.Context, diff protocol.Sess
 		return nil
 	}
 	diff.Epoch = epoch
+	if diff.Tile != nil {
+		if diff.Samples != nil {
+			h.tileSamples = *diff.Samples
+		} else if h.tileSamples != 0 {
+			diff.Samples = new(h.tileSamples)
+		}
+	}
 	h.latestEpoch = epoch
 	h.latestRev = diff.Rev
 	diffCopy := diff
@@ -679,7 +687,7 @@ func (h *MockWarmSessionHandle) CancelRevision(ctx context.Context, epoch uint64
 	return nil
 }
 
-// Frames returns the channel of encoded 36-byte RFVF binary frames.
+// Frames returns the channel of encoded viewport frames.
 func (h *MockWarmSessionHandle) Frames() <-chan []byte {
 	return h.frames
 }
@@ -746,7 +754,7 @@ func (h *MockWarmSessionHandle) renderDiff(ctx context.Context, diff protocol.Se
 	}
 
 	steps := h.steps
-	if steps < 1 {
+	if steps < 1 || diff.Tile != nil {
 		steps = 1
 	}
 
@@ -789,8 +797,19 @@ func (h *MockWarmSessionHandle) renderDiff(ctx context.Context, diff protocol.Se
 			Height:        height,
 			ElapsedMS:     uint32(time.Since(started).Milliseconds()),
 		}
-		payload := synthPNGBytes(16, 16, byte((diff.Rev+uint64(step))%251))
-		raw, err := protocol.EncodeBinaryFrame(hdr, payload)
+		seed := byte((diff.Rev + uint64(step)) % 251)
+		var raw []byte
+		var err error
+		if t := diff.Tile; t != nil {
+			hdr.Width, hdr.Height = uint16(t.Width), uint16(t.Height)
+			raw, err = protocol.EncodeTileFrame(protocol.TileFrameHeader{
+				BinaryFrameHeader: hdr, TileID: uint16(t.TileID), TotalTiles: uint16(t.TotalTiles),
+				TileX: uint16(t.X), TileY: uint16(t.Y), CanvasW: uint16(t.CanvasW), CanvasH: uint16(t.CanvasH),
+				WorkerSlot: uint8(t.WorkerSlot),
+			}, synthPNGBytes(t.Width, t.Height, seed))
+		} else {
+			raw, err = protocol.EncodeBinaryFrame(hdr, synthPNGBytes(16, 16, seed))
+		}
 		if err != nil {
 			return
 		}

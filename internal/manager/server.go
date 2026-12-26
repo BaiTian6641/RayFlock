@@ -60,6 +60,12 @@ type workerSessionEventHandler interface {
 	HandleWorkerEvent(ctx context.Context, worker string, ev protocol.SessionEvent) error
 }
 
+type tiledSessions interface {
+	workerSessionEventHandler
+	LeasedSession(workerID string) string
+	SessionTiles(*protocol.WarmSession)
+}
+
 type sessionExpirer interface {
 	ExpireStaleSessions(ctx context.Context) ([]protocol.WarmSession, error)
 }
@@ -499,21 +505,23 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.started {
-		s.mu.Unlock()
 		return errors.New("manager server already started")
 	}
 	if s.stopped {
-		s.mu.Unlock()
 		return errors.New("manager server already shut down")
 	}
 
 	rawLn, err := net.Listen("tcp", s.cfg.ListenAddr)
 	if err != nil {
-		s.mu.Unlock()
 		return fmt.Errorf("listen %q: %w", s.cfg.ListenAddr, err)
 	}
+	s.serveLocked(ctx, rawLn)
+	return nil
+}
 
+func (s *Server) serveLocked(ctx context.Context, rawLn net.Listener) {
 	boundAddr := rawLn.Addr().String()
 	port := protocol.DefaultManagerPort
 	if tcpAddr, ok := rawLn.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 {
@@ -580,9 +588,6 @@ func (s *Server) Start(ctx context.Context) error {
 		defer s.wg.Done()
 		s.maintenanceLoop(runCtx)
 	}()
-
-	s.mu.Unlock()
-	return nil
 }
 
 // Shutdown gracefully stops the Manager HTTP/TLS server, active WebSockets,
@@ -888,6 +893,19 @@ func (s *Server) closeSessionIDsOnDisconnect(ctx context.Context, workerID strin
 		return
 	}
 	for _, sid := range sessionIDs {
+		if tiles, ok := s.sessions.(tiledSessions); ok && tiles.LeasedSession(workerID) == sid {
+			// Route a lost connection through the same per-worker termination
+			// path as a Blender exit. Only losing the primary closes the grid.
+			sess, err := s.store.GetSession(ctx, sid)
+			if err == nil {
+				err = tiles.HandleWorkerEvent(ctx, workerID, protocol.SessionEvent{Type: "closed", SessionID: sid,
+					Epoch: sess.Epoch, Rev: sess.LatestRev, Message: "worker disconnected"})
+			}
+			if err != nil {
+				s.logger.Warn("detach tiled worker", "worker_id", workerID, "session_id", sid, "error", err)
+			}
+			continue
+		}
 		if cerr := s.sessions.CloseSession(ctx, sid, "assigned worker disconnected"); cerr != nil {
 			s.logger.Warn("close session on worker disconnect", "worker_id", workerID, "session_id", sid, "error", cerr)
 		} else {
@@ -901,6 +919,9 @@ func (s *Server) closeSessionIDsOnDisconnect(ctx context.Context, workerID strin
 
 // Lock-free check called by Scheduler while holding Scheduler.mu; never acquires workerMu.
 func (s *Server) isWorkerLiveBusy(workerID string) bool {
+	if tiles, ok := s.sessions.(tiledSessions); ok && tiles.LeasedSession(workerID) != "" {
+		return true
+	}
 	v, ok := s.workerConns.Load(workerID)
 	if !ok {
 		return false
@@ -909,15 +930,23 @@ func (s *Server) isWorkerLiveBusy(workerID string) bool {
 	return ok && wc != nil && wc.liveBusy.Load()
 }
 
-// RFVF carries no session ID. Recheck the authoritative assignment even for
+// Viewport frames carry no session ID. Recheck the authoritative assignment even for
 // cached IDs, since ownership can change after hello or a heartbeat.
 func (s *Server) workerOwnsSession(ctx context.Context, workerID, sessionID string) bool {
 	if workerID == "" || sessionID == "" {
 		return false
 	}
 	sess, err := s.store.GetSession(ctx, sessionID)
-	return err == nil && sess.AssignedWorkerID == workerID &&
+	return err == nil && s.sessionMember(sess, workerID) &&
 		sess.State != protocol.SessionClosed && sess.State != protocol.SessionExpired
+}
+
+func (s *Server) sessionMember(sess protocol.WarmSession, workerID string) bool {
+	if sess.AssignedWorkerID == workerID {
+		return true
+	}
+	tiles, ok := s.sessions.(tiledSessions)
+	return ok && tiles.LeasedSession(workerID) == sess.SessionID
 }
 
 func (s *Server) cancelAllWorkerConns() {

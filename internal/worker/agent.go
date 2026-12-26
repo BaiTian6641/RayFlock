@@ -303,7 +303,7 @@ func (a *WorkerAgent) runSessionOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	conn.SetReadLimit(int64(protocol.RFVFHeaderSize + protocol.MaxFramePayloadBytes))
+	conn.SetReadLimit(int64(protocol.RFVTHeaderSize + protocol.MaxFramePayloadBytes))
 
 	a.mu.Lock()
 	a.wsConn = conn

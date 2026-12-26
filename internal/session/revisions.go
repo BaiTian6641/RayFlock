@@ -77,6 +77,9 @@ func (c *Coordinator) ApplyDiff(ctx context.Context, id string, d protocol.Sessi
 		return err
 	}
 	c.hub.track(s)
+	if t := c.tiled[id]; t != nil {
+		return c.queueTiles(t, s, d)
+	}
 	if b == nil {
 		b = &batch{}
 	}
@@ -180,6 +183,15 @@ func (c *Coordinator) ResyncSnapshot(ctx context.Context, id, hash string, epoch
 		return err
 	}
 	c.discard(id)
+	if t := c.tiled[id]; t != nil {
+		s.WorkerIDs, s.TileGrid = t.session.WorkerIDs, t.session.TileGrid
+		t.session = s
+		t.scene = protocol.SessionDiff{ResolutionX: t.scene.ResolutionX, ResolutionY: t.scene.ResolutionY}
+		t.queue = nil
+		for _, w := range t.workers {
+			w.active, w.ready, w.sent = nil, false, false
+		}
+	}
 	c.hub.track(s)
 	c.hub.notify(protocol.SessionEvent{Type: "resync_started", SessionID: id, Epoch: epoch, State: s.State, Timestamp: c.now()}, false)
 	err = c.send(s, "session_resync", nil)
@@ -199,13 +211,18 @@ func (c *Coordinator) HandleWorkerEvent(ctx context.Context, worker string, ev p
 	if err != nil {
 		return err
 	}
-	if worker == "" || s.AssignedWorkerID != worker {
+	t := c.tiled[s.SessionID]
+	if worker == "" || (s.AssignedWorkerID != worker && (t == nil || t.workers[worker] == nil)) {
 		return protocol.ErrForbidden
 	}
 	if s.State == protocol.SessionClosed || s.State == protocol.SessionExpired {
 		return protocol.ErrStaleLease
 	}
 	starting := s.State == protocol.SessionProvisioning || s.State == protocol.SessionResyncing
+	if t != nil {
+		starting = !t.workers[worker].ready
+		ev.WorkerID = worker
+	}
 	// Process exits can carry the launch revision even after newer edits
 	// queue. For errors without a state, recognize startup failure and the
 	// worker's explicit unexpected-exit diagnostic. Patch errors stay live.
@@ -219,11 +236,21 @@ func (c *Coordinator) HandleWorkerEvent(ctx context.Context, worker string, ev p
 		return protocol.ErrConflict
 	}
 	if terminal {
+		if t != nil && worker != s.AssignedWorkerID {
+			return c.detachWorker(t, worker)
+		}
 		s.State = protocol.SessionClosed
 		if err := c.store.UpdateSessionState(context.WithoutCancel(ctx), s.SessionID, protocol.SessionPatch{State: &s.State}); err != nil {
 			return err
 		}
-		return c.endStream(ctx, s, ev)
+		if t != nil {
+			for _, id := range t.session.WorkerIDs[1:] {
+				target := s
+				target.AssignedWorkerID = id
+				err = errors.Join(err, c.sendMessage(target, protocol.WorkerServerMsg{Type: "stop_session"}))
+			}
+		}
+		return errors.Join(err, c.endStream(ctx, s, ev))
 	}
 	if !c.now().Before(s.LeaseExpiresAt) {
 		return protocol.ErrStaleLease
@@ -232,9 +259,15 @@ func (c *Coordinator) HandleWorkerEvent(ctx context.Context, worker string, ev p
 	if ev.Rev != s.LatestRev && (!starting || !ready) {
 		return protocol.ErrConflict
 	}
+	if t != nil && ready {
+		return c.tileReady(ctx, t, worker, ev)
+	}
 	patch := protocol.SessionPatch{}
 	switch ev.Type {
 	case "ack_rev":
+		if t != nil && s.AppliedRev == ev.Rev {
+			return nil
+		}
 		patch.AppliedRev = &ev.Rev
 	case "state_changed", "resync_done":
 		if ev.Type == "resync_done" {

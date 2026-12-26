@@ -19,6 +19,7 @@ type frameHub struct {
 
 type stream struct {
 	workerID   string
+	tiled      bool
 	ready      bool
 	epoch, rev uint64
 	expiry     time.Time
@@ -29,6 +30,16 @@ type subscription struct {
 	frames chan []byte
 	ctrl   chan protocol.SessionEvent
 	stop   func() bool
+}
+
+func (sub *subscription) discardFrames() {
+	for {
+		select {
+		case <-sub.frames:
+		default:
+			return
+		}
+	}
 }
 
 // Every producer holds the hub lock. A subscriber may drain the channel
@@ -54,16 +65,13 @@ func (h *frameHub) track(s protocol.WarmSession) {
 	defer h.mu.Unlock()
 	st := h.streams[s.SessionID]
 	if st == nil {
-		st = &stream{subs: make(map[*subscription]struct{})}
+		st = &stream{subs: make(map[*subscription]struct{}), tiled: s.TileGrid != nil}
 		h.streams[s.SessionID] = st
 	}
 	ready := s.State == protocol.SessionWarm || s.State == protocol.SessionRendering
 	if !ready || st.workerID != s.AssignedWorkerID || st.epoch != s.Epoch || st.rev != s.LatestRev {
 		for sub := range st.subs {
-			select {
-			case <-sub.frames:
-			default:
-			}
+			sub.discardFrames()
 		}
 	}
 	st.workerID, st.ready = s.AssignedWorkerID, ready
@@ -94,10 +102,7 @@ func (st *stream) remove(sub *subscription) {
 	}
 	delete(st.subs, sub)
 	sub.stop()
-	select {
-	case <-sub.frames:
-	default:
-	}
+	sub.discardFrames()
 	close(sub.frames)
 	close(sub.ctrl)
 }
@@ -116,7 +121,19 @@ func (c *Coordinator) SubscribeFrames(ctx context.Context, id string) (<-chan []
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	st := h.streams[id]
-	sub := &subscription{frames: make(chan []byte, 1), ctrl: make(chan protocol.SessionEvent, 8)}
+	frameCap, ctrlCap := 1, 8
+	if t := c.tiled[id]; t != nil {
+		// A revision can publish each tile once. Reserve a whole grid so
+		// concurrent completions never evict a different part of the image.
+		grid := t.session.TileGrid
+		frameCap = max(32, grid.Cols*grid.Rows)
+		ctrlCap = 2*frameCap + len(grid.Workers) + 8
+	}
+	sub := &subscription{frames: make(chan []byte, frameCap), ctrl: make(chan protocol.SessionEvent, ctrlCap)}
+	if t := c.tiled[id]; t != nil {
+		sub.ctrl <- protocol.SessionEvent{Type: "state_changed", SessionID: id, Epoch: s.Epoch, Rev: s.LatestRev,
+			State: s.State, Workers: t.session.TileGrid.Workers, Timestamp: c.now()}
+	}
 	unsub := func() {
 		h.mu.Lock()
 		defer h.mu.Unlock()
@@ -138,6 +155,9 @@ func (c *Coordinator) HandleWorkerFrameFrom(workerID, sessionID string, rawFrame
 }
 
 func (c *Coordinator) handleFrame(workerID, id string, raw []byte) bool {
+	if protocol.IsTileFrame(raw) {
+		return c.handleTile(workerID, id, raw)
+	}
 	epoch, rev, err := protocol.PeekFrameRevision(raw)
 	if err != nil || len(raw) > protocol.RFVFHeaderSize+protocol.MaxFramePayloadBytes ||
 		raw[5] < protocol.FrameCodecWebPSDR8 || raw[5] > protocol.FrameCodecPNGSDR8 {
@@ -149,7 +169,7 @@ func (c *Coordinator) handleFrame(workerID, id string, raw []byte) bool {
 	st := h.streams[id]
 	// Reject unsolicited future revisions as well as stale ones. Only a
 	// committed diff or snapshot can move the viewport forward.
-	if st == nil || !st.ready || (workerID != "" && st.workerID != workerID) ||
+	if st == nil || st.tiled || !st.ready || (workerID != "" && st.workerID != workerID) ||
 		uint64(epoch) != st.epoch || rev != st.rev || !c.now().Before(st.expiry) || len(st.subs) == 0 {
 		return false
 	}

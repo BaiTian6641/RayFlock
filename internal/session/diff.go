@@ -51,10 +51,10 @@ func checkedDiff(id string, d protocol.SessionDiff) (protocol.SessionDiff, error
 	}
 	d.SessionID = id
 	if d.Camera == nil && d.World == nil && len(d.Lights) == 0 && len(d.Objects) == 0 &&
-		len(d.ShaderInputs) == 0 && d.Frame == nil && d.Samples == nil && d.ResolutionX == nil && d.ResolutionY == nil && d.Denoise == nil {
+		len(d.ShaderInputs) == 0 && d.Frame == nil && d.Samples == nil && d.ResolutionX == nil && d.ResolutionY == nil && d.Denoise == nil && d.Tile == nil {
 		return d, invalid
 	}
-	if (d.Samples != nil && *d.Samples < 1) || !validSize(d.ResolutionX) || !validSize(d.ResolutionY) {
+	if (d.Samples != nil && *d.Samples < 1) || !validSize(d.ResolutionX) || !validSize(d.ResolutionY) || (d.Tile != nil && !d.Tile.Valid()) {
 		return d, invalid
 	}
 	if c := d.Camera; c != nil {
@@ -117,6 +117,7 @@ func merge(dst *protocol.SessionDiff, src protocol.SessionDiff) {
 	replace(&dst.ResolutionX, src.ResolutionX)
 	replace(&dst.ResolutionY, src.ResolutionY)
 	replace(&dst.Denoise, src.Denoise)
+	replace(&dst.Tile, src.Tile)
 	if c := src.Camera; c != nil {
 		if old := dst.Camera; old != nil && old.Name == c.Name {
 			if c.MatrixWorld == [16]float64{} {

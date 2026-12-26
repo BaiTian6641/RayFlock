@@ -1103,6 +1103,11 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	if sessions == nil {
 		sessions = []protocol.WarmSession{}
 	}
+	if tiles, ok := s.sessions.(tiledSessions); ok {
+		for i := range sessions {
+			tiles.SessionTiles(&sessions[i])
+		}
+	}
 	writeJSON(w, http.StatusOK, sessions)
 }
 
@@ -1143,6 +1148,9 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.writeDomainError(w, err)
 		return
+	}
+	if tiles, ok := s.sessions.(tiledSessions); ok {
+		tiles.SessionTiles(&sess)
 	}
 	writeJSON(w, http.StatusOK, sess)
 }

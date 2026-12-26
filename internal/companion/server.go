@@ -200,9 +200,8 @@ func (s *CompanionServer) Start(ctx context.Context) (EndpointInfo, error) {
 		}
 	}
 
-	mux := s.buildMux()
 	srv := &http.Server{
-		Handler:           s.authMiddleware(mux),
+		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -267,6 +266,11 @@ func (s *CompanionServer) Close() error {
 	return firstErr
 }
 
+// Handler returns the authenticated local IPC routes.
+func (s *CompanionServer) Handler() http.Handler {
+	return s.authMiddleware(s.buildMux())
+}
+
 func (s *CompanionServer) buildMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ipc/v1/health", s.handleHealth)
@@ -280,6 +284,7 @@ func (s *CompanionServer) buildMux() *http.ServeMux {
 	mux.HandleFunc("POST /ipc/v1/sessions/start", s.handleSessionsStart)
 	mux.HandleFunc("POST /ipc/v1/sessions/{id}/diff", s.handleSessionDiff)
 	mux.HandleFunc("GET /ipc/v1/sessions/{id}/frame", s.handleSessionFrame)
+	mux.HandleFunc("GET /ipc/v1/sessions/{id}/tiles", s.handleSessionTiles)
 	mux.HandleFunc("POST /ipc/v1/sessions/{id}/stop", s.handleSessionStop)
 	mux.HandleFunc("DELETE /ipc/v1/sessions/{id}", s.handleSessionStop)
 	return mux
@@ -591,6 +596,25 @@ func (s *CompanionServer) handleSessionFrame(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *CompanionServer) handleSessionTiles(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	bridge := s.getSession(id)
+	if bridge == nil {
+		writeJSONError(w, http.StatusNotFound, "SESSION_NOT_FOUND", "no active companion bridge for session "+id)
+		return
+	}
+	var since uint64
+	if value := r.URL.Query().Get("since_seq"); value != "" {
+		var err error
+		since, err = strconv.ParseUint(value, 10, 64)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid since_seq")
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, bridge.TilesSince(since))
 }
 
 func (s *CompanionServer) handleSessionStop(w http.ResponseWriter, r *http.Request) {

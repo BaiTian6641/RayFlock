@@ -69,12 +69,14 @@ type Coordinator struct {
 
 	mu      sync.Mutex
 	pending map[string]*batch
+	tiled   map[string]*tileSession
+	leased  sync.Map // worker ID -> tiled session ID, also read by Manager during push
 	hub     frameHub
 }
 
 func New(store contracts.Store, push Push, opts ...Option) *Coordinator {
 	c := &Coordinator{store: store, push: push, now: time.Now, ttl: time.Minute, window: 16 * time.Millisecond,
-		pending: make(map[string]*batch), hub: frameHub{streams: make(map[string]*stream)}}
+		pending: make(map[string]*batch), tiled: make(map[string]*tileSession), hub: frameHub{streams: make(map[string]*stream)}}
 	for _, opt := range opts {
 		opt(c)
 	}
@@ -82,6 +84,14 @@ func New(store contracts.Store, push Push, opts ...Option) *Coordinator {
 }
 
 func (c *Coordinator) send(s protocol.WarmSession, kind string, d *protocol.SessionDiff) error {
+	if t := c.tiled[s.SessionID]; t != nil {
+		var err error
+		for _, id := range t.session.WorkerIDs {
+			s.AssignedWorkerID = id
+			err = errors.Join(err, c.sendMessage(s, protocol.WorkerServerMsg{Type: kind, Diff: d}))
+		}
+		return err
+	}
 	return c.sendMessage(s, protocol.WorkerServerMsg{Type: kind, Diff: d})
 }
 
@@ -176,8 +186,13 @@ func (c *Coordinator) CreateSession(ctx context.Context, r protocol.CreateSessio
 		State: protocol.SessionProvisioning, BlenderVersion: r.BlenderVersion, Engine: r.Engine, Epoch: 1,
 		LeaseExpiresAt: now.Add(c.ttl), CreatedBy: actor, CreatedAt: now, UpdatedAt: now,
 	}
+	var team []protocol.WorkerRecord
 	for _, w := range workers {
-		if busy[w.WorkerID] || w.ActiveTasks != 0 || w.ActiveSessionID != "" || !admission.Eligible(w, job, protocol.TaskRenderFrame, now) {
+		if busy[w.WorkerID] || c.LeasedSession(w.WorkerID) != "" || w.ActiveTasks != 0 || w.ActiveSessionID != "" || !admission.Eligible(w, job, protocol.TaskRenderFrame, now) {
+			continue
+		}
+		if s.AssignedWorkerID != "" {
+			team = append(team, w)
 			continue
 		}
 		s.AssignedWorkerID = w.WorkerID
@@ -189,7 +204,10 @@ func (c *Coordinator) CreateSession(ctx context.Context, r protocol.CreateSessio
 		if err != nil {
 			return protocol.WarmSession{}, err
 		}
-		break
+		if !r.Tiled {
+			break
+		}
+		team = append(team, w)
 	}
 	if s.AssignedWorkerID == "" {
 		return protocol.WarmSession{}, fmt.Errorf("%w: no idle compatible live worker", protocol.ErrConflict)
@@ -208,7 +226,13 @@ func (c *Coordinator) CreateSession(ctx context.Context, r protocol.CreateSessio
 	// populated for clients that already consume the initial HOT settings.
 	job.ManifestHash = r.ManifestHash
 	job.Spec = protocol.JobSpec{Manifest: manifest, CASHashes: hashes, ResolutionX: r.ResolutionX, ResolutionY: r.ResolutionY}
-	if err = c.sendMessage(s, protocol.WorkerServerMsg{Type: "start_session", SessionCodec: codec, Job: &job, Diff: settings}); err != nil {
+	start := protocol.WorkerServerMsg{Type: "start_session", SessionCodec: codec, Job: &job, Diff: settings}
+	if r.Tiled {
+		err = c.startTiles(&s, r, team, start)
+	} else {
+		err = c.sendMessage(s, start)
+	}
+	if err != nil {
 		closed := protocol.SessionClosed
 		cleanup := context.WithoutCancel(ctx)
 		return protocol.WarmSession{}, errors.Join(err, c.store.UpdateSessionState(cleanup, s.SessionID, protocol.SessionPatch{State: &closed}),
@@ -231,6 +255,9 @@ func (c *Coordinator) RenewLease(ctx context.Context, id string) (time.Time, err
 	}
 	if b := c.pending[id]; b != nil {
 		b.s.LeaseExpiresAt = s.LeaseExpiresAt
+	}
+	if t := c.tiled[id]; t != nil {
+		t.session.LeaseExpiresAt = s.LeaseExpiresAt
 	}
 	c.hub.track(s)
 	return s.LeaseExpiresAt, nil
@@ -262,14 +289,15 @@ func (c *Coordinator) CloseSession(ctx context.Context, id, reason string) error
 }
 
 func (c *Coordinator) finish(ctx context.Context, s protocol.WarmSession, reason string) error {
-	err := c.endStream(ctx, s, protocol.SessionEvent{Type: "closed", Rev: s.LatestRev, Message: reason})
-	return errors.Join(err, c.send(s, "stop_session", nil))
+	err := c.send(s, "stop_session", nil)
+	return errors.Join(err, c.endStream(ctx, s, protocol.SessionEvent{Type: "closed", Rev: s.LatestRev, Message: reason}))
 }
 
 // Caller holds c.mu. Publish the final event and retire the stream before
 // any pending timer or replacement session can reach this worker.
 func (c *Coordinator) endStream(ctx context.Context, s protocol.WarmSession, ev protocol.SessionEvent) error {
 	c.discard(s.SessionID)
+	c.releaseTiles(s.SessionID)
 	ev.SessionID, ev.State, ev.Epoch = s.SessionID, s.State, s.Epoch
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = c.now()

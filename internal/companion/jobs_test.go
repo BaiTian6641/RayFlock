@@ -3,7 +3,6 @@ package companion
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -27,7 +26,7 @@ func TestCompanionJobGetCancelAndDownload(t *testing.T) {
 
 	frame1 := 1
 	canceled := false
-	mgr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mgr := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/jobs/job-42":
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -65,10 +64,11 @@ func TestCompanionJobGetCancelAndDownload(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	defer mgr.Close()
+	mgrClient := mgr.Client()
 
 	srv, err := NewCompanionServer(Config{
 		ManagerURL:   mgr.URL,
+		HTTPClient:   mgrClient,
 		ManagerToken: "rf_cli_test",
 		ListenAddr:   "127.0.0.1:0",
 		IPCToken:     "ipc-secret",
@@ -76,10 +76,7 @@ func TestCompanionJobGetCancelAndDownload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ep, err := srv.Start(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	ep, client := startTestIPC(t, srv)
 	defer func() { _ = srv.Close() }()
 
 	base := "http://" + ep.Address
@@ -97,7 +94,7 @@ func TestCompanionJobGetCancelAndDownload(t *testing.T) {
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}

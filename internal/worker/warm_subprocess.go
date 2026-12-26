@@ -22,7 +22,7 @@ import (
 )
 
 // StartWarmSession launches blender/live_session/warm_session_worker.py with a
-// length-prefixed 36-byte RFVF binary frame reader and NDJSON stdin command pipe.
+// length-prefixed RFVF/RFVT reader and NDJSON stdin command pipe.
 func (e *SubprocessBlenderExecutor) StartWarmSession(
 	ctx context.Context,
 	spec protocol.WarmSessionStartSpec,

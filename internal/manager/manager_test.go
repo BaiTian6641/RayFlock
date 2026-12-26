@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -98,7 +99,10 @@ func startTestManager(t *testing.T, opts ...func(*manager.Config)) (*manager.Ser
 		t.Fatalf("second BootstrapAdminToken: got (%q, %v), want (\"\", nil)", dupTok, err)
 	}
 
-	if err := srv.Start(t.Context()); err != nil {
+	client := newTOFUHTTPClient(t, srv.TLSFingerprintSHA256())
+	if err := srv.Start(t.Context()); errors.Is(err, os.ErrPermission) {
+		srv.ServeTestPipe(t.Context(), client)
+	} else if err != nil {
 		t.Fatalf("Server.Start: %v", err)
 	}
 	t.Cleanup(func() {
@@ -109,7 +113,6 @@ func startTestManager(t *testing.T, opts ...func(*manager.Config)) (*manager.Ser
 		}
 	})
 
-	client := newTOFUHTTPClient(t, srv.TLSFingerprintSHA256())
 	t.Cleanup(func() {
 		client.CloseIdleConnections()
 	})
@@ -675,6 +678,7 @@ func TestManagerEndToEndClusterCyclesJobLiveSessionAndDoctor(t *testing.T) {
 
 	// 3. Connect real CompanionServer to Manager and upload scene manifest via Companion IPC.
 	compSrv, err := companion.NewCompanionServer(companion.Config{
+		IPCToken:      "test-ipc-token",
 		ManagerURL:    srv.URL(),
 		ManagerToken:  cliTok,
 		ListenAddr:    "127.0.0.1:0",
@@ -685,7 +689,12 @@ func TestManagerEndToEndClusterCyclesJobLiveSessionAndDoctor(t *testing.T) {
 		t.Fatalf("NewCompanionServer: %v", err)
 	}
 	compEP, err := compSrv.Start(t.Context())
-	if err != nil {
+	compClient := &http.Client{Timeout: 10 * time.Second}
+	if errors.Is(err, os.ErrPermission) {
+		ipc := httptest.NewTestServer(t, compSrv.Handler())
+		compClient = ipc.Client()
+		compEP = companion.EndpointInfo{Address: strings.TrimPrefix(ipc.URL, "http://"), Token: "test-ipc-token"}
+	} else if err != nil {
 		t.Fatalf("CompanionServer.Start: %v", err)
 	}
 	t.Cleanup(func() { _ = compSrv.Close() })
@@ -737,7 +746,6 @@ func TestManagerEndToEndClusterCyclesJobLiveSessionAndDoctor(t *testing.T) {
 	}()
 
 	// 5. Submit distributed STILL_CLUSTER_CYCLES job via Companion IPC proxy -> Manager.
-	compClient := &http.Client{Timeout: 10 * time.Second}
 	var createdJob protocol.Job
 	jobReq := protocol.CreateJobRequest{
 		Name:             "hero-blackwell-macstudio-still",

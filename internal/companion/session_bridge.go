@@ -32,7 +32,7 @@ type CachedFrame struct {
 // SessionBridge owns the Manager WebSocket connection (/api/v1/ws/sessions/{id})
 // in Go so Blender's Python process NEVER runs long-lived network threads.
 // It coalesces outbound diffs non-blockingly and enforces strict monotonic (epoch, rev)
-// filtering on incoming 36-byte RFVF binary frames.
+// filtering on incoming RFVF and RFVT binary frames.
 type SessionBridge struct {
 	sessionID string
 	frameDir  string
@@ -57,6 +57,9 @@ type SessionBridge struct {
 	droppedStale   uint64
 	sessionState   protocol.SessionState
 	lastEvent      *protocol.SessionEvent
+	workers        []protocol.SessionWorkerInfo
+	tileSeq        uint64
+	tiles          tileState
 
 	latest atomic.Pointer[CachedFrame]
 
@@ -95,7 +98,7 @@ func newSessionBridge(parentCtx context.Context, wsURL, bearerToken string, http
 	if err != nil {
 		return nil, fmt.Errorf("dial manager session ws %s: %w", wsURL, err)
 	}
-	conn.SetReadLimit(int64(protocol.RFVFHeaderSize + protocol.MaxFramePayloadBytes))
+	conn.SetReadLimit(int64(protocol.RFVTHeaderSize + protocol.MaxFramePayloadBytes))
 
 	if frameDir != "" {
 		if err := os.MkdirAll(frameDir, 0700); err != nil {
@@ -124,6 +127,9 @@ func newSessionBridge(parentCtx context.Context, wsURL, bearerToken string, http
 		highWaterEpoch: epoch,
 		highWaterRev:   sess.LatestRev,
 		sessionState:   state,
+	}
+	if sess.TileGrid != nil {
+		b.workers = sess.TileGrid.Workers
 	}
 
 	b.wg.Add(2)
@@ -221,6 +227,7 @@ func (b *SessionBridge) Close() error {
 }
 
 func (b *SessionBridge) invalidateLocked() {
+	b.tiles = tileState{}
 	if old := b.latest.Swap(nil); old != nil && old.PayloadFilePath != "" {
 		_ = os.Remove(old.PayloadFilePath)
 	}
@@ -278,30 +285,53 @@ func (b *SessionBridge) readLoop() {
 		case websocket.MessageText:
 			var ev protocol.SessionEvent
 			if json.Unmarshal(data, &ev) == nil && ev.Type != "" {
-				b.filterMu.Lock()
-				switch ev.Type {
-				case "ack_rev", "state_changed", "resync_started", "resync_done":
-					if ev.Epoch > b.highWaterEpoch || (ev.Epoch == b.highWaterEpoch && ev.Rev > b.highWaterRev) {
-						b.highWaterEpoch, b.highWaterRev = ev.Epoch, ev.Rev
-						b.invalidateLocked()
-					}
-				case "closed":
-					b.invalidateLocked()
-				}
-				if ev.State != "" {
-					b.sessionState = ev.State
-				}
-				evCopy := ev
-				b.lastEvent = &evCopy
-				b.filterMu.Unlock()
+				b.acceptEvent(ev)
 			}
 		}
 	}
 }
 
-// acceptBinaryFrame decodes a 36-byte RFVF frame and enforces strict monotonic
-// (epoch, rev, samples_done) filtering, dropping any stale frame.
+func (b *SessionBridge) acceptEvent(ev protocol.SessionEvent) {
+	b.filterMu.Lock()
+	defer b.filterMu.Unlock()
+	switch ev.Type {
+	case "ack_rev", "state_changed", "resync_started", "resync_done", "tile_assigned", "tile_completed", "worker_disconnected":
+		// A legacy whole-frame worker can report warm at its launch revision
+		// after the client has already sent an edit.
+		if !b.acceptRevisionLocked(ev.Epoch, ev.Rev) && (ev.Tile != nil || b.workers != nil || b.tiles.total != 0) {
+			return
+		}
+		if ev.Workers != nil {
+			b.workers = ev.Workers
+		}
+		if ev.Tile != nil {
+			b.tileEventLocked(ev)
+		}
+	case "closed":
+		b.invalidateLocked()
+	}
+	if ev.State != "" {
+		b.sessionState = ev.State
+	}
+	b.lastEvent = &ev
+}
+
+func (b *SessionBridge) acceptRevisionLocked(epoch, rev uint64) bool {
+	if b.sessionState == protocol.SessionClosed || epoch < b.highWaterEpoch || (epoch == b.highWaterEpoch && rev < b.highWaterRev) {
+		return false
+	}
+	if epoch != b.highWaterEpoch || rev != b.highWaterRev {
+		b.highWaterEpoch, b.highWaterRev = epoch, rev
+		b.invalidateLocked()
+	}
+	return true
+}
+
+// Only whole frames use a revision-wide sample fence. Tiles complete independently.
 func (b *SessionBridge) acceptBinaryFrame(raw []byte) bool {
+	if protocol.IsTileFrame(raw) {
+		return b.acceptTile(raw)
+	}
 	dec, err := protocol.DecodeBinaryFrame(raw)
 	if err != nil {
 		return false
@@ -340,7 +370,10 @@ func (b *SessionBridge) acceptBinaryFrame(raw []byte) bool {
 	if old := b.latest.Load(); old != nil && old.PayloadFilePath != "" && old.PayloadFilePath != frame.PayloadFilePath {
 		_ = os.Remove(old.PayloadFilePath)
 	}
-	b.highWaterEpoch, b.highWaterRev = uint64(h.Epoch), h.Rev
+	if uint64(h.Epoch) != b.highWaterEpoch || h.Rev != b.highWaterRev {
+		b.tiles = tileState{}
+		b.highWaterEpoch, b.highWaterRev = uint64(h.Epoch), h.Rev
+	}
 	b.lastAccEpoch, b.lastAccRev = uint64(h.Epoch), h.Rev
 	b.lastAccSamples, b.lastAccFinal = h.SamplesDone, h.Flags&protocol.FrameFlagFinal != 0
 	b.frameSeq++
