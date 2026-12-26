@@ -3,6 +3,7 @@ package manager
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
@@ -214,6 +215,38 @@ type createTokenResponse struct {
 	Record      protocol.AuthTokenRecord `json:"record"`
 }
 
+func (s *Server) activeAdminPublicKeys(ctx context.Context) [][]byte {
+	tokens, err := s.store.ListTokens(ctx)
+	if err != nil {
+		s.logger.Warn("list admin signing keys", "error", err)
+		return [][]byte{}
+	}
+	now := s.now()
+	keys := make([][]byte, 0)
+	seen := make(map[string]bool)
+	for _, t := range tokens {
+		key := t.PubKeyEd25519
+		if t.Role != protocol.RoleAdmin || t.RevokedAt != nil ||
+			(t.ExpiresAt != nil && !now.Before(*t.ExpiresAt)) ||
+			len(key) != ed25519.PublicKeySize || seen[string(key)] {
+			continue
+		}
+		seen[string(key)] = true
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+// WorkerSigningKeys provides the embedded worker with the same trust set as a joining node.
+func (s *Server) WorkerSigningKeys(ctx context.Context) []ed25519.PublicKey {
+	keys := s.activeAdminPublicKeys(ctx)
+	out := make([]ed25519.PublicKey, len(keys))
+	for i, key := range keys {
+		out[i] = key
+	}
+	return out
+}
+
 func (s *Server) handleListTokens(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.authenticate(w, r, false, "tokens:read", protocol.RoleAdmin); !ok {
 		return
@@ -306,6 +339,9 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		"subject_id": rec.SubjectID,
 		"single_use": rec.SingleUse,
 	})
+	if rec.Role == protocol.RoleAdmin && len(rec.PubKeyEd25519) == ed25519.PublicKeySize {
+		s.pushAdminKeys(r.Context(), nil)
+	}
 	writeJSON(w, http.StatusCreated, createTokenResponse{
 		Token:  rawToken,
 		Record: rec,
@@ -326,6 +362,8 @@ func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.recordAuditEvent(r.Context(), "token", tokenID, "token_revoked", map[string]any{})
+	// RevokeToken returns no token metadata. Refresh from the authoritative list.
+	s.pushAdminKeys(r.Context(), nil)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -356,11 +394,12 @@ type nodeJoinRequest struct {
 }
 
 type nodeJoinResponse struct {
-	WorkerID             string `json:"worker_id"`
-	WorkerToken          string `json:"worker_token"`
-	Token                string `json:"token"`
-	ManagerID            string `json:"manager_id"`
-	TLSFingerprintSHA256 string `json:"tls_fingerprint_sha256,omitempty"`
+	AdminPublicKeys      [][]byte `json:"admin_public_keys,omitempty"`
+	WorkerID             string   `json:"worker_id"`
+	WorkerToken          string   `json:"worker_token"`
+	Token                string   `json:"token"`
+	ManagerID            string   `json:"manager_id"`
+	TLSFingerprintSHA256 string   `json:"tls_fingerprint_sha256,omitempty"`
 }
 
 func (s *Server) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
@@ -417,6 +456,7 @@ func (s *Server) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 	})
 
 	writeJSON(w, http.StatusOK, nodeJoinResponse{
+		AdminPublicKeys:      s.activeAdminPublicKeys(r.Context()),
 		WorkerID:             workerID,
 		WorkerToken:          workerToken,
 		Token:                workerToken,
@@ -455,7 +495,8 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateNodePolicy(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.authenticate(w, r, false, "nodes:write", protocol.RoleAdmin); !ok {
+	principal, ok := s.authenticate(w, r, false, "", protocol.RoleAdmin, protocol.RoleWorker)
+	if !ok {
 		return
 	}
 	workerID := strings.TrimSpace(r.PathValue("id"))
@@ -465,9 +506,50 @@ func (s *Server) handleUpdateNodePolicy(w http.ResponseWriter, r *http.Request) 
 	}
 
 	var policy protocol.WorkerPolicy
-	if err := decodeJSONBody(r, 1<<20, &policy); err != nil {
-		s.writeDomainError(w, err)
-		return
+	if principal.Role == protocol.RoleWorker {
+		// Enrolled workers receive worker:connect, without cluster-wide nodes:write.
+		if principal.SubjectID != workerID || !principalHasAnyScope(principal.Scopes, "worker:connect", "nodes:write") {
+			s.writeDomainError(w, protocol.ErrForbidden)
+			return
+		}
+		// Shadow admin fields to reject even an explicit null or empty object.
+		var patch struct {
+			protocol.WorkerPolicy
+			ScheduleGrid json.RawMessage `json:"schedule_grid"`
+			SharedMounts json.RawMessage `json:"shared_mounts"`
+		}
+		if err := decodeJSONBody(r, 1<<20, &patch); err != nil {
+			s.writeDomainError(w, err)
+			return
+		}
+		if patch.ScheduleGrid != nil || patch.SharedMounts != nil {
+			s.writeDomainError(w, protocol.ErrForbidden)
+			return
+		}
+		policy = patch.WorkerPolicy
+		switch policy.Status {
+		case "", protocol.WorkerReady, protocol.WorkerIdlePaused, protocol.WorkerDraining, protocol.WorkerOffline:
+		case "READY":
+			policy.Status = protocol.WorkerReady
+		case "PAUSED_BY_USER":
+			policy.Status = protocol.WorkerIdlePaused
+		case "DRAINING":
+			policy.Status = protocol.WorkerDraining
+		case "OFFLINE":
+			policy.Status = protocol.WorkerOffline
+		default:
+			s.writeDomainError(w, protocol.ErrForbidden)
+			return
+		}
+	} else {
+		if !principalHasAnyScope(principal.Scopes, "admin:*", "nodes:write") {
+			s.writeDomainError(w, protocol.ErrForbidden)
+			return
+		}
+		if err := decodeJSONBody(r, 1<<20, &policy); err != nil {
+			s.writeDomainError(w, err)
+			return
+		}
 	}
 
 	if err := s.store.SetWorkerPolicy(r.Context(), workerID, policy); err != nil {
@@ -998,6 +1080,11 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	var req protocol.CreateSessionRequest
 	if err := decodeJSONBody(r, 4<<20, &req); err != nil {
 		s.writeDomainError(w, err)
+		return
+	}
+	req.Codec, ok = protocol.NormalizeFrameCodecName(req.Codec)
+	if !ok {
+		writeAPIError(w, http.StatusBadRequest, "UNSUPPORTED_CODEC", "unsupported live frame codec")
 		return
 	}
 	sess, err := s.sessions.CreateSession(r.Context(), req, principal.SubjectID)

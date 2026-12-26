@@ -54,7 +54,7 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 			case <-connCtx.Done():
 				return
 			case msg := <-wc.push:
-				raw, merr := json.Marshal(msg)
+				raw, merr := marshalWorkerMessage(msg)
 				if merr != nil {
 					continue
 				}
@@ -115,12 +115,13 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 				workerID = wid
 				wc.workerID = wid
 				rec := s.buildWorkerRecordFromHello(connCtx, wid, msg.Capabilities, msg.Heartbeat)
-				if s.workerOwnsSession(connCtx, wid, rec.ActiveSessionID) {
-					wc.setActiveSession(rec.ActiveSessionID)
+				if msg.Heartbeat != nil && s.workerOwnsSession(connCtx, wid, rec.ActiveSessionID) {
+					wc.acknowledgeSession(rec.ActiveSessionID)
 				} else {
 					rec.ActiveSessionID = ""
 				}
 				s.registerWorkerConn(connCtx, rec, wc)
+				s.pushAdminKeys(connCtx, wc)
 				s.recordAuditEvent(connCtx, "worker", wid, "worker_connected", map[string]any{
 					"hostname": rec.Hostname,
 					"os":       rec.OS,
@@ -133,19 +134,8 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				ev := *msg.SessionEvent
-				if !s.workerOwnsSession(connCtx, workerID, ev.SessionID) {
+				if !s.handleWorkerSessionEvent(connCtx, wc, ev) {
 					continue
-				}
-				if ev.Type == "closed" {
-					wc.clearActiveSession(ev.SessionID)
-				} else {
-					if h, ok := s.sessions.(workerSessionEventHandler); ok {
-						if herr := h.HandleWorkerEvent(connCtx, workerID, ev); herr != nil {
-							s.logger.Debug("worker session_event rejected", "worker_id", workerID, "session_id", ev.SessionID, "type", ev.Type, "error", herr)
-							continue
-						}
-					}
-					wc.setActiveSession(ev.SessionID)
 				}
 				s.events.Publish(protocol.AuditEvent{
 					EntityType: "session",
@@ -160,13 +150,12 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				if msg.Heartbeat != nil {
-					if msg.Heartbeat.ActiveSessionID != "" {
-						if !s.workerOwnsSession(connCtx, workerID, msg.Heartbeat.ActiveSessionID) {
-							continue
-						}
-						wc.setActiveSession(msg.Heartbeat.ActiveSessionID)
-					} else {
-						wc.clearActiveSession("")
+					sid := msg.Heartbeat.ActiveSessionID
+					if sid != "" && !s.workerOwnsSession(connCtx, workerID, sid) {
+						continue
+					}
+					if !wc.acknowledgeSession(sid) {
+						continue
 					}
 				}
 				if err := s.scheduler.OnWorkerMessage(connCtx, workerID, msg); err != nil && !errors.Is(err, protocol.ErrStaleLease) {
@@ -186,6 +175,73 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+func marshalWorkerMessage(msg protocol.WorkerServerMsg) ([]byte, error) {
+	if msg.Type == "hello_ack" {
+		// Override omitempty: revoking the last signer must explicitly send [].
+		return json.Marshal(struct {
+			protocol.WorkerServerMsg
+			Keys [][]byte `json:"admin_public_keys"`
+		}{msg, msg.AdminPublicKeys})
+	}
+	return json.Marshal(msg)
+}
+
+func (s *Server) handleWorkerSessionEvent(ctx context.Context, wc *workerConn, ev protocol.SessionEvent) bool {
+	if wc.workerID == "" || ev.SessionID == "" {
+		return false
+	}
+	sess, err := s.store.GetSession(ctx, ev.SessionID)
+	if err != nil || sess.AssignedWorkerID != wc.workerID || (ev.Epoch != 0 && ev.Epoch != sess.Epoch) {
+		return false
+	}
+	// The Manager can persist CLOSED/EXPIRED before the worker drains its
+	// output. Only the assigned worker's close can release that barrier.
+	ended := sess.State == protocol.SessionClosed || sess.State == protocol.SessionExpired
+	if ended && ev.Type != "closed" {
+		return false
+	}
+	terminal := ev.Type == "closed" || (ev.Type == "error" && (ev.State == protocol.SessionClosed || ev.State == protocol.SessionExpired))
+	if ev.Type == "ready" {
+		ev.Type, ev.State = "state_changed", protocol.SessionWarm
+	}
+	ready := (ev.Type == "state_changed" && ev.State == protocol.SessionWarm) || ev.Type == "resync_done"
+	if ready {
+		// Do not tell subscribers B is warm while A is still draining.
+		// Recheck after the coordinator call, which can race another push.
+		wc.mu.RLock()
+		allowed := wc.canActivate(ev.SessionID)
+		wc.mu.RUnlock()
+		if !allowed {
+			return false
+		}
+		if ev.Epoch == 0 && sess.Epoch == 1 {
+			ev.Epoch = sess.Epoch
+		}
+	}
+	if h, ok := s.sessions.(workerSessionEventHandler); ok {
+		err = h.HandleWorkerEvent(ctx, wc.workerID, ev)
+		if err != nil && !terminal {
+			s.logger.Debug("worker session_event rejected", "worker_id", wc.workerID, "session_id", ev.SessionID, "type", ev.Type, "error", err)
+			return false
+		}
+	}
+	if terminal {
+		// A fatal error stops routing, but only "closed" acknowledges a
+		// previously requested drain. Patch errors are recoverable.
+		wc.endSession(ev.SessionID, ev.Type == "closed")
+		// Older coordinators reject "closed" or only notify on error. Finish
+		// the lease, subscriber streams and pins through the coordinator.
+		if !ended && s.workerOwnsSession(ctx, wc.workerID, ev.SessionID) {
+			if err := s.sessions.CloseSession(ctx, ev.SessionID, "worker "+ev.Type); err != nil {
+				s.logger.Warn("close worker session", "session_id", ev.SessionID, "error", err)
+			}
+		}
+	} else if ready {
+		return wc.acknowledgeSession(ev.SessionID)
+	}
+	return true
 }
 
 func (s *Server) buildWorkerRecordFromHello(

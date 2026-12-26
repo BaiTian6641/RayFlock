@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,8 +24,9 @@ func init() {
 }
 
 type internalCredentials struct {
-	WorkerToken    string `json:"worker_token"`
-	CompanionToken string `json:"companion_token"`
+	AdminPublicKeys []ed25519.PublicKey `json:"-"`
+	WorkerToken     string              `json:"worker_token"`
+	CompanionToken  string              `json:"companion_token"`
 }
 
 func loadInternalCredentials(ctx context.Context, srv *manager.Server, dir, workerID string) (internalCredentials, error) {
@@ -63,6 +65,7 @@ func loadInternalCredentials(ctx context.Context, srv *manager.Server, dir, work
 	if err := ensure(&creds.CompanionToken, protocol.RoleClient, "local-companion", []string{"nodes:read", "jobs:*", "sessions:*", "cas:*"}); err != nil {
 		return creds, err
 	}
+	creds.AdminPublicKeys = srv.WorkerSigningKeys(ctx)
 	return creds, writePrivateJSON(path, creds)
 }
 

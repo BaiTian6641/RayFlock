@@ -550,6 +550,10 @@ func TestLiveCommandWSAndRFVFMonotonicGuard(t *testing.T) {
 	srv := newCLITestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/sessions":
+			var req protocol.CreateSessionRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Codec != "RGBA16F_ZSTD" {
+				t.Errorf("live codec %q: %v", req.Codec, err)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(protocol.WarmSession{
@@ -604,11 +608,15 @@ func TestLiveCommandWSAndRFVFMonotonicGuard(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	if _, _, err := execCLI(t, "live", "--manager", srv.URL, "--manifest-hash", strings.Repeat("c", 64), "--codec", "invalid"); err == nil || !strings.Contains(err.Error(), "codec") {
+		t.Fatalf("invalid codec: %v", err)
+	}
 	frameOut := filepath.Join(t.TempDir(), "latest.png")
 	out, _, err := execCLI(t, "live",
 		"--manager", srv.URL,
 		"--token", "rf_cli_live",
 		"--manifest-hash", strings.Repeat("c", 64),
+		"--codec", "rgba16f_zstd",
 		"--camera-lens", "50",
 		"--samples", "32",
 		"--max-frames", "2",

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -164,7 +165,7 @@ func newUpCmd() *cobra.Command {
 							SocketPath:     companionUDS,
 							ListenAddr:     companionListen,
 							SecretFilePath: companionTokenFile,
-							HTTPClient:     hc,
+							HTTPClient:     companionClient(hc),
 						}, companionDiscoveryFile)
 						if err != nil {
 							return fmt.Errorf("start local Companion: %w", err)
@@ -214,13 +215,14 @@ func newUpCmd() *cobra.Command {
 						}
 
 						agent, aerr := worker.NewWorkerAgent(worker.WorkerAgentConfig{
-							WorkerID:    wid,
-							ManagerURL:  baseURL,
-							BearerToken: workerTok,
-							CacheDir:    cacheDir,
-							Executor:    execImpl,
-							Policy:      ctrl.PolicyEngine(),
-							HTTPClient:  hc,
+							AdminPublicKeys: creds.AdminPublicKeys,
+							WorkerID:        wid,
+							ManagerURL:      baseURL,
+							BearerToken:     workerTok,
+							CacheDir:        cacheDir,
+							Executor:        execImpl,
+							Policy:          ctrl.PolicyEngine(),
+							HTTPClient:      transferClient(hc),
 						})
 						if aerr != nil {
 							return fmt.Errorf("worker agent init error: %w", aerr)
@@ -274,6 +276,16 @@ func newUpCmd() *cobra.Command {
 	return cmd
 }
 
+func workerDataDir() string {
+	if dir := os.Getenv("RAYFLOCK_DATA_DIR"); dir != "" {
+		return dir
+	}
+	if dir := configDir(); dir != "" {
+		return filepath.Join(dir, "worker")
+	}
+	return ""
+}
+
 func newWorkerCmd() *cobra.Command {
 	var conn clientConnOpts
 	var tokenFile string
@@ -321,8 +333,11 @@ func newWorkerCmd() *cobra.Command {
 			}
 
 			joining := cmd.Name() == "join"
+			var enrollment workerEnrollment
+			var err error
 			if !joining && conn.Token == "" {
-				if err := restoreEnrollment(tokenFile, &conn, &workerID); err != nil {
+				enrollment, err = restoreEnrollment(tokenFile, &conn, &workerID)
+				if err != nil {
 					return err
 				}
 			}
@@ -336,10 +351,15 @@ func newWorkerCmd() *cobra.Command {
 			}
 
 			workerID = resolveWorkerID(workerID)
-			bearerToken, err := workerCredential(ctx, hc, baseURL, workerID, tokenFile, conn.Token, joinToken, pin, joining)
-			if err != nil {
-				return err
+			// Reuse the exact record whose identity and TLS pin we checked above.
+			// A concurrent re-enrollment must not mix Managers and credentials.
+			if enrollment.WorkerToken == "" {
+				enrollment, err = workerCredential(ctx, hc, baseURL, tlsFP, workerID, tokenFile, conn.Token, joinToken, pin, joining)
+				if err != nil {
+					return err
+				}
 			}
+			bearerToken := enrollment.WorkerToken
 			if joining {
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Enrolled %s. Worker credential saved to %s\n", workerID, tokenFile)
 				return nil
@@ -429,13 +449,14 @@ func newWorkerCmd() *cobra.Command {
 				execImpl = cyclesOnlyExecutor{execImpl}
 			}
 			agent, err := worker.NewWorkerAgent(worker.WorkerAgentConfig{
-				WorkerID:    workerID,
-				ManagerURL:  baseURL,
-				BearerToken: bearerToken,
-				CacheDir:    cacheDir,
-				Executor:    execImpl,
-				Policy:      ctrl.PolicyEngine(),
-				HTTPClient:  hc,
+				AdminPublicKeys: enrollment.AdminPublicKeys,
+				WorkerID:        workerID,
+				ManagerURL:      baseURL,
+				BearerToken:     bearerToken,
+				CacheDir:        cacheDir,
+				Executor:        execImpl,
+				Policy:          ctrl.PolicyEngine(),
+				HTTPClient:      transferClient(hc),
 			})
 			if err != nil {
 				return err
@@ -461,15 +482,12 @@ func newWorkerCmd() *cobra.Command {
 		RunE:  cmd.RunE,
 	}
 	cmd.AddCommand(join)
-	dataDir := os.Getenv("RAYFLOCK_DATA_DIR")
-	if dataDir == "" && configDir() != "" {
-		dataDir = filepath.Join(configDir(), "worker")
-	}
+	dataDir := workerDataDir()
 	addConnFlags(cmd, &conn)
 	addManagerFlags(join, &conn)
 	for _, target := range []*cobra.Command{cmd, join} {
 		target.Flags().StringVar(&conn.DataDir, "data-dir", dataDir, "Worker enrollment, TLS pins, policy and cache directory")
-		target.Flags().StringVar(&tokenFile, "token-file", "", "Worker credential (0600, default <data-dir>/worker.token)")
+		target.Flags().StringVar(&tokenFile, "token-file", "", "Worker enrollment JSON (0600, default <data-dir>/worker.token)")
 		target.Flags().StringVar(&joinToken, "join-token", "", "Single-use rf_join_ token (env: RAYFLOCK_JOIN_TOKEN)")
 		target.Flags().StringVar(&pin, "pin", "", "6-digit Manager pairing PIN (env: RAYFLOCK_PIN)")
 		target.Flags().StringVar(&workerID, "worker-id", "", "Worker ID (default wrk-<hostname>)")
@@ -524,7 +542,7 @@ func newCompanionCmd() *cobra.Command {
 				IPCToken:       ipcToken,
 				SecretFilePath: tokenFile,
 				FrameCacheDir:  frameDir,
-				HTTPClient:     hc,
+				HTTPClient:     companionClient(hc),
 			}, discoveryFile)
 			if err != nil {
 				return err
@@ -563,6 +581,7 @@ func newCompanionCmd() *cobra.Command {
 }
 
 func newTrayCmd() *cobra.Command {
+	var tokenFile string
 	var conn clientConnOpts
 	var listenAddr string
 	var policyFile string
@@ -576,6 +595,16 @@ func newTrayCmd() *cobra.Command {
 			ctx, stop := signalContext(cmd.Context())
 			defer stop()
 
+			if conn.Token == "" && (tokenFile != "" || conn.DataDir != "") {
+				if tokenFile == "" {
+					tokenFile = filepath.Join(conn.DataDir, "worker.token")
+				}
+				saved, err := restoreEnrollment(tokenFile, &conn, &workerID)
+				if err != nil {
+					return err
+				}
+				conn.Token = saved.WorkerToken
+			}
 			var baseURL string
 			var hc *http.Client
 			var err error
@@ -637,6 +666,8 @@ func newTrayCmd() *cobra.Command {
 	}
 
 	addConnFlags(cmd, &conn)
+	cmd.Flags().StringVar(&conn.DataDir, "data-dir", workerDataDir(), "Worker enrollment directory for Manager policy sync")
+	cmd.Flags().StringVar(&tokenFile, "token-file", "", "Worker enrollment JSON for Manager policy sync")
 	cmd.Flags().StringVar(&listenAddr, "listen", "127.0.0.1:8445", "Loopback HTTP listen address for the Tray Control UI")
 	cmd.Flags().StringVar(&policyFile, "policy-file", "", "Path to persisted tray_policy.json (default OS user config dir)")
 	cmd.Flags().StringVar(&workerID, "worker-id", "", "Worker ID for syncing owner policy to Manager")
@@ -675,37 +706,6 @@ func buildWorkerExecutor(
 		WorkDir:       cacheDir,
 		UserReserveMB: vramReserveMB,
 	}), nil
-}
-
-func exchangeWorkerJoin(ctx context.Context, hc *http.Client, baseURL, joinToken, pin, workerID string) (string, error) {
-	pub, _, err := auth.GenerateEd25519Keypair()
-	if err != nil {
-		return "", err
-	}
-	payload := map[string]any{
-		"worker_id":      workerID,
-		"pubkey_ed25519": base64.StdEncoding.EncodeToString(ed25519.PublicKey(pub)),
-	}
-	if joinToken != "" {
-		payload["join_token"] = joinToken
-	}
-	if pin != "" {
-		payload["pin"] = pin
-	}
-	var resp struct {
-		WorkerToken string `json:"worker_token"`
-		Token       string `json:"token"`
-	}
-	if _, _, err := doJSONRequest(ctx, hc, baseURL, joinToken, http.MethodPost, "/api/v1/nodes/join", payload, &resp); err != nil {
-		return "", err
-	}
-	if resp.WorkerToken != "" {
-		return resp.WorkerToken, nil
-	}
-	if resp.Token != "" {
-		return resp.Token, nil
-	}
-	return "", errors.New("manager /api/v1/nodes/join returned empty worker token")
 }
 
 func printManagerReadyBanner(out interface{ Write([]byte) (int, error) }, baseURL, tlsFP, adminToken, joinPIN string) {
@@ -747,115 +747,171 @@ func resolveWorkerID(id string) string {
 	return "wrk-" + host
 }
 
-// Store the non-secret enrollment metadata separately to keep --token-file
-// compatible with a plain rf_wrk_ token supplied by a provisioning tool.
+// Keep the existing --token-file path, but atomically replace the entire
+// enrollment. A bearer token is never loaded independently of its Manager.
 type workerEnrollment struct {
-	ManagerURL string `json:"manager_url"`
-	WorkerID   string `json:"worker_id"`
+	WorkerID             string              `json:"worker_id"`
+	WorkerToken          string              `json:"worker_token"`
+	ManagerURL           string              `json:"manager_url"`
+	TLSFingerprintSHA256 string              `json:"tls_fingerprint_sha256"`
+	AdminPublicKeys      []ed25519.PublicKey `json:"admin_public_keys"`
+	EnrolledAt           time.Time           `json:"enrolled_at"`
 }
 
-func restoreEnrollment(path string, conn *clientConnOpts, workerID *string) error {
-	if _, err := os.Lstat(path); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
+func (e workerEnrollment) validate() error {
+	u, err := url.Parse(e.ManagerURL)
+	if err != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") ||
+		strings.TrimSpace(e.WorkerID) == "" || e.WorkerID != strings.TrimSpace(e.WorkerID) || e.EnrolledAt.IsZero() {
+		return errors.New("incomplete worker enrollment: expected Manager URL, worker ID and enrollment time")
 	}
-	data, err := readPrivateFile(path + ".json")
+	if !strings.HasPrefix(e.WorkerToken, protocol.TokenPrefixWorker) || len(e.WorkerToken) == len(protocol.TokenPrefixWorker) || strings.ContainsAny(e.WorkerToken, " \r\n\t") {
+		return errors.New("invalid worker credential: expected rf_wrk_ token")
+	}
+	if e.TLSFingerprintSHA256 != "" && !protocol.IsValidSHA256Hex(normalizeFingerprint(e.TLSFingerprintSHA256)) {
+		return errors.New("invalid worker enrollment TLS fingerprint")
+	}
+	for _, key := range e.AdminPublicKeys {
+		if len(key) != ed25519.PublicKeySize {
+			return errors.New("invalid admin Ed25519 public key")
+		}
+	}
+	return nil
+}
+
+func restoreEnrollment(path string, conn *clientConnOpts, workerID *string) (workerEnrollment, error) {
+	var saved workerEnrollment
+	data, err := readPrivateFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		if _, err := os.Lstat(path + ".json"); errors.Is(err, os.ErrNotExist) {
+			return workerEnrollment{}, nil
+		}
+		return workerEnrollment{}, errors.New("incomplete worker enrollment: metadata without token")
 	}
 	if err != nil {
-		return err
+		return workerEnrollment{}, err
 	}
-	var saved workerEnrollment
-	if err := json.Unmarshal(data, &saved); err != nil {
-		return fmt.Errorf("read worker enrollment: %w", err)
+	legacy := strings.HasPrefix(strings.TrimSpace(string(data)), protocol.TokenPrefixWorker)
+	if legacy {
+		metadata, err := readPrivateFile(path + ".json")
+		if err != nil {
+			return workerEnrollment{}, fmt.Errorf("incomplete worker enrollment: read legacy metadata: %w", err)
+		}
+		if err := json.Unmarshal(metadata, &saved); err != nil {
+			return workerEnrollment{}, fmt.Errorf("invalid legacy worker metadata: %w", err)
+		}
+		token := strings.TrimSpace(string(data))
+		if saved.WorkerToken != "" && saved.WorkerToken != token {
+			return workerEnrollment{}, errors.New("mismatched legacy worker token and metadata")
+		}
+		saved.WorkerToken = token
+		saved.EnrolledAt = time.Now().UTC()
+	} else if err := json.Unmarshal(data, &saved); err != nil {
+		return workerEnrollment{}, fmt.Errorf("read worker enrollment: %w", err)
 	}
-	if saved.ManagerURL == "" || saved.WorkerID == "" {
-		return errors.New("incomplete worker enrollment")
+	if err := saved.validate(); err != nil {
+		return workerEnrollment{}, err
 	}
-	// Never rediscover an unrelated Manager and send it a saved bearer token.
 	requested := strings.TrimSpace(conn.ManagerURL)
 	if requested == "" {
 		requested = strings.TrimSpace(os.Getenv("RAYFLOCK_MANAGER"))
 	}
 	if (requested != "" && normalizeManagerURL(requested, conn.InsecureHTTP) != saved.ManagerURL) ||
-		(*workerID != "" && *workerID != saved.WorkerID) {
-		return errors.New("use worker join to enroll with a different Manager or worker ID")
+		(*workerID != "" && *workerID != saved.WorkerID) ||
+		(conn.TLSFP != "" && saved.TLSFingerprintSHA256 != "" && normalizeFingerprint(conn.TLSFP) != normalizeFingerprint(saved.TLSFingerprintSHA256)) {
+		return workerEnrollment{}, errors.New("use worker join to enroll with a different Manager, TLS fingerprint or worker ID")
+	}
+	if legacy {
+		if err := writePrivateJSON(path, saved); err != nil {
+			return workerEnrollment{}, fmt.Errorf("migrate worker enrollment: %w", err)
+		}
+		// The token and identity are now in the same file, even if cleanup fails.
+		_ = os.Remove(path + ".json")
 	}
 	conn.ManagerURL, *workerID = saved.ManagerURL, saved.WorkerID
-	return nil
+	if saved.TLSFingerprintSHA256 != "" {
+		conn.TLSFP = saved.TLSFingerprintSHA256
+	}
+	return saved, nil
 }
 
-// A normal restart prefers the saved credential, even when the launch
-// environment still contains a spent PIN. "worker join" explicitly re-enrolls.
-func workerCredential(ctx context.Context, hc *http.Client, baseURL, workerID, path, token, joinToken, pin string, joining bool) (string, error) {
-	if pin != "" && joinToken != "" {
-		return "", errors.New("specify only one of --pin and --join-token")
-	}
-	if !joining && token == "" {
-		data, err := readPrivateFile(path)
-		switch {
-		case err == nil:
-			// Service launch arguments can still contain the initial PIN.
-			pin, joinToken = "", ""
-			token = strings.TrimSpace(string(data))
-			if token == "" {
-				return "", fmt.Errorf("empty worker credential in %s", path)
-			}
-		case !errors.Is(err, os.ErrNotExist):
-			return "", err
-		case pin == "" && joinToken == "":
-			token = strings.TrimSpace(os.Getenv("RAYFLOCK_TOKEN"))
-		}
+func workerCredential(ctx context.Context, hc *http.Client, baseURL, tlsFP, workerID, path, token, joinToken, pin string, joining bool) (workerEnrollment, error) {
+	if !joining && token == "" && pin == "" && joinToken == "" {
+		token = strings.TrimSpace(os.Getenv("RAYFLOCK_TOKEN"))
 	}
 	if pin == "" && joinToken == "" && token == "" {
 		pin = strings.TrimSpace(os.Getenv("RAYFLOCK_PIN"))
 		joinToken = strings.TrimSpace(os.Getenv("RAYFLOCK_JOIN_TOKEN"))
 	}
 	if pin != "" && joinToken != "" {
-		return "", errors.New("specify only one of --pin and --join-token")
+		return workerEnrollment{}, errors.New("specify only one of --pin and --join-token")
 	}
-	if token != "" && (joining || pin != "" || joinToken != "") {
-		return "", errors.New("use worker join with --pin or --join-token to replace an enrolled credential")
+	e := workerEnrollment{ManagerURL: baseURL, WorkerID: workerID, WorkerToken: token, TLSFingerprintSHA256: normalizeFingerprint(tlsFP), EnrolledAt: time.Now().UTC()}
+	if token != "" {
+		if joining || pin != "" || joinToken != "" {
+			return workerEnrollment{}, errors.New("use worker join with --pin or --join-token to replace an enrolled credential")
+		}
+		if err := e.validate(); err != nil {
+			return workerEnrollment{}, err
+		}
+		return e, nil
 	}
-	enrolling := token == ""
-	if enrolling {
-		if pin == "" && joinToken == "" {
-			return "", errors.New("missing worker credential: enroll with worker join --pin or --join-token")
-		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return "", err
-		}
-		// Reject invalid destinations before consuming a single-use enrollment.
-		for _, dest := range []string{path, path + ".json"} {
-			if info, err := os.Lstat(dest); err == nil {
-				if !info.Mode().IsRegular() {
-					return "", fmt.Errorf("%s must be a regular file", dest)
-				}
-			} else if !errors.Is(err, os.ErrNotExist) {
-				return "", err
-			}
-		}
-		var err error
-		token, err = exchangeWorkerJoin(ctx, hc, baseURL, joinToken, pin, workerID)
-		if err != nil {
-			return "", fmt.Errorf("worker join exchange failed: %w", err)
-		}
+	if pin == "" && joinToken == "" {
+		return workerEnrollment{}, errors.New("missing worker credential: enroll with worker join --pin or --join-token")
 	}
-	if !strings.HasPrefix(token, protocol.TokenPrefixWorker) || len(token) == len(protocol.TokenPrefixWorker) || strings.ContainsAny(token, " \r\n\t") {
-		return "", errors.New("invalid worker credential: expected rf_wrk_ token")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return workerEnrollment{}, err
 	}
-	if enrolling {
-		if err := writePrivateFile(path, []byte(token+"\n")); err != nil {
-			return "", fmt.Errorf("save worker credential: %w", err)
+	// Reject invalid destinations before consuming a single-use enrollment.
+	if info, err := os.Lstat(path); err == nil {
+		if !info.Mode().IsRegular() {
+			return workerEnrollment{}, fmt.Errorf("%s must be a regular file", path)
 		}
-		if err := writePrivateJSON(path+".json", workerEnrollment{ManagerURL: baseURL, WorkerID: workerID}); err != nil {
-			return "", fmt.Errorf("save worker enrollment: %w", err)
-		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return workerEnrollment{}, err
 	}
-	return token, nil
+	pub, _, err := auth.GenerateEd25519Keypair()
+	if err != nil {
+		return workerEnrollment{}, err
+	}
+	payload := map[string]any{"worker_id": workerID, "pubkey_ed25519": base64.StdEncoding.EncodeToString(pub)}
+	if joinToken != "" {
+		payload["join_token"] = joinToken
+	}
+	if pin != "" {
+		payload["pin"] = pin
+	}
+	var resp struct {
+		WorkerID             string              `json:"worker_id"`
+		WorkerToken          string              `json:"worker_token"`
+		Token                string              `json:"token"`
+		TLSFingerprintSHA256 string              `json:"tls_fingerprint_sha256"`
+		AdminPublicKeys      []ed25519.PublicKey `json:"admin_public_keys"`
+	}
+	if _, _, err := doJSONRequest(ctx, hc, baseURL, joinToken, http.MethodPost, "/api/v1/nodes/join", payload, &resp); err != nil {
+		return workerEnrollment{}, fmt.Errorf("worker join exchange failed: %w", err)
+	}
+	if resp.WorkerID != "" && resp.WorkerID != workerID {
+		return workerEnrollment{}, errors.New("join response returned a different worker ID")
+	}
+	if resp.TLSFingerprintSHA256 != "" {
+		fp := normalizeFingerprint(resp.TLSFingerprintSHA256)
+		if e.TLSFingerprintSHA256 != "" && e.TLSFingerprintSHA256 != fp {
+			return workerEnrollment{}, errors.New("join response returned a different TLS fingerprint")
+		}
+		e.TLSFingerprintSHA256 = fp
+	}
+	e.WorkerToken = resp.WorkerToken
+	if e.WorkerToken == "" {
+		e.WorkerToken = resp.Token
+	}
+	e.AdminPublicKeys = resp.AdminPublicKeys
+	if err := e.validate(); err != nil {
+		return workerEnrollment{}, err
+	}
+	if err := writePrivateJSON(path, e); err != nil {
+		return workerEnrollment{}, fmt.Errorf("save worker enrollment: %w", err)
+	}
+	return e, nil
 }
 
 type cyclesOnlyExecutor struct{ contracts.BlenderExecutor }

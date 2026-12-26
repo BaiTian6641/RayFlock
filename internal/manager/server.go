@@ -69,31 +69,101 @@ type workerConn struct {
 	push     chan protocol.WorkerServerMsg
 	cancel   context.CancelFunc
 
-	mu              sync.RWMutex
-	activeSessionID string
+	mu             sync.RWMutex
+	activeSession  string
+	pendingSession string
+	// More than one start/stop can be queued before the first close arrives.
+	drainingSessions map[string]bool
 }
 
-func (wc *workerConn) setActiveSession(sessionID string) {
-	if sessionID == "" {
-		return
-	}
+// RFVF has no session identifier. Neither a stop request nor an empty
+// heartbeat proves that the previous stream's last frame has been read.
+// Hold mu across enqueue and route changes so failed pushes leave no barrier.
+func (wc *workerConn) enqueue(msg protocol.WorkerServerMsg) error {
 	wc.mu.Lock()
-	wc.activeSessionID = sessionID
-	wc.mu.Unlock()
+	defer wc.mu.Unlock()
+	select {
+	case wc.push <- msg:
+	default:
+		return fmt.Errorf("%w: worker %s outbound queue full", protocol.ErrConflict, wc.workerID)
+	}
+	var sid string
+	if msg.Session != nil {
+		sid = msg.Session.SessionID
+	}
+	current := wc.activeSession
+	if current == "" {
+		current = wc.pendingSession
+	}
+	switch msg.Type {
+	case "start_session", "session_resync":
+		wc.pendingSession = sid
+		if sid == current {
+			wc.activeSession = ""
+			return nil
+		}
+	case "stop_session":
+		if sid != "" && sid != current {
+			return nil
+		}
+		wc.pendingSession = ""
+	default:
+		return nil
+	}
+	if current != "" {
+		if wc.drainingSessions == nil {
+			wc.drainingSessions = make(map[string]bool)
+		}
+		wc.drainingSessions[current] = true
+		wc.activeSession = ""
+	}
+	return nil
 }
 
-func (wc *workerConn) clearActiveSession(sessionID string) {
+// Caller holds wc.mu. With no pending command, a worker can resume its
+// existing assignment after reconnecting.
+func (wc *workerConn) canActivate(sid string) bool {
+	return len(wc.drainingSessions) == 0 &&
+		(wc.pendingSession == "" || wc.pendingSession == sid) &&
+		(wc.activeSession == "" || wc.activeSession == sid)
+}
+
+// acknowledgeSession is called only by the ordered WebSocket reader. Never
+// remember an early ready/heartbeat for promotion after a later close.
+func (wc *workerConn) acknowledgeSession(sid string) bool {
 	wc.mu.Lock()
-	if sessionID == "" || wc.activeSessionID == sessionID {
-		wc.activeSessionID = ""
+	defer wc.mu.Unlock()
+	if sid == "" {
+		if wc.activeSession != "" {
+			wc.pendingSession, wc.activeSession = wc.activeSession, ""
+		}
+		return true
 	}
-	wc.mu.Unlock()
+	if !wc.canActivate(sid) {
+		return false
+	}
+	wc.activeSession, wc.pendingSession = sid, ""
+	return true
+}
+
+func (wc *workerConn) endSession(sid string, closed bool) {
+	wc.mu.Lock()
+	defer wc.mu.Unlock()
+	if closed {
+		delete(wc.drainingSessions, sid)
+	}
+	if wc.activeSession == sid {
+		wc.activeSession = ""
+	}
+	if wc.pendingSession == sid {
+		wc.pendingSession = ""
+	}
 }
 
 func (wc *workerConn) getActiveSession() string {
 	wc.mu.RLock()
 	defer wc.mu.RUnlock()
-	return wc.activeSessionID
+	return wc.activeSession
 }
 
 // Server is the RayFlock Manager control plane exposing REST, WebSockets,
@@ -128,6 +198,7 @@ type Server struct {
 	wg   sync.WaitGroup
 	wsWG sync.WaitGroup
 
+	adminKeysMu sync.Mutex
 	workerMu    sync.RWMutex
 	nextConnGen uint64
 	workers     map[string]*workerConn
@@ -712,8 +783,8 @@ func (s *Server) cancelAllWorkerConns() {
 
 func (s *Server) pushToWorker(workerID string, msg protocol.WorkerServerMsg) error {
 	s.workerMu.RLock()
+	defer s.workerMu.RUnlock()
 	wc := s.workers[workerID]
-	s.workerMu.RUnlock()
 
 	if wc == nil {
 		if p, ok := s.scheduler.(workerPusher); ok {
@@ -726,27 +797,29 @@ func (s *Server) pushToWorker(workerID string, msg protocol.WorkerServerMsg) err
 		msg.Timestamp = s.now()
 	}
 
-	switch msg.Type {
-	case "start_session", "session_resync":
-		if msg.Session != nil {
-			if !s.workerOwnsSession(context.Background(), workerID, msg.Session.SessionID) {
-				return protocol.ErrForbidden
-			}
-			wc.setActiveSession(msg.Session.SessionID)
+	if msg.Type == "start_session" || msg.Type == "session_resync" {
+		if msg.Session == nil || !s.workerOwnsSession(context.Background(), workerID, msg.Session.SessionID) {
+			return protocol.ErrForbidden
 		}
-	case "stop_session":
-		sid := ""
-		if msg.Session != nil {
-			sid = msg.Session.SessionID
-		}
-		wc.clearActiveSession(sid)
 	}
+	return wc.enqueue(msg)
+}
 
-	select {
-	case wc.push <- msg:
-		return nil
-	default:
-		return fmt.Errorf("%w: worker %s outbound queue full", protocol.ErrConflict, workerID)
+// Serialize snapshot and delivery so a racing hello cannot undo a revocation.
+// A nil target refreshes every connected worker.
+func (s *Server) pushAdminKeys(ctx context.Context, target *workerConn) {
+	s.adminKeysMu.Lock()
+	defer s.adminKeysMu.Unlock()
+	msg := protocol.WorkerServerMsg{Type: "hello_ack", AdminPublicKeys: s.activeAdminPublicKeys(ctx), Timestamp: s.now()}
+	s.workerMu.RLock()
+	defer s.workerMu.RUnlock()
+	for _, wc := range s.workers {
+		if target == nil || target == wc {
+			if err := wc.enqueue(msg); err != nil {
+				// Force a fresh hello rather than leave a stale trust set in use.
+				wc.cancel()
+			}
+		}
 	}
 }
 
