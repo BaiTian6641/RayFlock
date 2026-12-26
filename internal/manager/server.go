@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/BaiTian6641/RayFlock/internal/auth"
@@ -69,11 +70,17 @@ type workerConn struct {
 	push     chan protocol.WorkerServerMsg
 	cancel   context.CancelFunc
 
+	liveBusy atomic.Bool // lock-free mirror of active/pending/draining session state for Scheduler
+
 	mu             sync.RWMutex
 	activeSession  string
 	pendingSession string
 	// More than one start/stop can be queued before the first close arrives.
 	drainingSessions map[string]bool
+}
+
+func (wc *workerConn) updateLiveBusyLocked() {
+	wc.liveBusy.Store(wc.activeSession != "" || wc.pendingSession != "" || len(wc.drainingSessions) > 0)
 }
 
 // RFVF has no session identifier. Neither a stop request nor an empty
@@ -100,6 +107,7 @@ func (wc *workerConn) enqueue(msg protocol.WorkerServerMsg) error {
 		wc.pendingSession = sid
 		if sid == current {
 			wc.activeSession = ""
+			wc.updateLiveBusyLocked()
 			return nil
 		}
 	case "stop_session":
@@ -117,6 +125,7 @@ func (wc *workerConn) enqueue(msg protocol.WorkerServerMsg) error {
 		wc.drainingSessions[current] = true
 		wc.activeSession = ""
 	}
+	wc.updateLiveBusyLocked()
 	return nil
 }
 
@@ -137,12 +146,14 @@ func (wc *workerConn) acknowledgeSession(sid string) bool {
 		if wc.activeSession != "" {
 			wc.pendingSession, wc.activeSession = wc.activeSession, ""
 		}
+		wc.updateLiveBusyLocked()
 		return true
 	}
 	if !wc.canActivate(sid) {
 		return false
 	}
 	wc.activeSession, wc.pendingSession = sid, ""
+	wc.updateLiveBusyLocked()
 	return true
 }
 
@@ -158,6 +169,29 @@ func (wc *workerConn) endSession(sid string, closed bool) {
 	if wc.pendingSession == sid {
 		wc.pendingSession = ""
 	}
+	wc.updateLiveBusyLocked()
+}
+
+func (wc *workerConn) snapshotSessionIDs() []string {
+	wc.mu.RLock()
+	defer wc.mu.RUnlock()
+	seen := make(map[string]struct{})
+	var ids []string
+	add := func(id string) {
+		if id == "" {
+			return
+		}
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			ids = append(ids, id)
+		}
+	}
+	add(wc.activeSession)
+	add(wc.pendingSession)
+	for id := range wc.drainingSessions {
+		add(id)
+	}
+	return ids
 }
 
 func (wc *workerConn) getActiveSession() string {
@@ -167,9 +201,7 @@ func (wc *workerConn) getActiveSession() string {
 }
 
 func (wc *workerConn) isLiveBusy() bool {
-	wc.mu.RLock()
-	defer wc.mu.RUnlock()
-	return wc.activeSession != "" || wc.pendingSession != "" || len(wc.drainingSessions) > 0
+	return wc.liveBusy.Load()
 }
 
 // Server is the RayFlock Manager control plane exposing REST, WebSockets,
@@ -207,8 +239,9 @@ type Server struct {
 	adminKeysMu   sync.Mutex
 	lastAdminKeys string
 	workerMu      sync.RWMutex
-	nextConnGen uint64
-	workers     map[string]*workerConn
+	nextConnGen   uint64
+	workers       map[string]*workerConn
+	workerConns   sync.Map // lock-free workerID -> *workerConn mirror for Scheduler.isWorkerLiveBusy
 }
 
 // NewServer constructs and wires a RayFlock Manager server. Any nil subsystem
@@ -734,9 +767,24 @@ func (s *Server) resolveManifestHashes(ctx context.Context, manifestHash string)
 
 // --- Worker connection registry ---
 
-// Serialize registry changes with Scheduler notifications. Otherwise a stale
-// disconnect can mark a replacement offline after the generation check.
+// Serialize admin key snapshot, registry insertion, and Scheduler registration under
+// the strict lock hierarchy adminKeysMu -> workerMu -> scheduler.mu:
+//   1. No concurrent token revocation can slip between snapshotting hello_ack and
+//      inserting wc into s.workers.
+//   2. hello_ack is enqueued strictly before Scheduler sees wc.push (so keys always
+//      precede any assign_task).
 func (s *Server) registerWorkerConn(ctx context.Context, rec protocol.WorkerRecord, wc *workerConn) {
+	s.adminKeysMu.Lock()
+	defer s.adminKeysMu.Unlock()
+	keys, expiries, sig := s.activeAdminKeysWithExpiry(ctx)
+	s.lastAdminKeys = sig
+	helloAck := protocol.WorkerServerMsg{
+		Type:             "hello_ack",
+		AdminPublicKeys:  keys,
+		AdminKeyExpiries: expiries,
+		Timestamp:        s.now(),
+	}
+
 	s.workerMu.Lock()
 	defer s.workerMu.Unlock()
 	s.nextConnGen++
@@ -744,7 +792,12 @@ func (s *Server) registerWorkerConn(ctx context.Context, rec protocol.WorkerReco
 	if prev := s.workers[rec.WorkerID]; prev != nil {
 		prev.cancel()
 	}
+	if err := wc.enqueue(helloAck); err != nil {
+		wc.cancel()
+		return
+	}
 	s.workers[rec.WorkerID] = wc
+	s.workerConns.Store(rec.WorkerID, wc)
 	s.scheduler.OnWorkerConnected(ctx, rec, wc.push)
 }
 
@@ -756,6 +809,7 @@ func (s *Server) unregisterWorkerConn(workerID string, connGen uint64) bool {
 		return false
 	}
 	delete(s.workers, workerID)
+	s.workerConns.Delete(workerID)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if fenced, ok := s.scheduler.(workerConnDisconnector); ok {
@@ -763,30 +817,49 @@ func (s *Server) unregisterWorkerConn(workerID string, connGen uint64) bool {
 	} else {
 		s.scheduler.OnWorkerDisconnected(ctx, workerID)
 	}
+	// Capture the exact session IDs belonging to THIS disconnected generation BEFORE
+	// releasing workerMu so a subsequent replacement connection's new session can never be closed.
+	orphanIDs := s.snapshotWorkerSessionIDs(ctx, workerID, wc)
 	s.workerMu.Unlock()
 
-	// Release orphaned live sessions owned by the disconnected worker outside workerMu
-	// so viewers receive a terminal closed event and lease renewals cannot retain dead reservations.
-	s.closeWorkerSessionsOnDisconnect(ctx, workerID)
+	s.closeSessionIDsOnDisconnect(ctx, workerID, orphanIDs)
 	return true
 }
 
-func (s *Server) closeWorkerSessionsOnDisconnect(ctx context.Context, workerID string) {
-	if s.sessions == nil || workerID == "" {
-		return
-	}
-	active, err := s.store.ListActiveSessions(ctx)
-	if err != nil {
-		return
-	}
-	for _, sess := range active {
-		if sess.AssignedWorkerID != workerID {
-			continue
+func (s *Server) snapshotWorkerSessionIDs(ctx context.Context, workerID string, wc *workerConn) []string {
+	seen := make(map[string]struct{})
+	var ids []string
+	add := func(id string) {
+		if id == "" {
+			return
 		}
-		if cerr := s.sessions.CloseSession(ctx, sess.SessionID, "assigned worker disconnected"); cerr != nil {
-			s.logger.Warn("close session on worker disconnect", "worker_id", workerID, "session_id", sess.SessionID, "error", cerr)
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			ids = append(ids, id)
+		}
+	}
+	for _, id := range wc.snapshotSessionIDs() {
+		add(id)
+	}
+	if active, err := s.store.ListActiveSessions(ctx); err == nil {
+		for _, sess := range active {
+			if sess.AssignedWorkerID == workerID {
+				add(sess.SessionID)
+			}
+		}
+	}
+	return ids
+}
+
+func (s *Server) closeSessionIDsOnDisconnect(ctx context.Context, workerID string, sessionIDs []string) {
+	if s.sessions == nil || len(sessionIDs) == 0 {
+		return
+	}
+	for _, sid := range sessionIDs {
+		if cerr := s.sessions.CloseSession(ctx, sid, "assigned worker disconnected"); cerr != nil {
+			s.logger.Warn("close session on worker disconnect", "worker_id", workerID, "session_id", sid, "error", cerr)
 		} else {
-			s.recordAuditEvent(ctx, "session", sess.SessionID, "session_closed", map[string]any{
+			s.recordAuditEvent(ctx, "session", sid, "session_closed", map[string]any{
 				"worker_id": workerID,
 				"reason":    "assigned worker disconnected",
 			})
@@ -794,11 +867,14 @@ func (s *Server) closeWorkerSessionsOnDisconnect(ctx context.Context, workerID s
 	}
 }
 
+// Lock-free check called by Scheduler while holding Scheduler.mu; never acquires workerMu.
 func (s *Server) isWorkerLiveBusy(workerID string) bool {
-	s.workerMu.RLock()
-	wc := s.workers[workerID]
-	s.workerMu.RUnlock()
-	return wc != nil && wc.isLiveBusy()
+	v, ok := s.workerConns.Load(workerID)
+	if !ok {
+		return false
+	}
+	wc, ok := v.(*workerConn)
+	return ok && wc != nil && wc.liveBusy.Load()
 }
 
 // RFVF carries no session ID. Recheck the authoritative assignment even for
@@ -884,11 +960,13 @@ func (s *Server) pushAdminKeys(ctx context.Context, target *workerConn) {
 	}
 }
 
+// Hold adminKeysMu across snapshot generation AND delivery so concurrent revocations
+// and maintenance expiry refreshes cannot reorder older trust sets over newer ones.
 func (s *Server) refreshAdminKeysIfChanged(ctx context.Context) {
 	s.adminKeysMu.Lock()
+	defer s.adminKeysMu.Unlock()
 	keys, expiries, sig := s.activeAdminKeysWithExpiry(ctx)
 	if sig == s.lastAdminKeys {
-		s.adminKeysMu.Unlock()
 		return
 	}
 	s.lastAdminKeys = sig
@@ -898,8 +976,6 @@ func (s *Server) refreshAdminKeysIfChanged(ctx context.Context) {
 		AdminKeyExpiries: expiries,
 		Timestamp:        s.now(),
 	}
-	s.adminKeysMu.Unlock()
-
 	s.workerMu.RLock()
 	defer s.workerMu.RUnlock()
 	for _, wc := range s.workers {

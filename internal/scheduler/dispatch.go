@@ -299,17 +299,27 @@ func (s *Scheduler) claim(ctx context.Context, w protocol.WorkerRecord, j protoc
 	// whose Admin signer expired or was revoked while queued can never run.
 	if v.job.AllowAutoexec {
 		signerID := v.job.Spec.Tags["_autoexec_signer_id"]
-		if s.auth == nil || len(v.job.AutoexecGrantSig) == 0 || signerID == "" ||
-			s.auth.VerifyAutoexecGrant(ctx, v.job.ManifestHash, v.job.AutoexecGrantSig, signerID) != nil {
-			failErr := errors.Join(
-				s.release(ctx, *t),
-				s.store.UpdateJobState(ctx, t.JobID, protocol.JobFailed, protocol.JobStatePatch{}),
-				s.store.ReleasePins(ctx, "job", t.JobID),
-			)
-			v.job.State = protocol.JobFailed
-			delete(s.strikes, t.JobID)
-			s.emit(t.JobID, "autoexec_grant_expired", map[string]string{"signer_id": signerID})
-			return nil, failErr
+		var authErr error
+		if s.auth == nil || len(v.job.AutoexecGrantSig) == 0 || signerID == "" {
+			authErr = protocol.ErrForbidden
+		} else {
+			authErr = s.auth.VerifyAutoexecGrant(ctx, v.job.ManifestHash, v.job.AutoexecGrantSig, signerID)
+		}
+		if authErr != nil {
+			if errors.Is(authErr, protocol.ErrForbidden) || errors.Is(authErr, protocol.ErrUnauthorized) || errors.Is(authErr, protocol.ErrNotFound) {
+				// Authorization explicitly rejected: fail job transactionally (UpdateJobState
+				// releases pins atomically only when the terminal-state commit succeeds).
+				releaseErr := s.release(ctx, *t)
+				stateErr := s.store.UpdateJobState(ctx, t.JobID, protocol.JobFailed, protocol.JobStatePatch{})
+				if stateErr == nil {
+					v.job.State = protocol.JobFailed
+					delete(s.strikes, t.JobID)
+					s.emit(t.JobID, "autoexec_grant_expired", map[string]string{"signer_id": signerID})
+				}
+				return nil, errors.Join(releaseErr, stateErr)
+			}
+			// Transient infrastructure/store error: release lease without failing the job.
+			return nil, errors.Join(authErr, s.release(ctx, *t))
 		}
 	}
 	if v.job.State == protocol.JobQueued {

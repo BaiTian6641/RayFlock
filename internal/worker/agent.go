@@ -89,6 +89,7 @@ type WorkerAgent struct {
 	mu               sync.Mutex
 	adminKeys        []trustedAdminKey
 	measuredFreeVRAM map[string]int64
+	connHelloAcked   atomic.Bool
 	execWG           sync.WaitGroup
 	wsConn           *websocket.Conn
 	wsWriteMu        sync.Mutex
@@ -257,6 +258,17 @@ func (a *WorkerAgent) runProbe(ctx context.Context) {
 	a.mu.Lock()
 	a.caps = caps
 	a.probedGPUs = caps.GPUDevices
+	if a.measuredFreeVRAM == nil {
+		a.measuredFreeVRAM = make(map[string]int64)
+	}
+	// Preserve probe-measured explicit 0 MB free VRAM across initial hello before first telemetry tick.
+	if !caps.UnifiedMemory && caps.AdmissionBudgetMB == 0 {
+		for _, g := range caps.GPUDevices {
+			if g.Enabled && g.UUID != "" && g.TotalVRAMMB > 0 && g.FreeVRAMMB == 0 {
+				a.measuredFreeVRAM[g.UUID] = 0
+			}
+		}
+	}
 	a.recalculateBudgetLocked(a.policy.Config())
 	a.probedOK = verified
 	if !verified {
@@ -285,6 +297,7 @@ func (a *WorkerAgent) runSessionOnce(ctx context.Context) error {
 
 	a.mu.Lock()
 	a.wsConn = conn
+	a.connHelloAcked.Store(false)
 	a.mu.Unlock()
 	capsCopy := a.currentCapabilities(a.policy.Config())
 
@@ -418,7 +431,7 @@ func (a *WorkerAgent) handleServerMessage(ctx context.Context, msg protocol.Work
 			a.adminKeys = keys
 			a.mu.Unlock()
 		}
-		if msg.Type == "hello_ack" && a.cfg.OnConnected != nil {
+		if msg.Type == "hello_ack" && a.cfg.OnConnected != nil && a.connHelloAcked.CompareAndSwap(false, true) {
 			cb := a.cfg.OnConnected
 			a.execWG.Go(func() { cb(ctx) })
 		}

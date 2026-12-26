@@ -120,9 +120,12 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 				} else {
 					rec.ActiveSessionID = ""
 				}
-				// Queue initial hello_ack trust set BEFORE registering with Scheduler so
-				// admin key delivery strictly precedes any task assignment on wc.push.
-				s.pushAdminKeys(connCtx, wc)
+				// Persist worker record first so REST self-policy calls triggered by hello_ack
+				// always find the registered worker; registerWorkerConn then atomically
+				// snapshots/enqueues hello_ack and registers wc under adminKeysMu -> workerMu.
+				if err := s.store.UpsertWorker(connCtx, rec); err != nil {
+					s.logger.Warn("upsert worker on hello failed", "worker_id", wid, "error", err)
+				}
 				s.registerWorkerConn(connCtx, rec, wc)
 				s.recordAuditEvent(connCtx, "worker", wid, "worker_connected", map[string]any{
 					"hostname": rec.Hostname,
