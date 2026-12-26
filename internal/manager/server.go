@@ -343,6 +343,25 @@ func (s *Server) BootstrapAdminToken(ctx context.Context) (string, error) {
 	return raw, nil
 }
 
+// CreateStartupPairingPIN mints a short-lived 6-digit pairing PIN directly on the
+// Manager's active authenticator so `rayflock worker --pin <PIN>` succeeds against
+// this live Server instance.
+func (s *Server) CreateStartupPairingPIN(ctx context.Context, subjectID string, ttl time.Duration) (string, error) {
+	pinner, ok := s.auth.(pairingPINService)
+	if !ok {
+		return "", errors.New("authenticator does not support pairing PINs")
+	}
+	pin, _, rec, err := pinner.CreatePairingPIN(ctx, subjectID, ttl)
+	if err != nil {
+		return "", err
+	}
+	s.recordAuditEvent(ctx, "token", rec.TokenID, "pairing_pin_created", map[string]any{
+		"role":       rec.Role,
+		"subject_id": rec.SubjectID,
+	})
+	return pin, nil
+}
+
 // Start binds the Manager listener, launches the HTTP/TLS server, Scheduler loop,
 // periodic maintenance loops (CAS GC, stale session expiry, stale worker sweep),
 // and optional mDNS advertisement. Start returns once the listener is accepting

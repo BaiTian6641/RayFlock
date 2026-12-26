@@ -192,7 +192,7 @@ func (c *bufferedConn) Write(p []byte) (int, error) {
 }
 
 func (c *bufferedConn) flush() {
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	for {
 		select {
 		case <-c.done:
@@ -239,8 +239,8 @@ func (l *pipeListener) dial(ctx context.Context, _, _ string) (net.Conn, error) 
 	case <-l.done:
 	case <-ctx.Done():
 	}
-	client.Close()
-	server.Close()
+	_ = client.Close()
+	_ = server.Close()
 	return nil, net.ErrClosed
 }
 
@@ -291,7 +291,7 @@ func (c *cluster) request(ctx context.Context, method, path string, body, result
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		detail, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("%s %s: %s: %s", method, path, resp.Status, detail)
@@ -465,7 +465,7 @@ func (c *cluster) completed(t *testing.T, job protocol.Job) []protocol.SampleCon
 		if a.ArtifactID == final.FinalArtifactID && a.Kind == protocol.ArtifactFinalOutput && a.BlobSHA256 == merged {
 			r, _, _, err := c.CAS().OpenStream(t.Context(), merged, false)
 			check(t, err)
-			defer r.Close()
+			defer func() { _ = r.Close() }()
 			data, err := io.ReadAll(r)
 			check(t, err)
 			if !bytes.HasPrefix(data, []byte("\x89PNG\r\n\x1a\n")) || testutil.SHA256Hex(data) != merged {
@@ -564,7 +564,7 @@ func TestChaosC2_OOMEscalation8GBTo24GB(t *testing.T) {
 	// independent durable quarantine, which has no Store getter.
 	db, err := sql.Open("sqlite", filepath.Join(dir, "rayflock.db")+"?_pragma=query_only(ON)")
 	check(t, err)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	var quarantined, observed, strikes int
 	var reason string
 	check(t, db.QueryRowContext(ctx, `SELECT quarantined, observed_vram_mb, strike_count, last_reason
@@ -846,7 +846,7 @@ func TestChaosC5_LiveSession50RapidCameraDiffsAndStaleRFVFDrop(t *testing.T) {
 		HTTPClient: c.client, HTTPHeader: http.Header{"Authorization": {"Bearer " + c.admin}},
 	})
 	check(t, err)
-	defer ws.CloseNow()
+	defer func() { _ = ws.CloseNow() }()
 	ws.SetReadLimit(protocol.RFVFHeaderSize + protocol.MaxFramePayloadBytes)
 	// Check the unbuffered decision at the coordinator too. Its single-frame
 	// mailbox could otherwise overwrite a leaked stale frame before WS reads it.

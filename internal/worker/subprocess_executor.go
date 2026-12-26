@@ -80,11 +80,14 @@ func NewSubprocessBlenderExecutor(cfg SubprocessExecutorConfig) *SubprocessBlend
 
 // BuildBlenderArgs builds the canonical headless Blender argv.
 // Invariant: ALWAYS includes --background and --factory-startup; ALWAYS includes
-// --disable-autoexec unless allowAutoexec is explicitly true.
+// --disable-autoexec unless allowAutoexec is explicitly true (which passes
+// --enable-autoexec since Blender 5.x --factory-startup disables autoexec by default).
 func BuildBlenderArgs(blendPath, scriptPath string, allowAutoexec bool, scriptArgs []string) []string {
 	args := make([]string, 0, 8+len(scriptArgs))
 	args = append(args, "--background", "--factory-startup")
-	if !allowAutoexec {
+	if allowAutoexec {
+		args = append(args, "--enable-autoexec")
+	} else {
 		args = append(args, "--disable-autoexec")
 	}
 	if blendPath != "" {
@@ -410,7 +413,7 @@ func (e *SubprocessBlenderExecutor) RunTask(
 			scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 			for scanner.Scan() {
 				line := scanner.Text()
-				if raw := strings.TrimPrefix(line, "RAYFLOCK_PROGRESS:"); raw != line {
+				if raw, ok := cutAnyPrefix(line, "RAYFLOCK_PROGRESS_JSON:", "RAYFLOCK_PROGRESS:"); ok {
 					var p protocol.TaskProgress
 					if json.Unmarshal([]byte(strings.TrimSpace(raw)), &p) == nil {
 						if p.TaskID == "" {
@@ -425,7 +428,7 @@ func (e *SubprocessBlenderExecutor) RunTask(
 					}
 					continue
 				}
-				if raw := strings.TrimPrefix(line, "RAYFLOCK_RESULT:"); raw != line {
+				if raw, ok := cutAnyPrefix(line, "RAYFLOCK_RESULT_JSON:", "RAYFLOCK_RESULT:"); ok {
 					stdoutResultLine = append([]byte(nil), []byte(strings.TrimSpace(raw))...)
 					continue
 				}
@@ -989,6 +992,15 @@ func parseBlenderSampleProgress(line, taskID string, leaseGen int64, started tim
 		ProgressPct:     pct,
 		ElapsedMS:       time.Since(started).Milliseconds(),
 	}, true
+}
+
+func cutAnyPrefix(s string, prefixes ...string) (string, bool) {
+	for _, p := range prefixes {
+		if after, ok := strings.CutPrefix(s, p); ok {
+			return after, true
+		}
+	}
+	return "", false
 }
 
 func extractPrefixedJSON(text, prefix string) []byte {

@@ -16,18 +16,38 @@ import bpy
 from adapters import compat
 
 
+_ACTIVE_RESULT_PATH = None
+
+
 def arguments(probe=False):
     parser = argparse.ArgumentParser()
-    parser.add_argument("path", help="output directory" if probe else "worker JSON spec")
+    parser.add_argument("path", nargs="?", default="", help="output directory" if probe else "worker JSON spec")
+    parser.add_argument("--spec", default="", help="path to worker JSON spec")
+    parser.add_argument("--result", default="", help="optional path to write result JSON")
+    parser.add_argument("--out", default="", help="optional path to write probe JSON")
+    parser.add_argument("--work-dir", default="", help="working directory for probe scratch files")
+    parser.add_argument("--frame-addr", default="", help="optional host:port TCP target for RFVF frames")
+    parser.add_argument("--frame-mode", default="", help="optional frame transport mode (stdout|tcp|file)")
     parser.add_argument("--device", help="override device_backend, e.g. CPU")
     if probe:
         parser.add_argument("--require-hw-gpu", action="store_true")
         parser.add_argument("--graphics-child", action="store_true", help=argparse.SUPPRESS)
-    return parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
+    argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+    args = parser.parse_args(argv)
+    if not args.path:
+        if probe:
+            args.path = args.work_dir or (str(Path(args.out).parent) if args.out else ".")
+        else:
+            args.path = args.spec
+    if not args.path:
+        parser.error("missing positional path or --spec/--work-dir")
+    return args
 
 
 def read_spec():
+    global _ACTIVE_RESULT_PATH
     args = arguments()
+    _ACTIVE_RESULT_PATH = args.result or args.out or None
     with open(args.path, encoding="utf-8") as source:
         raw = json.load(source)
     job = raw.get("job", {})
@@ -35,7 +55,23 @@ def read_spec():
     spec = {**job.get("spec", {}), **raw.get("session", {}), **job, **task, **raw}
     spec["device_backend"] = args.device or spec.get("device_backend") or spec.get("device") or "CPU"
     spec["total_samples"] = spec.get("total_samples") or spec.get("samples")
+    if args.frame_addr:
+        spec["frame_addr"] = args.frame_addr
+    if args.frame_mode:
+        spec["frame_mode"] = args.frame_mode
+    if _ACTIVE_RESULT_PATH:
+        spec["_result_path"] = _ACTIVE_RESULT_PATH
     return spec
+
+
+def _write_result_json(payload):
+    if not _ACTIVE_RESULT_PATH:
+        return
+    target = Path(_ACTIVE_RESULT_PATH).absolute()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp, target)
 
 
 def run_cli(prefix, operation):
@@ -43,18 +79,22 @@ def run_cli(prefix, operation):
         result = operation()
     except Exception as error:
         traceback.print_exc()
-        print(prefix + json.dumps({"ok": False, "error_class": "FATAL", "error_detail": str(error)}),
-              flush=True)
+        payload = {"ok": False, "error_class": "FATAL", "error_detail": str(error)}
+        _write_result_json(payload)
+        print(prefix + json.dumps(payload), flush=True)
         # Blender otherwise exits zero on unhandled Python exceptions.
         sys.exit(1)
-    print(prefix + json.dumps({"ok": True, **result}), flush=True)
+    payload = {"ok": True, **result}
+    _write_result_json(payload)
+    print(prefix + json.dumps(payload), flush=True)
 
 
 def load_scene(spec):
     compat.version_family()
     if spec.get("blend_path"):
         path = os.path.abspath(spec["blend_path"])
-        if "FINISHED" not in bpy.ops.wm.open_mainfile(filepath=path, load_ui=False, use_scripts=False):
+        use_scripts = bool(spec.get("allow_autoexec", False))
+        if "FINISHED" not in bpy.ops.wm.open_mainfile(filepath=path, load_ui=False, use_scripts=use_scripts):
             raise RuntimeError(f"could not open {path}")
     scene = bpy.data.scenes[spec["scene_name"]] if spec.get("scene_name") else bpy.context.scene
     if scene != bpy.context.scene:

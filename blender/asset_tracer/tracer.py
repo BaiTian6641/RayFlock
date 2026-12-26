@@ -286,28 +286,49 @@ def extract_dirty_images(dirty_dir: Path) -> dict[str, dict[str, Any]]:
         buf = np.empty(pixel_count, dtype=np.float32)
         img.pixels.foreach_get(buf)
 
-        tmp_img = bpy.data.images.new(
-            f"__rayflock_dirty_export_{name_hash}",
-            width=width,
-            height=height,
-            alpha=(channels >= 4),
-            float_buffer=is_float,
-        )
-        try:
+        wrote_with_oiio = False
+        if is_float:
             try:
-                tmp_img.colorspace_settings.name = img.colorspace_settings.name
+                import OpenImageIO as oiio
+
+                # Write raw float32 pixels verbatim via OpenImageIO (top-to-bottom)
+                # to prevent Blender's Image.save() from applying an extra colorspace gamma encode.
+                arr = np.ascontiguousarray(buf.reshape((height, width, channels))[::-1])
+                spec = oiio.ImageSpec(width, height, channels, oiio.FLOAT)
+                spec.attribute("compression", "zip")
+                out = oiio.ImageOutput.create(str(out_path))
+                if out is not None and out.open(str(out_path), spec):
+                    try:
+                        if out.write_image(arr):
+                            wrote_with_oiio = True
+                    finally:
+                        out.close()
             except Exception:
-                pass
+                wrote_with_oiio = False
+
+        if not wrote_with_oiio:
+            tmp_img = bpy.data.images.new(
+                f"__rayflock_dirty_export_{name_hash}",
+                width=width,
+                height=height,
+                alpha=(channels >= 4),
+                float_buffer=is_float,
+            )
             try:
-                tmp_img.alpha_mode = img.alpha_mode
-            except Exception:
-                pass
-            tmp_img.pixels.foreach_set(buf)
-            tmp_img.filepath_raw = str(out_path)
-            tmp_img.file_format = file_format
-            tmp_img.save()
-        finally:
-            bpy.data.images.remove(tmp_img)
+                try:
+                    tmp_img.colorspace_settings.name = img.colorspace_settings.name
+                except Exception:
+                    pass
+                try:
+                    tmp_img.alpha_mode = img.alpha_mode
+                except Exception:
+                    pass
+                tmp_img.pixels.foreach_set(buf)
+                tmp_img.filepath_raw = str(out_path)
+                tmp_img.file_format = file_format
+                tmp_img.save()
+            finally:
+                bpy.data.images.remove(tmp_img)
 
         extracted[img.name] = {
             "path": str(out_path),

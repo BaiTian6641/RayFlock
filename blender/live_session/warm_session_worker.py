@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 from queue import Queue, Empty
+import socket
 import struct
 import sys
 import tempfile
@@ -40,7 +41,32 @@ def read_commands(queue):
     queue.put({"cmd": "shutdown"})
 
 
+class _TCPFrameWriter:
+    def __init__(self, addr):
+        host, port_str = addr.rsplit(":", 1)
+        self._sock = socket.create_connection((host, int(port_str)), timeout=15)
+
+    def write(self, data):
+        self._sock.sendall(data)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        self._sock.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+
 def frame_stream(config):
+    if config.get("frame_addr"):
+        return _TCPFrameWriter(config["frame_addr"])
+    if config.get("frame_mode") == "stdout":
+        return os.fdopen(os.dup(1), "wb")
     if "frame_fd" in config:
         return os.fdopen(os.dup(config["frame_fd"]), "wb")
     path = Path(config.get("frame_path") or config.get("frame_output_path") or

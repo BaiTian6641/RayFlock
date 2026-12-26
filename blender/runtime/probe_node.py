@@ -140,6 +140,10 @@ if __name__ == "__main__":
         verified = report["verified"]
         needs_gpu = args.require_hw_gpu and (not verified["gpu_renderer"] or verified["software_rasterizer"])
         report["ok"] = verified["cycles_verified"] and not needs_gpu
+        if args.out:
+            out_path = Path(args.out).absolute()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(PREFIX + json.dumps(report), flush=True)
         if needs_gpu:
             sys.exit(78)

@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/BaiTian6641/RayFlock/cmd/rayflock/version"
-	"github.com/BaiTian6641/RayFlock/internal/auth"
 	"github.com/BaiTian6641/RayFlock/internal/manager"
 )
 
@@ -40,10 +39,8 @@ func runEmbeddedManager(ctx context.Context, cfg ManagerRunConfig) error {
 	}
 
 	var joinPIN string
-	if authSvc := auth.NewService(srv.Store()); authSvc != nil {
-		if pin, _, _, pinErr := authSvc.CreatePairingPIN(ctx, "cli-bootstrap", 30*time.Minute); pinErr == nil {
-			joinPIN = pin
-		}
+	if pin, pinErr := srv.CreateStartupPairingPIN(ctx, "cli-bootstrap", 30*time.Minute); pinErr == nil {
+		joinPIN = pin
 	}
 
 	if cfg.OnReady != nil {
