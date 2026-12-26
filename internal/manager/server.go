@@ -477,6 +477,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 	if httpSrv != nil {
 		if err := httpSrv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			_ = httpSrv.Close()
 			errs = append(errs, err)
 		}
 	}

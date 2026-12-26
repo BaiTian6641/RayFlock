@@ -108,6 +108,9 @@ func startTestManager(t *testing.T, opts ...func(*manager.Config)) (*manager.Ser
 	})
 
 	client := newTOFUHTTPClient(t, srv.TLSFingerprintSHA256())
+	t.Cleanup(func() {
+		client.CloseIdleConnections()
+	})
 	return srv, adminTok, client, noopAdv
 }
 
@@ -472,6 +475,7 @@ func TestManagerCASSingleZstdAndChunkedResumableUpload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bad PUT: %v", err)
 	}
+	_, _ = io.Copy(io.Discard, badResp.Body)
 	_ = badResp.Body.Close()
 	if badResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("checksum mismatch status=%d want 400", badResp.StatusCode)
@@ -560,6 +564,7 @@ func TestManagerCASSingleZstdAndChunkedResumableUpload(t *testing.T) {
 		if err != nil {
 			t.Fatalf("put chunk %d: %v", idx, err)
 		}
+		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("put chunk %d status=%d want 200", idx, resp.StatusCode)
