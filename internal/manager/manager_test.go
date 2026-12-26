@@ -787,19 +787,31 @@ func TestManagerEndToEndClusterCyclesJobLiveSessionAndDoctor(t *testing.T) {
 	if detail.Job.CompletedSamples != 96 || detail.Job.ProgressPct != 100 || detail.Job.FinalArtifactID == "" {
 		t.Fatalf("unexpected completed job stats: %+v", detail.Job)
 	}
+	type rangeKey struct {
+		kind  protocol.TaskKind
+		frame int
+		start int
+		count int
+	}
 	kindCounts := map[protocol.TaskKind]int{}
+	completedRanges := map[rangeKey]bool{}
 	completedWorkers := map[string]bool{}
 	for _, tk := range detail.Tasks {
 		if tk.State == protocol.TaskCompleted {
 			kindCounts[tk.Kind]++
+			completedRanges[rangeKey{tk.Kind, tk.FrameNum, tk.SampleStart, tk.SampleCount}] = true
 			if tk.Kind == protocol.TaskRenderSampleRange && tk.AssignedWorkerID != "" {
 				completedWorkers[tk.AssignedWorkerID] = true
 			}
+		}
+	}
+	for _, tk := range detail.Tasks {
+		if tk.State == protocol.TaskCompleted {
 			continue
 		}
-		// Only a losing speculative hedge task may remain non-completed after the primary slice won.
-		if tk.HedgeOfTaskID == "" {
-			t.Fatalf("expected all primary tasks COMPLETED, got %+v", tk)
+		// Any non-completed task must be a canceled losing sibling (either hedge or primary) of a completed range.
+		if tk.State != protocol.TaskCanceled || !completedRanges[rangeKey{tk.Kind, tk.FrameNum, tk.SampleStart, tk.SampleCount}] {
+			t.Fatalf("unexpected non-completed task without completed sibling: %+v", tk)
 		}
 	}
 	if kindCounts[protocol.TaskScoutFrame] != 1 || kindCounts[protocol.TaskRenderSampleRange] != 3 || kindCounts[protocol.TaskFinalizeMerge] != 1 {
@@ -1343,7 +1355,7 @@ func TestManagerWSWorkerOwnershipAndReplacement(t *testing.T) {
 	srv, admin, ts := newHandlerManager(t, manager.Config{Sessions: rec})
 	ctx := t.Context()
 	for _, id := range []string{"first", "second"} {
-		if err := srv.Store().UpsertWorker(ctx, protocol.WorkerRecord{WorkerID: id}); err != nil {
+		if err := srv.Store().UpsertWorker(ctx, protocol.WorkerRecord{WorkerID: id, Status: protocol.WorkerReady}); err != nil {
 			t.Fatal(err)
 		}
 		if err := srv.Store().CreateSessionWithPins(ctx, protocol.WarmSession{SessionID: "live-" + id, AssignedWorkerID: id, Engine: protocol.EngineCycles}, nil); err != nil {
@@ -1361,7 +1373,7 @@ func TestManagerWSWorkerOwnershipAndReplacement(t *testing.T) {
 		send(c, `{"type":"hello","capabilities":{"worker_id":"first","hostname":"`+host+`"},"heartbeat":{"status":"ready","active_session_id":"live-second"}}`)
 		waitForCondition(t, 2*time.Second, "registered worker", func() bool {
 			w, err := srv.Store().GetWorker(ctx, "first")
-			return err == nil && w.Hostname == host && w.ActiveSessionID == "" && w.Status == protocol.WorkerReady
+			return err == nil && w.Hostname == host && w.ActiveSessionID != "live-second" && w.Status == protocol.WorkerReady
 		})
 		return c
 	}

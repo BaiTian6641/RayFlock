@@ -409,7 +409,28 @@ func TestSecurityDisableAutoexecBlocksMaliciousBlend(t *testing.T) {
 		t.Fatalf("MintTokenWithPubKey client: %v", err)
 	}
 
-	manifestPayload := []byte(`{"schema_version":1,"main_blend_path":"scene.blend","blender_version":"5.3.1","entries":[]}`)
+	sceneBlob := []byte("BLENDER-autoexec-pen-fixture")
+	sceneBlobHash := sha256Hex(sceneBlob)
+	if _, err := h.srv.CAS().PutStream(
+		ctx,
+		sceneBlobHash,
+		int64(len(sceneBlob)),
+		protocol.CodecIdentity,
+		bytes.NewReader(sceneBlob),
+	); err != nil {
+		t.Fatalf("CAS PutStream scene blob: %v", err)
+	}
+	manifestPayload, err := json.Marshal(protocol.Manifest{
+		SchemaVersion:  1,
+		MainBlendPath:  "scene.blend",
+		BlenderVersion: "5.3.1",
+		Entries: []protocol.ManifestEntry{
+			{VirtualPath: "scene.blend", SHA256: sceneBlobHash, SizeBytes: int64(len(sceneBlob)), Category: "blend"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal autoexec manifest: %v", err)
+	}
 	manifestHash := sha256Hex(manifestPayload)
 	if _, err := h.srv.CAS().PutStream(
 		ctx,
@@ -719,6 +740,48 @@ func TestSecurityPathTraversalAndCaseCollisionBlocked(t *testing.T) {
 			t.Fatalf("POST /api/v1/jobs with case collision[%d]: got HTTP %d, want 400 (%s)", i, code, string(resp))
 		}
 	}
+
+	// Also prove a malicious manifest stored directly in CAS (no inline spec.manifest)
+	// is rejected by authoritative CAS resolution with HTTP 400.
+	casEvil := protocol.Manifest{
+		SchemaVersion:  1,
+		MainBlendPath:  "scene.blend",
+		BlenderVersion: "5.3.1",
+		Entries: []protocol.ManifestEntry{
+			{VirtualPath: "scene.blend", SHA256: blendSHA, SizeBytes: int64(len(blendData)), Category: "blend"},
+			{VirtualPath: "../cas-escape.png", SHA256: texSHA1, SizeBytes: int64(len(texData1)), Category: "image"},
+		},
+	}
+	casEvilBytes, err := json.Marshal(casEvil)
+	if err != nil {
+		t.Fatalf("marshal casEvil: %v", err)
+	}
+	casEvilHash := sha256Hex(casEvilBytes)
+	if _, err := h.srv.CAS().PutStream(ctx, casEvilHash, int64(len(casEvilBytes)), protocol.CodecIdentity, bytes.NewReader(casEvilBytes)); err != nil {
+		t.Fatalf("CAS PutStream casEvil: %v", err)
+	}
+	codeEvil, respEvil, _ := h.doJSON(t, http.MethodPost, "/api/v1/jobs", h.adminToken, protocol.CreateJobRequest{
+		Name:             "cas-traversal-attack",
+		Mode:             protocol.JobModeStillSingle,
+		Engine:           protocol.EngineCycles,
+		FidelityTier:     protocol.FidelityVisual,
+		FinalizerProfile: protocol.FinalizerNative,
+		Priority:         50,
+		BlenderVersion:   "5.3.1",
+		ManifestHash:     casEvilHash,
+		Spec: protocol.JobSpec{
+			FrameStart:   1,
+			FrameEnd:     1,
+			FrameStep:    1,
+			ResolutionX:  64,
+			ResolutionY:  64,
+			Samples:      4,
+			OutputFormat: "PNG",
+		},
+	})
+	if codeEvil != http.StatusBadRequest {
+		t.Fatalf("POST /api/v1/jobs with CAS-stored traversal manifest: got HTTP %d, want 400 (%s)", codeEvil, string(respEvil))
+	}
 }
 
 // TestSecurityZombieProcessZeroLeak proves that canceling a supervised child process
@@ -1026,7 +1089,28 @@ func TestSecurityAuthRBACAndDoctorRedaction(t *testing.T) {
 		pemLines := strings.Split(strings.TrimSpace(pemBlock), "\n")
 		privKeyBodyLine := pemLines[1]
 
-		probeManifest := []byte(`{"schema_version":1,"main_blend_path":"probe.blend","blender_version":"5.3.1","entries":[]}`)
+		probeBlend := []byte("BLENDER-doctor-redaction-probe")
+		probeBlendHash := sha256Hex(probeBlend)
+		if _, err := h.srv.CAS().PutStream(
+			ctx,
+			probeBlendHash,
+			int64(len(probeBlend)),
+			protocol.CodecIdentity,
+			bytes.NewReader(probeBlend),
+		); err != nil {
+			t.Fatalf("CAS PutStream probe blend: %v", err)
+		}
+		probeManifest, err := json.Marshal(protocol.Manifest{
+			SchemaVersion:  1,
+			MainBlendPath:  "probe.blend",
+			BlenderVersion: "5.3.1",
+			Entries: []protocol.ManifestEntry{
+				{VirtualPath: "probe.blend", SHA256: probeBlendHash, SizeBytes: int64(len(probeBlend)), Category: "blend"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal probe manifest: %v", err)
+		}
 		probeManifestHash := sha256Hex(probeManifest)
 		if _, err := h.srv.CAS().PutStream(
 			ctx,

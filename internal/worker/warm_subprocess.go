@@ -95,8 +95,16 @@ func (e *SubprocessBlenderExecutor) StartWarmSession(
 		}
 		return nil, err
 	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		_ = stdinPipe.Close()
+		_ = stdoutPipe.Close()
+		if frameLn != nil {
+			_ = frameLn.Close()
+		}
+		return nil, err
+	}
 	stderr := &tailBuffer{limit: MaxStderrCaptureBytes}
-	cmd.Stderr = stderr
 	extraEnv := map[string]string{}
 	maps.Copy(extraEnv, opts.EnvOverrides)
 	if strings.EqualFold(spec.DeviceBackend, "OPTIX") {
@@ -124,7 +132,7 @@ func (e *SubprocessBlenderExecutor) StartWarmSession(
 		events: make(chan protocol.SessionEvent, 64), frames: make(chan []byte, 4),
 		closing: make(chan struct{}), done: make(chan struct{}),
 	}
-	go h.run(ctx, stdoutPipe, frameLn)
+	go h.run(ctx, stdoutPipe, stderrPipe, frameLn, stderr)
 	timer := time.NewTimer(e.cfg.WarmReadyTimeout)
 	defer timer.Stop()
 	select {
@@ -195,9 +203,15 @@ func (h *subprocessWarmSessionHandle) Close() error {
 	return nil
 }
 
-// The stdout reader owns process reaping. In particular, a startup failure
-// before Python connects the frame socket must also unblock Accept.
-func (h *subprocessWarmSessionHandle) run(ctx context.Context, stdout io.ReadCloser, ln net.Listener) {
+// The stdout/stderr readers own process reaping. In particular, a startup
+// failure before Python connects the frame socket must also unblock Accept.
+func (h *subprocessWarmSessionHandle) run(
+	ctx context.Context,
+	stdout io.ReadCloser,
+	stderrPipe io.ReadCloser,
+	ln net.Listener,
+	stderr *tailBuffer,
+) {
 	defer close(h.done)
 	defer close(h.frames)
 	defer close(h.events)
@@ -223,10 +237,34 @@ func (h *subprocessWarmSessionHandle) run(ctx context.Context, stdout io.ReadClo
 			}
 		})
 	}
+	var ioWG sync.WaitGroup
+	if stderrPipe != nil {
+		ioWG.Go(func() {
+			ebr := bufio.NewReaderSize(stderrPipe, 64*1024)
+			for {
+				line, err := ebr.ReadSlice('\n')
+				if len(line) > 0 {
+					_, _ = stderr.Write(line)
+					// In --frame-mode stdout, warm_session_worker.py duplicates fd 1
+					// for pure binary RFVF frames and redirects fd 1 -> fd 2 (stderr)
+					// for JSON events and Blender logs.
+					if ln == nil && err != bufio.ErrBufferFull {
+						h.emitEvent(ctx, line)
+					}
+				}
+				if err == bufio.ErrBufferFull {
+					continue
+				}
+				if err != nil {
+					break
+				}
+			}
+		})
+	}
 	br := bufio.NewReaderSize(stdout, 64*1024)
 	for {
 		// In stdout mode the four-byte prefix of a <=64MiB frame
-		// always starts with 0..4. Blender's text log is interleaved.
+		// always starts with 0..4. Mock launchers may emit JSON text on stdout.
 		first, err := br.Peek(1)
 		if err != nil {
 			break
@@ -244,31 +282,39 @@ func (h *subprocessWarmSessionHandle) run(ctx context.Context, stdout io.ReadClo
 		if err == bufio.ErrBufferFull {
 			continue
 		}
-		var ev protocol.SessionEvent
-		if json.Unmarshal(line, &ev) == nil {
-			switch ev.Type {
-			case "ready", "ack_rev", "error", "closed", "canceled":
-				select {
-				case h.events <- ev:
-				default:
-					select {
-					case h.events <- ev:
-					case <-h.closing:
-					case <-ctx.Done():
-					}
-				}
-			}
+		if len(line) > 0 {
+			h.emitEvent(ctx, line)
 		}
 		if err != nil {
 			break
 		}
 	}
+	ioWG.Wait()
 	_ = h.proc.Wait()
 	cancelFrame()
 	if ln != nil {
 		_ = ln.Close()
 	}
 	wg.Wait()
+}
+
+func (h *subprocessWarmSessionHandle) emitEvent(ctx context.Context, line []byte) {
+	var ev protocol.SessionEvent
+	if json.Unmarshal(line, &ev) != nil {
+		return
+	}
+	switch ev.Type {
+	case "ready", "ack_rev", "error", "closed", "canceled":
+		select {
+		case h.events <- ev:
+		default:
+			select {
+			case h.events <- ev:
+			case <-h.closing:
+			case <-ctx.Done():
+			}
+		}
+	}
 }
 
 func (h *subprocessWarmSessionHandle) publishFrame(frame []byte) {

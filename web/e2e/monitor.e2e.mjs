@@ -490,12 +490,21 @@ describe('RayFlock Web Monitor E2E (live Go Manager + Mock Worker)', () => {
     });
 
     try {
+      const blendBytes = 'BLENDER-v503RAYFLOCK_E2E_JOB_SCENE';
+      const blendHash = await uploadManifestBlob(blendBytes);
       const manifestHash = await uploadManifestBlob(
         JSON.stringify({
           schema_version: 1,
           main_blend_path: 'e2e_job.blend',
           blender_version: '5.3.1',
-          entries: [],
+          entries: [
+            {
+              virtual_path: 'e2e_job.blend',
+              sha256: blendHash,
+              size_bytes: Buffer.byteLength(blendBytes),
+              category: 'blend',
+            },
+          ],
         }),
       );
       // Request min_vram_mb=32768 (> 22528 MB worker budget) so the job deterministically
@@ -578,12 +587,21 @@ describe('RayFlock Web Monitor E2E (live Go Manager + Mock Worker)', () => {
   });
 
   test('WS /api/v1/ws/sessions/{id} binary 36B RFVF frame decoding and stale-rev drop', async () => {
+    const sessBlendBytes = 'BLENDER-v503RAYFLOCK_E2E_SESSION_SCENE';
+    const sessBlendHash = await uploadManifestBlob(sessBlendBytes);
     const manifestHash = await uploadManifestBlob(
       JSON.stringify({
         schema_version: 1,
         main_blend_path: 'e2e_session.blend',
         blender_version: '5.3.1',
-        entries: [],
+        entries: [
+          {
+            virtual_path: 'e2e_session.blend',
+            sha256: sessBlendHash,
+            size_bytes: Buffer.byteLength(sessBlendBytes),
+            category: 'blend',
+          },
+        ],
       }),
     );
     const sessResp = await apiFetch('/api/v1/sessions', {

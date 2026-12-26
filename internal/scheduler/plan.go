@@ -197,16 +197,17 @@ func (s *Scheduler) plan(ctx context.Context, r protocol.CreateJobRequest, actor
 		}
 		r.Spec.Tags[signerTag] = r.AutoexecSignerID
 	}
+	if r.Spec.Manifest != nil {
+		if err := protocol.ValidateManifest(*r.Spec.Manifest); err != nil {
+			return plan{}, err
+		}
+	}
 	if s.cas != nil {
 		m, hashes, err := cas.ResolveManifest(ctx, s.cas, r.ManifestHash, r.Spec.Manifest)
 		if err != nil {
 			return plan{}, err
 		}
 		r.Spec.Manifest, r.Spec.CASHashes = m, hashes
-	} else if r.Spec.Manifest != nil {
-		if err := protocol.ValidateManifest(*r.Spec.Manifest); err != nil {
-			return plan{}, err
-		}
 	}
 	now := s.now()
 	j := protocol.Job{

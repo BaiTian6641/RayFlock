@@ -43,6 +43,14 @@ type pairingPINService interface {
 	ExchangePairingPIN(ctx context.Context, pin string, workerID string, pubKeyEd25519 []byte) (string, error)
 }
 
+type workerConnDisconnector interface {
+	OnWorkerDisconnectedConn(ctx context.Context, id string, push chan<- protocol.WorkerServerMsg)
+}
+
+type workerFrameSender interface {
+	HandleWorkerFrameFrom(workerID, sessionID string, rawFrame []byte) bool
+}
+
 type workerSessionEventHandler interface {
 	HandleWorkerEvent(ctx context.Context, worker string, ev protocol.SessionEvent) error
 }
@@ -192,6 +200,7 @@ func NewServer(cfg Config) (*Server, error) {
 		s.scheduler = scheduler.New(
 			s.store,
 			s.auth,
+			scheduler.WithCAS(s.cas),
 			scheduler.WithClock(cfg.Clock),
 			scheduler.WithInterval(cfg.SchedulerInterval),
 			scheduler.WithEvents(s.onSchedulerEvent),
@@ -205,6 +214,7 @@ func NewServer(cfg Config) (*Server, error) {
 		s.sessions = session.New(
 			s.store,
 			s.pushToWorker,
+			session.WithCAS(s.cas),
 			session.WithClock(cfg.Clock),
 			session.WithLeaseTTL(cfg.SessionLeaseTTL),
 			session.WithCoalesceWindow(cfg.SessionCoalesceWindow),
@@ -659,13 +669,18 @@ func (s *Server) registerWorkerConn(ctx context.Context, rec protocol.WorkerReco
 func (s *Server) unregisterWorkerConn(workerID string, connGen uint64) bool {
 	s.workerMu.Lock()
 	defer s.workerMu.Unlock()
-	if wc := s.workers[workerID]; wc == nil || wc.connGen != connGen {
+	wc := s.workers[workerID]
+	if wc == nil || wc.connGen != connGen {
 		return false
 	}
 	delete(s.workers, workerID)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	s.scheduler.OnWorkerDisconnected(ctx, workerID)
+	if fenced, ok := s.scheduler.(workerConnDisconnector); ok {
+		fenced.OnWorkerDisconnectedConn(ctx, workerID, wc.push)
+	} else {
+		s.scheduler.OnWorkerDisconnected(ctx, workerID)
+	}
 	return true
 }
 

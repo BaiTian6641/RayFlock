@@ -88,14 +88,12 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 		switch msgType {
 		case websocket.MessageBinary:
 			sid := wc.getActiveSession()
-			if sid == "" && workerID != "" {
-				if wk, gerr := s.store.GetWorker(connCtx, workerID); gerr == nil && wk.ActiveSessionID != "" {
-					sid = wk.ActiveSessionID
-				}
-			}
 			if s.workerOwnsSession(connCtx, workerID, sid) {
-				wc.setActiveSession(sid)
-				s.sessions.HandleWorkerFrame(sid, data)
+				if owned, ok := s.sessions.(workerFrameSender); ok {
+					owned.HandleWorkerFrameFrom(workerID, sid, data)
+				} else {
+					s.sessions.HandleWorkerFrame(sid, data)
+				}
 			}
 
 		case websocket.MessageText:
