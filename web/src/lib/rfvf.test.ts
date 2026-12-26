@@ -238,3 +238,17 @@ describe('RFVF 36-byte big-endian binary frame protocol', () => {
     expect(Array.from(reEncoded)).toEqual(Array.from(combined));
   });
 });
+
+describe('RFVF reserved fields', () => {
+  const header = {
+    codec: RFVFCodec.PNG_SDR8, epoch: 1, rev: 1n, samplesDone: 1,
+    samplesTarget: 1, width: 1, height: 1, elapsedMs: 1,
+  };
+  it.each([[6, 0x10], [6, 0xff], [7, 1]])('rejects byte %i with value %i', (offset, value) => {
+    const frame = new Uint8Array(encodeRFVFFrame(header, new Uint8Array(1)));
+    frame[offset] = value;
+    expect(() => parseRFVFFrame(frame)).toThrow(RFVFParseError);
+    const invalid = offset === 6 ? { flags: { raw: value } } : { reserved: value };
+    expect(() => encodeRFVFFrame({ ...header, ...invalid }, new Uint8Array(1))).toThrow(RFVFParseError);
+  });
+});

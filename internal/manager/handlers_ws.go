@@ -73,10 +73,7 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		cancelConn()
 		<-writerDone
-		if workerID != "" && s.unregisterWorkerConn(workerID, wc) {
-			dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
-			s.scheduler.OnWorkerDisconnected(dctx, workerID)
-			dcancel()
+		if workerID != "" && s.unregisterWorkerConn(workerID, wc.connGen) {
 			s.recordAuditEvent(context.Background(), "worker", workerID, "worker_disconnected", map[string]any{})
 		}
 		_ = conn.Close(websocket.StatusNormalClosure, "")
@@ -84,7 +81,7 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 
 	for {
 		msgType, data, err := conn.Read(connCtx)
-		if err != nil {
+		if err != nil || connCtx.Err() != nil {
 			return
 		}
 
@@ -94,10 +91,10 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 			if sid == "" && workerID != "" {
 				if wk, gerr := s.store.GetWorker(connCtx, workerID); gerr == nil && wk.ActiveSessionID != "" {
 					sid = wk.ActiveSessionID
-					wc.setActiveSession(sid)
 				}
 			}
-			if sid != "" {
+			if s.workerOwnsSession(connCtx, workerID, sid) {
+				wc.setActiveSession(sid)
 				s.sessions.HandleWorkerFrame(sid, data)
 			}
 
@@ -114,17 +111,18 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 				if principal.Role == protocol.RoleAdmin && msg.Capabilities != nil && strings.TrimSpace(msg.Capabilities.WorkerID) != "" {
 					wid = strings.TrimSpace(msg.Capabilities.WorkerID)
 				}
-				if wid == "" {
+				if wid == "" || workerID != "" {
 					continue
 				}
 				workerID = wid
 				wc.workerID = wid
 				rec := s.buildWorkerRecordFromHello(connCtx, wid, msg.Capabilities, msg.Heartbeat)
-				if rec.ActiveSessionID != "" {
+				if s.workerOwnsSession(connCtx, wid, rec.ActiveSessionID) {
 					wc.setActiveSession(rec.ActiveSessionID)
+				} else {
+					rec.ActiveSessionID = ""
 				}
-				s.registerWorkerConn(wid, wc)
-				s.scheduler.OnWorkerConnected(connCtx, rec, wc.push)
+				s.registerWorkerConn(connCtx, rec, wc)
 				s.recordAuditEvent(connCtx, "worker", wid, "worker_connected", map[string]any{
 					"hostname": rec.Hostname,
 					"os":       rec.OS,
@@ -137,25 +135,27 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				ev := *msg.SessionEvent
+				if !s.workerOwnsSession(connCtx, workerID, ev.SessionID) {
+					continue
+				}
 				if ev.Type == "closed" {
 					wc.clearActiveSession(ev.SessionID)
-				} else if ev.SessionID != "" {
-					wc.setActiveSession(ev.SessionID)
-				}
-				if workerID != "" {
+				} else {
 					if h, ok := s.sessions.(workerSessionEventHandler); ok {
 						if herr := h.HandleWorkerEvent(connCtx, workerID, ev); herr != nil {
 							s.logger.Debug("worker session_event rejected", "worker_id", workerID, "session_id", ev.SessionID, "type", ev.Type, "error", herr)
+							continue
 						}
 					}
-					s.events.Publish(protocol.AuditEvent{
-						EntityType: "session",
-						EntityID:   ev.SessionID,
-						EventType:  "session_" + ev.Type,
-						Payload:    mustJSON(ev),
-						CreatedAt:  s.now(),
-					})
+					wc.setActiveSession(ev.SessionID)
 				}
+				s.events.Publish(protocol.AuditEvent{
+					EntityType: "session",
+					EntityID:   ev.SessionID,
+					EventType:  "session_" + ev.Type,
+					Payload:    mustJSON(ev),
+					CreatedAt:  s.now(),
+				})
 
 			case "heartbeat":
 				if workerID == "" {
@@ -163,6 +163,9 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 				}
 				if msg.Heartbeat != nil {
 					if msg.Heartbeat.ActiveSessionID != "" {
+						if !s.workerOwnsSession(connCtx, workerID, msg.Heartbeat.ActiveSessionID) {
+							continue
+						}
 						wc.setActiveSession(msg.Heartbeat.ActiveSessionID)
 					} else {
 						wc.clearActiveSession("")
@@ -265,7 +268,7 @@ func (s *Server) buildWorkerRecordFromHello(
 // handleEventsWS handles `WS /api/v1/ws/events` for live RayFlock Monitor updates.
 // Supports Bearer auth via `Authorization` header or `?token=` query parameter.
 func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.authenticate(w, r, true, "", protocol.RoleAdmin, protocol.RoleClient); !ok {
+	if _, ok := s.authenticate(w, r, true, "events:read", protocol.RoleAdmin, protocol.RoleClient); !ok {
 		return
 	}
 
@@ -358,6 +361,9 @@ func (s *Server) handleSessionWS(w http.ResponseWriter, r *http.Request) {
 
 	go func() {
 		defer close(writerDone)
+		// Renew even while Read is blocked on an idle viewport.
+		ticker := time.NewTicker(max(time.Millisecond, s.cfg.SessionLeaseTTL/3))
+		defer ticker.Stop()
 		fCh := framesCh
 		cCh := ctrlCh
 		for {
@@ -368,6 +374,11 @@ func (s *Server) handleSessionWS(w http.ResponseWriter, r *http.Request) {
 			select {
 			case <-connCtx.Done():
 				return
+			case <-ticker.C:
+				if _, err := s.sessions.RenewLease(connCtx, sessionID); err != nil {
+					cancelConn()
+					return
+				}
 			case rawFrame, ok := <-fCh:
 				if !ok {
 					fCh = nil
@@ -419,10 +430,8 @@ func (s *Server) handleSessionWS(w http.ResponseWriter, r *http.Request) {
 		_ = conn.Close(websocket.StatusNormalClosure, "")
 	}()
 
-	lastRenew := s.now()
-	renewInterval := s.cfg.SessionLeaseTTL / 3
-	if renewInterval < 5*time.Second {
-		renewInterval = 5 * time.Second
+	if _, err := s.sessions.RenewLease(connCtx, sessionID); err != nil {
+		return
 	}
 
 	for {
@@ -434,8 +443,11 @@ func (s *Server) handleSessionWS(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		var diff protocol.SessionDiff
-		if err := json.Unmarshal(data, &diff); err != nil {
+		var msg struct {
+			Type string `json:"type"`
+			protocol.SessionDiff
+		}
+		if err := json.Unmarshal(data, &msg); err != nil {
 			sendSessionError(errEvents, protocol.SessionEvent{
 				SessionID: sessionID,
 				Type:      "error",
@@ -445,17 +457,18 @@ func (s *Server) handleSessionWS(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
+		if msg.Type == "keepalive" || msg.Type == "ping" {
+			if _, err := s.sessions.RenewLease(connCtx, sessionID); err != nil {
+				return
+			}
+			continue
+		}
+		diff := msg.SessionDiff
 		if diff.SessionID == "" {
 			diff.SessionID = sessionID
 		}
 		if diff.Class == "" {
 			diff.Class = protocol.DiffHot
-		}
-
-		if s.now().Sub(lastRenew) >= renewInterval {
-			if _, rerr := s.sessions.RenewLease(connCtx, sessionID); rerr == nil {
-				lastRenew = s.now()
-			}
 		}
 
 		var applyErr error

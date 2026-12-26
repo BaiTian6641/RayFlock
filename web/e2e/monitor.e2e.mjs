@@ -52,6 +52,8 @@ function parseRFVFFrame(input) {
   const codec = view.getUint8(5);
   assert.ok(Object.hasOwn(RFVF_CODEC_NAMES, codec), `unsupported RFVF codec 0x${codec.toString(16)}`);
   const rawFlags = view.getUint8(6);
+  assert.ok(rawFlags <= 0x0f, 'unknown RFVF flags');
+  assert.equal(view.getUint8(7), 0, 'nonzero reserved byte');
   return {
     version,
     codec,
@@ -310,6 +312,8 @@ describe('RayFlock Web Monitor E2E (live Go Manager + Mock Worker)', () => {
         '--mock-profile',
         'blackwell',
         '--idle-only=false',
+        '--data-dir',
+        path.join(tmpDir, 'worker-data'),
         '--cache-dir',
         path.join(tmpDir, 'worker-cache'),
       ],

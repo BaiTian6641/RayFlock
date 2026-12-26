@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
@@ -13,10 +12,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -26,6 +27,8 @@ import (
 )
 
 type clientConnOpts struct {
+	DataDir      string
+	OnTrustError func(error)
 	ManagerURL   string
 	Token        string
 	CACertPath   string
@@ -91,58 +94,106 @@ func normalizeFingerprint(fp string) string {
 	return s
 }
 
-// buildHTTPClient builds an HTTP/2-capable client supporting custom CA certs,
-// TOFU SHA-256 certificate fingerprint pinning, and optional insecure TLS for dev labs.
-func buildHTTPClient(caCertPath, tlsFP string, insecureTLS bool, timeout time.Duration) (*http.Client, error) {
-	tlsCfg := &tls.Config{
-		MinVersion: tls.VersionTLS12,
+// Serialize read/compare/write across processes, including simultaneous first
+// connections. Closing the separate lock file releases the OS lock after rename.
+func checkManagerPin(dir, address, advertised, actual string) error {
+	if dir == "" {
+		return errors.New("cannot locate RayFlock configuration directory")
 	}
-	if caCertPath != "" {
-		pemBytes, err := os.ReadFile(caCertPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, "known_managers.json")
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Close() }()
+	if err := lockFile(lock); err != nil {
+		return err
+	}
+	known := make(map[string]string)
+	data, err := readPrivateFile(path)
+	if err == nil {
+		if json.Unmarshal(data, &known) != nil || known == nil {
+			return fmt.Errorf("invalid TOFU store %q", path)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if saved, ok := known[address]; ok {
+		if actual != saved {
+			return fmt.Errorf("TOFU fingerprint mismatch for %s: got %s, stored %s", address, actual, saved)
+		}
+	}
+	if advertised != "" && actual != advertised {
+		return fmt.Errorf("TOFU fingerprint mismatch for %s: got %s, expected %s", address, actual, advertised)
+	}
+	if known[address] == actual {
+		return nil
+	}
+	known[address] = actual
+	return writePrivateJSON(path, known)
+}
+
+func (o clientConnOpts) httpClient(baseURL, tlsFP string, timeout time.Duration) (*http.Client, error) {
+	u, err := url.Parse(baseURL)
+	if err != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") {
+		return nil, errors.New("expected HTTP or HTTPS Manager URL without embedded credentials")
+	}
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if o.CACertPath != "" {
+		pemBytes, err := os.ReadFile(o.CACertPath)
 		if err != nil {
-			return nil, fmt.Errorf("read CA cert %q: %w", caCertPath, err)
+			return nil, fmt.Errorf("read CA cert: %w", err)
 		}
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(pemBytes) {
-			return nil, fmt.Errorf("parse CA cert PEM %q failed", caCertPath)
+			return nil, fmt.Errorf("parse CA cert PEM %q failed", o.CACertPath)
 		}
 		tlsCfg.RootCAs = pool
 	}
-
-	wantFP := normalizeFingerprint(tlsFP)
-	if wantFP != "" {
-		if len(wantFP) != 64 {
-			return nil, fmt.Errorf("invalid TLS SHA-256 fingerprint %q (expected 64 hex chars)", tlsFP)
+	if u.Scheme == "https" {
+		want := normalizeFingerprint(tlsFP)
+		if tlsFP != "" && !protocol.IsValidSHA256Hex(want) {
+			return nil, errors.New("invalid TLS SHA-256 fingerprint (expected 64 hex chars)")
 		}
-		// TOFU pinning verifies leaf certificate DER SHA-256 directly even for self-signed Manager certs.
-		if caCertPath == "" {
-			tlsCfg.InsecureSkipVerify = true
+		port := u.Port()
+		if port == "" {
+			port = "443"
 		}
-		tlsCfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-			if len(rawCerts) == 0 {
+		addr := net.JoinHostPort(strings.ToLower(u.Hostname()), port)
+		dir := o.DataDir
+		if dir == "" {
+			dir = configDir()
+		}
+		// Managers normally use self-signed certificates. VerifyConnection
+		// runs before any HTTP headers are sent, including on WS reconnects.
+		tlsCfg.InsecureSkipVerify = o.CACertPath == "" || o.InsecureTLS
+		tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 {
 				return errors.New("server presented no TLS certificate")
 			}
-			sum := sha256.Sum256(rawCerts[0])
-			gotFP := hex.EncodeToString(sum[:])
-			if subtle.ConstantTimeCompare([]byte(gotFP), []byte(wantFP)) != 1 {
-				return fmt.Errorf("TLS TOFU fingerprint mismatch: got sha256:%s, want sha256:%s", gotFP, wantFP)
+			sum := sha256.Sum256(cs.PeerCertificates[0].Raw)
+			err := checkManagerPin(dir, addr, want, hex.EncodeToString(sum[:]))
+			if err != nil && o.OnTrustError != nil {
+				o.OnTrustError(err)
 			}
-			return nil
+			return err
 		}
-	} else if insecureTLS {
-		tlsCfg.InsecureSkipVerify = true
 	}
-
-	transport := &http.Transport{
-		TLSClientConfig:     tlsCfg,
-		ForceAttemptHTTP2:   true,
-		MaxIdleConns:        32,
-		IdleConnTimeout:     60 * time.Second,
-		TLSHandshakeTimeout: 10 * time.Second,
-	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.TLSClientConfig = tlsCfg
+	transport.ForceAttemptHTTP2 = true
+	transport.MaxIdleConns = 32
+	transport.IdleConnTimeout = 60 * time.Second
 	return &http.Client{
 		Transport: transport,
 		Timeout:   timeout,
+		// A redirect must never send a credential to a different authority
+		// or downgrade a pinned HTTPS connection to plaintext.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}, nil
 }
 

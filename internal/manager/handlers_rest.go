@@ -426,7 +426,7 @@ func (s *Server) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.authenticate(w, r, false, "", protocol.RoleAdmin, protocol.RoleClient); !ok {
+	if _, ok := s.authenticate(w, r, false, "nodes:read", protocol.RoleAdmin, protocol.RoleClient); !ok {
 		return
 	}
 
@@ -500,7 +500,7 @@ func (s *Server) handleUpdateNodePolicy(w http.ResponseWriter, r *http.Request) 
 // --- Diagnostics bundle ---
 
 func (s *Server) handleDiagnosticsBundle(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.authenticate(w, r, false, "", protocol.RoleAdmin, protocol.RoleClient); !ok {
+	if _, ok := s.authenticate(w, r, false, "diagnostics:read", protocol.RoleAdmin, protocol.RoleClient); !ok {
 		return
 	}
 	var buf bytes.Buffer
@@ -807,6 +807,9 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.writeDomainError(w, err)
 		return
+	}
+	for i := range tasks {
+		tasks[i].LeaseToken = ""
 	}
 	if tasks == nil {
 		tasks = []protocol.Task{}

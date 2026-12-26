@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, connectSessionWS, type SessionWSConnection } from '../lib/api';
+import { errorMessage, api, connectSessionWS, type SessionWSConnection } from '../lib/api';
 import { synthesizeDemoRFVFFrame } from '../lib/demoData';
 import {
   parseRFVFFrame,
@@ -125,6 +125,7 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
     [sessions],
   );
 
+  const [actionError, setActionError] = useState<string | null>(null);
   const [selectedSessionId, setSelectedSessionId] = useState<string>(
     () => initialSessionId ?? activeSessions[0]?.session_id ?? '',
   );
@@ -150,6 +151,9 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
 
   // Provision session modal/inline state
   const [creatingSession, setCreatingSession] = useState(false);
+  const [manifestHash, setManifestHash] = useState(
+    demoMode ? '8d969eef6ecad3c29a3a629280e686cf0c3f5d5a86aff3ca12020c923adc6c92' : '',
+  );
   const [newSessName, setNewSessName] = useState('Lookdev_Interactive_Session');
   const [newSessEngine, setNewSessEngine] = useState<RenderEngine>('CYCLES');
   const [newSessWorker, setNewSessWorker] = useState<string>('');
@@ -425,6 +429,7 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
     const conn = connectSessionWS(selectedSession.session_id, {
       onOpen: () => {
         setWsStatus('connected');
+        setActionError(null);
         pushLog('RX', `WS connected: /api/v1/ws/sessions/${selectedSession.session_id}`);
       },
       onClose: () => {
@@ -432,6 +437,7 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
         pushLog('RX', `WS closed (${selectedSession.session_id})`);
       },
       onError: () => {
+        setActionError('Live session connection failed');
         setWsStatus('disconnected');
       },
       onBinaryFrame: handleIncomingBinaryFrame,
@@ -491,8 +497,8 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
       pushLog('TX', `HOT Diff E${epoch}·R${rev} (yaw=${yaw}° lens=${lens}mm ${samples}spp)`);
 
       if (wsStatus === 'connected' && wsConnRef.current) {
-        wsConnRef.current.sendDiff(diff);
-      } else {
+        if (!wsConnRef.current.sendDiff(diff)) setActionError('Live session disconnected');
+      } else if (demoMode) {
         triggerLoopbackRender(epoch, BigInt(rev), {
           yaw,
           pitch,
@@ -504,6 +510,8 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
           key: keyEnergy,
           denoiseFlag: denoise,
         });
+      } else {
+        setActionError('Cannot send changes while the live session is disconnected');
       }
     },
     [
@@ -519,12 +527,14 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
       worldStrength,
       denoise,
       wsStatus,
+      demoMode,
       pushLog,
       triggerLoopbackRender,
     ],
   );
 
   const handleInjectStaleFrame = () => {
+    if (!demoMode) return;
     const cur = monotonicRef.current;
     const staleRev = cur.rev > 1n ? cur.rev - 1n : 0n;
     const staleEpoch = cur.rev > 0n ? cur.epoch : Math.max(0, cur.epoch - 1);
@@ -559,9 +569,10 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
 
   const handleProvisionSession = async (e: React.FormEvent) => {
     e.preventDefault();
+    setActionError(null);
     const res = await api.createSession({
       name: newSessName.trim() || 'Live_Session',
-      manifest_hash: '8d969eef6ecad3c29a3a629280e686cf0c3f5d5a86aff3ca12020c923adc6c92',
+      manifest_hash: manifestHash,
       blender_version: '5.3.1',
       engine: newSessEngine,
       preferred_worker: newSessWorker || undefined,
@@ -578,6 +589,7 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
 
   return (
     <>
+      {actionError && <div role="alert" className="api-error">{actionError}</div>}
       <div className="toolbar">
         <div className="toolbar-group">
           <select
@@ -647,8 +659,13 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
               type="button"
               className="btn btn-danger btn-sm"
               onClick={async () => {
-                await api.closeSession(selectedSession.session_id);
-                await onRefresh();
+                setActionError(null);
+                try {
+                  await api.closeSession(selectedSession.session_id);
+                  await onRefresh();
+                } catch (err) {
+                  setActionError(errorMessage(err));
+                }
               }}
             >
               Close Session
@@ -658,7 +675,7 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
       </div>
 
       {creatingSession && (
-        <form className="panel" onSubmit={(e) => void handleProvisionSession(e)}>
+        <form className="panel" onSubmit={(e) => void handleProvisionSession(e).catch((err) => setActionError(errorMessage(err)))}>
           <div className="panel-body toolbar">
             <div className="toolbar-group" style={{ flex: 1 }}>
               <input
@@ -668,6 +685,15 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
                 onChange={(e) => setNewSessName(e.target.value)}
                 placeholder="Session Name"
                 style={{ minWidth: 200 }}
+              />
+              <input
+                className="input mono"
+                aria-label="Manifest SHA-256"
+                placeholder="Manifest SHA-256"
+                required
+                pattern="[a-f0-9]{64}"
+                value={manifestHash}
+                onChange={(e) => setManifestHash(e.target.value)}
               />
               <select
                 className="select mono"
@@ -782,9 +808,9 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
                 <span className="mono">(epoch, uint64 rev)</span> ordering. Zero stale frame overwrite.
               </div>
               <div className="toolbar-group">
-                <button type="button" className="btn btn-sm" onClick={handleInjectStaleFrame}>
+                {demoMode && <button type="button" className="btn btn-sm" onClick={handleInjectStaleFrame}>
                   Inject Stale Rev (Test Drop)
-                </button>
+                </button>}
                 <button type="button" className="btn btn-cyan btn-sm" onClick={handleBurstTest}>
                   Burst 10× Orbit Diffs
                 </button>

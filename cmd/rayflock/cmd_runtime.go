@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -52,8 +53,9 @@ func newManagerCmd() *cobra.Command {
 				TLSKeyPath:      tlsKey,
 				EnableMDNS:      enableMDNS,
 				CASMaxDiskBytes: casMaxGB * 1024 * 1024 * 1024,
-				OnReady: func(baseURL, tlsFP, adminToken, joinPIN string) {
+				OnReady: func(baseURL, tlsFP, adminToken, joinPIN string, _ internalCredentials) error {
 					printManagerReadyBanner(out, baseURL, tlsFP, adminToken, joinPIN)
+					return nil
 				},
 			}
 			return RunManagerFunc(ctx, cfg)
@@ -119,84 +121,61 @@ func newUpCmd() *cobra.Command {
 			var subWG sync.WaitGroup
 			var compSrv *companion.CompanionServer
 			var traySrv *tray.TrayServer
-			var cleanupMu sync.Mutex
+			workerID = resolveWorkerID(workerID)
+			if cacheDir == "" {
+				cacheDir = filepath.Join(dataDir, "worker", "cache")
+			}
 
 			cleanup := func() {
 				subCancel()
-				cleanupMu.Lock()
-				cs := compSrv
-				ts := traySrv
-				compSrv = nil
-				traySrv = nil
-				cleanupMu.Unlock()
-				if cs != nil {
-					_ = cs.Close()
+				if compSrv != nil {
+					_ = compSrv.Close()
 				}
-				if ts != nil {
-					_ = ts.Close()
+				if traySrv != nil {
+					_ = traySrv.Close()
 				}
 				subWG.Wait()
 			}
 			defer cleanup()
 
 			cfg := ManagerRunConfig{
-				ListenAddr:      listenAddr,
-				DataDir:         dataDir,
-				InsecureHTTP:    insecureHTTP,
-				TLSCertPath:     tlsCert,
-				TLSKeyPath:      tlsKey,
-				EnableMDNS:      enableMDNS,
-				CASMaxDiskBytes: casMaxGB * 1024 * 1024 * 1024,
-				OnReady: func(baseURL, tlsFP, adminToken, joinPIN string) {
+				ListenAddr:       listenAddr,
+				DataDir:          dataDir,
+				InsecureHTTP:     insecureHTTP,
+				TLSCertPath:      tlsCert,
+				TLSKeyPath:       tlsKey,
+				EnableMDNS:       enableMDNS,
+				CASMaxDiskBytes:  casMaxGB * 1024 * 1024 * 1024,
+				InternalWorkerID: workerID,
+				OnReady: func(baseURL, tlsFP, adminToken, joinPIN string, creds internalCredentials) error {
 					printManagerReadyBanner(out, baseURL, tlsFP, adminToken, joinPIN)
 
-					hc, err := buildHTTPClient("", tlsFP, tlsFP == "" && strings.HasPrefix(baseURL, "https://"), 60*time.Second)
+					if noCompanion && noWorker {
+						return nil
+					}
+					hc, err := (clientConnOpts{DataDir: dataDir}).httpClient(baseURL, tlsFP, 60*time.Second)
 					if err != nil {
-						_, _ = fmt.Fprintf(errOut, "[up] HTTP client setup failed: %v\n", err)
-						return
+						return err
 					}
-
-					// Start local Companion IPC bridge for Blender Extension.
 					if !noCompanion {
-						cs, cerr := companion.NewCompanionServer(companion.Config{
-							ManagerURL:        baseURL,
-							ManagerToken:      adminToken,
-							SocketPath:        companionUDS,
-							ListenAddr:        companionListen,
-							SecretFilePath:    companionTokenFile,
-							DiscoveryFilePath: companionDiscoveryFile,
-							HTTPClient:        hc,
-						})
-						if cerr != nil {
-							_, _ = fmt.Fprintf(errOut, "[up] companion init error: %v\n", cerr)
-						} else if ep, serr := cs.Start(subCtx); serr != nil {
-							_, _ = fmt.Fprintf(errOut, "[up] companion start error: %v\n", serr)
-						} else {
-							cleanupMu.Lock()
-							compSrv = cs
-							cleanupMu.Unlock()
-							_, _ = fmt.Fprintf(out, "  Local Companion: %s (%s)\n", ep.Address, ep.Transport)
+						compSrv, err = startCompanion(subCtx, companion.Config{
+							ManagerURL:     baseURL,
+							ManagerToken:   creds.CompanionToken,
+							SocketPath:     companionUDS,
+							ListenAddr:     companionListen,
+							SecretFilePath: companionTokenFile,
+							HTTPClient:     hc,
+						}, companionDiscoveryFile)
+						if err != nil {
+							return fmt.Errorf("start local Companion: %w", err)
 						}
+						ep := compSrv.Endpoint()
+						_, _ = fmt.Fprintf(out, "  Local Companion: %s (%s)\n  Discovery file:  %s\n", ep.Address, ep.Transport, companionDiscoveryFile)
 					}
 
-					// Start local WorkerAgent + owner-first TrayController.
 					if !noWorker {
 						wid := workerID
-						if wid == "" {
-							host, _ := os.Hostname()
-							if host == "" {
-								host = "local"
-							}
-							wid = "wrk-" + host
-						}
-
-						workerTok := adminToken
-						if joinPIN != "" {
-							if exchanged, jerr := exchangeWorkerJoin(subCtx, hc, baseURL, "", joinPIN, wid); jerr == nil && exchanged != "" {
-								workerTok = exchanged
-							}
-						}
-
+						workerTok := creds.WorkerToken
 						initPol := tray.DefaultPolicy()
 						if !idleOnly {
 							initPol.Mode = tray.ModeActive
@@ -207,8 +186,7 @@ func newUpCmd() *cobra.Command {
 
 						execImpl, perr := buildWorkerExecutor(wid, blenderBin, scriptsDir, cacheDir, vramReserveMB, mockMode, mockProfile)
 						if perr != nil {
-							_, _ = fmt.Fprintf(errOut, "[up] worker executor error: %v\n", perr)
-							return
+							return fmt.Errorf("worker executor error: %w", perr)
 						}
 
 						ctrl, cerr := tray.NewTrayController(tray.TrayControllerConfig{
@@ -220,8 +198,7 @@ func newUpCmd() *cobra.Command {
 							HTTPClient:    hc,
 						})
 						if cerr != nil {
-							_, _ = fmt.Fprintf(errOut, "[up] tray controller error: %v\n", cerr)
-							return
+							return fmt.Errorf("tray controller error: %w", cerr)
 						}
 
 						if !noTray && trayListen != "" {
@@ -231,9 +208,7 @@ func newUpCmd() *cobra.Command {
 							} else if trayURL, serr := ts.Start(subCtx); serr != nil {
 								_, _ = fmt.Fprintf(errOut, "[up] tray server start error: %v\n", serr)
 							} else {
-								cleanupMu.Lock()
 								traySrv = ts
-								cleanupMu.Unlock()
 								_, _ = fmt.Fprintf(out, "  Worker Tray UI:  %s\n", trayURL)
 							}
 						}
@@ -248,8 +223,7 @@ func newUpCmd() *cobra.Command {
 							HTTPClient:  hc,
 						})
 						if aerr != nil {
-							_, _ = fmt.Fprintf(errOut, "[up] worker agent init error: %v\n", aerr)
-							return
+							return fmt.Errorf("worker agent init error: %w", aerr)
 						}
 						_, _ = fmt.Fprintf(out, "  Local Worker:    %s (mode=%s, mock=%v)\n", wid, ctrl.Policy().Mode, mockMode)
 						subWG.Add(1)
@@ -260,6 +234,7 @@ func newUpCmd() *cobra.Command {
 							}
 						}()
 					}
+					return nil
 				},
 			}
 
@@ -277,8 +252,8 @@ func newUpCmd() *cobra.Command {
 
 	cmd.Flags().StringVar(&workerID, "worker-id", "", "Local worker ID (defaults to wrk-<hostname>)")
 	cmd.Flags().StringVar(&blenderBin, "blender", "", "Path to Blender executable")
-	cmd.Flags().StringVar(&scriptsDir, "blender-scripts-dir", "", "Path to RayFlock blender/ scripts root directory")
-	cmd.Flags().StringVar(&cacheDir, "cache-dir", filepath.Join(os.TempDir(), "rayflock-worker-cache"), "Local worker CAS/sandbox cache directory")
+	cmd.Flags().StringVar(&scriptsDir, "blender-scripts-dir", os.Getenv("RAYFLOCK_BLENDER_SCRIPTS"), "Path to RayFlock blender/ scripts root directory")
+	cmd.Flags().StringVar(&cacheDir, "cache-dir", "", "Local worker CAS/sandbox cache directory")
 	cmd.Flags().BoolVar(&mockMode, "mock", false, "Use MockBlenderExecutor instead of spawning real Blender")
 	cmd.Flags().StringVar(&mockProfile, "mock-profile", "blackwell", "Mock hardware profile: blackwell, macstudio, or laptop")
 	cmd.Flags().BoolVar(&idleOnly, "idle-only", true, "Run local worker in owner-first Idle-Only mode")
@@ -290,7 +265,8 @@ func newUpCmd() *cobra.Command {
 	cmd.Flags().StringVar(&companionListen, "companion-listen", "127.0.0.1:0", "Loopback HTTP listen address for Local Companion")
 	cmd.Flags().StringVar(&companionUDS, "companion-uds", "", "Optional Unix Domain Socket path for Local Companion")
 	cmd.Flags().StringVar(&companionTokenFile, "companion-token-file", "", "Optional 0600 file path for Local Companion IPC token")
-	cmd.Flags().StringVar(&companionDiscoveryFile, "companion-discovery-file", "", "Optional 0600 JSON discovery metadata path for Blender Extension")
+	cmd.Flags().StringVar(&companionDiscoveryFile, "discovery-file", defaultDiscoveryFile(), "Companion discovery JSON for Blender (0600)")
+	cmd.Flags().StringVar(&companionDiscoveryFile, "companion-discovery-file", defaultDiscoveryFile(), "Alias for --discovery-file")
 	cmd.Flags().StringVar(&trayListen, "tray-listen", "127.0.0.1:0", "Loopback listen address for Worker Tray Control UI")
 	cmd.Flags().BoolVar(&noWorker, "no-worker", false, "Disable embedded local Worker")
 	cmd.Flags().BoolVar(&noCompanion, "no-companion", false, "Disable embedded Local Companion")
@@ -300,6 +276,8 @@ func newUpCmd() *cobra.Command {
 
 func newWorkerCmd() *cobra.Command {
 	var conn clientConnOpts
+	var tokenFile string
+	var cyclesOnly bool
 	var joinToken string
 	var pin string
 	var workerID string
@@ -318,36 +296,53 @@ func newWorkerCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "worker",
+		Args:  cobra.NoArgs,
 		Short: "Run a RayFlock Worker node connecting to Manager over WebSocket",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, stop := signalContext(cmd.Context())
 			defer stop()
+			ctx, cancel := context.WithCancelCause(ctx)
+			defer cancel(nil)
+			conn.OnTrustError = cancel
+			if conn.DataDir == "" {
+				return errors.New("specify --data-dir for worker state")
+			}
+			if err := os.MkdirAll(conn.DataDir, 0o700); err != nil {
+				return err
+			}
+			if tokenFile == "" {
+				tokenFile = filepath.Join(conn.DataDir, "worker.token")
+			}
+			if cacheDir == "" {
+				cacheDir = filepath.Join(conn.DataDir, "cache")
+			}
+			if policyFile == "" {
+				policyFile = filepath.Join(conn.DataDir, "tray_policy.json")
+			}
 
+			joining := cmd.Name() == "join"
+			if !joining && conn.Token == "" {
+				if err := restoreEnrollment(tokenFile, &conn, &workerID); err != nil {
+					return err
+				}
+			}
 			baseURL, tlsFP, err := conn.resolveManagerURL(ctx)
 			if err != nil {
 				return err
 			}
-			hc, err := buildHTTPClient(conn.CACertPath, tlsFP, conn.InsecureTLS, 60*time.Second)
+			hc, err := conn.httpClient(baseURL, tlsFP, 60*time.Second)
 			if err != nil {
 				return err
 			}
 
-			if workerID == "" {
-				host, _ := os.Hostname()
-				if host == "" {
-					host = "worker"
-				}
-				workerID = "wrk-" + host
+			workerID = resolveWorkerID(workerID)
+			bearerToken, err := workerCredential(ctx, hc, baseURL, workerID, tokenFile, conn.Token, joinToken, pin, joining)
+			if err != nil {
+				return err
 			}
-
-			bearerToken := conn.resolveToken()
-			if bearerToken == "" && (joinToken != "" || pin != "") {
-				tok, err := exchangeWorkerJoin(ctx, hc, baseURL, joinToken, pin, workerID)
-				if err != nil {
-					return fmt.Errorf("worker join exchange failed: %w", err)
-				}
-				bearerToken = tok
-				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Joined Manager as %s (received worker credential)\n", workerID)
+			if joining {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Enrolled %s. Worker credential saved to %s\n", workerID, tokenFile)
+				return nil
 			}
 
 			initPol := tray.DefaultPolicy()
@@ -430,6 +425,9 @@ func newWorkerCmd() *cobra.Command {
 				return err
 			}
 
+			if cyclesOnly {
+				execImpl = cyclesOnlyExecutor{execImpl}
+			}
 			agent, err := worker.NewWorkerAgent(worker.WorkerAgentConfig{
 				WorkerID:    workerID,
 				ManagerURL:  baseURL,
@@ -447,19 +445,39 @@ func newWorkerCmd() *cobra.Command {
 				workerID, baseURL, ctrl.Policy().Mode, mockMode)
 			err = agent.Run(ctx)
 			if errors.Is(err, context.Canceled) {
+				if cause := context.Cause(ctx); !errors.Is(cause, context.Canceled) {
+					return cause
+				}
 				return nil
 			}
 			return err
 		},
 	}
 
+	join := &cobra.Command{
+		Use:   "join",
+		Short: "Exchange a PIN or join token and save a durable worker credential",
+		Args:  cobra.NoArgs,
+		RunE:  cmd.RunE,
+	}
+	cmd.AddCommand(join)
+	dataDir := os.Getenv("RAYFLOCK_DATA_DIR")
+	if dataDir == "" && configDir() != "" {
+		dataDir = filepath.Join(configDir(), "worker")
+	}
 	addConnFlags(cmd, &conn)
-	cmd.Flags().StringVar(&joinToken, "join-token", "", "Single-use rf_join_ token to exchange for a worker token")
-	cmd.Flags().StringVar(&pin, "pin", "", "6-digit Manager pairing PIN to exchange for a worker token")
-	cmd.Flags().StringVar(&workerID, "worker-id", "", "Explicit worker ID (defaults to wrk-<hostname>)")
+	addManagerFlags(join, &conn)
+	for _, target := range []*cobra.Command{cmd, join} {
+		target.Flags().StringVar(&conn.DataDir, "data-dir", dataDir, "Worker enrollment, TLS pins, policy and cache directory")
+		target.Flags().StringVar(&tokenFile, "token-file", "", "Worker credential (0600, default <data-dir>/worker.token)")
+		target.Flags().StringVar(&joinToken, "join-token", "", "Single-use rf_join_ token (env: RAYFLOCK_JOIN_TOKEN)")
+		target.Flags().StringVar(&pin, "pin", "", "6-digit Manager pairing PIN (env: RAYFLOCK_PIN)")
+		target.Flags().StringVar(&workerID, "worker-id", "", "Worker ID (default wrk-<hostname>)")
+	}
+	cmd.Flags().BoolVar(&cyclesOnly, "cycles-only", false, "Disable EEVEE and Vulkan for headless compute")
 	cmd.Flags().StringVar(&blenderBin, "blender", "", "Path to Blender executable")
-	cmd.Flags().StringVar(&scriptsDir, "blender-scripts-dir", "", "Path to RayFlock blender/ scripts root directory")
-	cmd.Flags().StringVar(&cacheDir, "cache-dir", filepath.Join(os.TempDir(), "rayflock-worker-cache"), "Worker CAS/sandbox cache directory")
+	cmd.Flags().StringVar(&scriptsDir, "blender-scripts-dir", os.Getenv("RAYFLOCK_BLENDER_SCRIPTS"), "Path to RayFlock blender/ scripts root directory")
+	cmd.Flags().StringVar(&cacheDir, "cache-dir", "", "Worker CAS/sandbox cache directory (default <data-dir>/cache)")
 	cmd.Flags().BoolVar(&mockMode, "mock", false, "Run with MockBlenderExecutor (for cluster/CI simulation)")
 	cmd.Flags().StringVar(&mockProfile, "mock-profile", "blackwell", "Mock hardware profile: blackwell, macstudio, or laptop")
 	cmd.Flags().BoolVar(&idleOnly, "idle-only", true, "Yield active tasks in <500ms on mouse/keyboard activity (0-strike)")
@@ -493,30 +511,26 @@ func newCompanionCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			hc, err := buildHTTPClient(conn.CACertPath, tlsFP, conn.InsecureTLS, 60*time.Second)
+			hc, err := conn.httpClient(baseURL, tlsFP, 60*time.Second)
 			if err != nil {
 				return err
 			}
 
-			srv, err := companion.NewCompanionServer(companion.Config{
-				ManagerURL:        baseURL,
-				ManagerToken:      conn.resolveToken(),
-				SocketPath:        udsPath,
-				ListenAddr:        listenAddr,
-				IPCToken:          ipcToken,
-				SecretFilePath:    tokenFile,
-				DiscoveryFilePath: discoveryFile,
-				FrameCacheDir:     frameDir,
-				HTTPClient:        hc,
-			})
-			if err != nil {
-				return err
-			}
-			ep, err := srv.Start(ctx)
+			srv, err := startCompanion(ctx, companion.Config{
+				ManagerURL:     baseURL,
+				ManagerToken:   conn.resolveToken(),
+				SocketPath:     udsPath,
+				ListenAddr:     listenAddr,
+				IPCToken:       ipcToken,
+				SecretFilePath: tokenFile,
+				FrameCacheDir:  frameDir,
+				HTTPClient:     hc,
+			}, discoveryFile)
 			if err != nil {
 				return err
 			}
 			defer func() { _ = srv.Close() }()
+			ep := srv.Endpoint()
 
 			if asJSON {
 				if err := writeJSONOut(cmd.OutOrStdout(), ep); err != nil {
@@ -526,7 +540,7 @@ func newCompanionCmd() *cobra.Command {
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "RayFlock Local Companion listening:\n")
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Transport:  %s\n", ep.Transport)
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Address:    %s\n", ep.Address)
-				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  IPC Token:  %s\n", ep.Token)
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Discovery:  %s\n", discoveryFile)
 				if ep.SecretFilePath != "" {
 					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Token File: %s\n", ep.SecretFilePath)
 				}
@@ -541,7 +555,7 @@ func newCompanionCmd() *cobra.Command {
 	cmd.Flags().StringVar(&udsPath, "uds", "", "Bind local Unix Domain Socket path (mode 0600)")
 	cmd.Flags().StringVar(&listenAddr, "listen", "127.0.0.1:0", "Bind loopback TCP address when --uds is empty")
 	cmd.Flags().StringVar(&tokenFile, "token-file", "", "Write per-run IPC bearer token to file (mode 0600)")
-	cmd.Flags().StringVar(&discoveryFile, "discovery-file", "", "Write Companion connection discovery JSON (mode 0600)")
+	cmd.Flags().StringVar(&discoveryFile, "discovery-file", defaultDiscoveryFile(), "Write Companion connection discovery JSON (mode 0600)")
 	cmd.Flags().StringVar(&frameDir, "frame-dir", "", "Directory for atomic live-viewport frame cache files")
 	cmd.Flags().StringVar(&ipcToken, "ipc-token", "", "Explicit IPC bearer secret (auto-generated if empty)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output startup endpoint metadata as JSON")
@@ -571,7 +585,7 @@ func newTrayCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				hc, err = buildHTTPClient(conn.CACertPath, tlsFP, conn.InsecureTLS, 15*time.Second)
+				hc, err = conn.httpClient(baseURL, tlsFP, 15*time.Second)
 				if err != nil {
 					return err
 				}
@@ -712,9 +726,190 @@ func printManagerReadyBanner(out interface{ Write([]byte) (int, error) }, baseUR
 }
 
 func defaultRayFlockDataDir() string {
+	if dir := os.Getenv("RAYFLOCK_DATA_DIR"); dir != "" {
+		return dir
+	}
 	dir, err := os.UserConfigDir()
 	if err != nil || strings.TrimSpace(dir) == "" {
 		return filepath.Join(os.TempDir(), "rayflock-data")
 	}
 	return filepath.Join(dir, "rayflock", "manager")
+}
+
+func resolveWorkerID(id string) string {
+	if id = strings.TrimSpace(id); id != "" {
+		return id
+	}
+	host, _ := os.Hostname()
+	if host == "" {
+		host = "worker"
+	}
+	return "wrk-" + host
+}
+
+// Store the non-secret enrollment metadata separately to keep --token-file
+// compatible with a plain rf_wrk_ token supplied by a provisioning tool.
+type workerEnrollment struct {
+	ManagerURL string `json:"manager_url"`
+	WorkerID   string `json:"worker_id"`
+}
+
+func restoreEnrollment(path string, conn *clientConnOpts, workerID *string) error {
+	if _, err := os.Lstat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	data, err := readPrivateFile(path + ".json")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var saved workerEnrollment
+	if err := json.Unmarshal(data, &saved); err != nil {
+		return fmt.Errorf("read worker enrollment: %w", err)
+	}
+	if saved.ManagerURL == "" || saved.WorkerID == "" {
+		return errors.New("incomplete worker enrollment")
+	}
+	// Never rediscover an unrelated Manager and send it a saved bearer token.
+	requested := strings.TrimSpace(conn.ManagerURL)
+	if requested == "" {
+		requested = strings.TrimSpace(os.Getenv("RAYFLOCK_MANAGER"))
+	}
+	if (requested != "" && normalizeManagerURL(requested, conn.InsecureHTTP) != saved.ManagerURL) ||
+		(*workerID != "" && *workerID != saved.WorkerID) {
+		return errors.New("use worker join to enroll with a different Manager or worker ID")
+	}
+	conn.ManagerURL, *workerID = saved.ManagerURL, saved.WorkerID
+	return nil
+}
+
+// A normal restart prefers the saved credential, even when the launch
+// environment still contains a spent PIN. "worker join" explicitly re-enrolls.
+func workerCredential(ctx context.Context, hc *http.Client, baseURL, workerID, path, token, joinToken, pin string, joining bool) (string, error) {
+	if pin != "" && joinToken != "" {
+		return "", errors.New("specify only one of --pin and --join-token")
+	}
+	if !joining && token == "" {
+		data, err := readPrivateFile(path)
+		switch {
+		case err == nil:
+			// Service launch arguments can still contain the initial PIN.
+			pin, joinToken = "", ""
+			token = strings.TrimSpace(string(data))
+			if token == "" {
+				return "", fmt.Errorf("empty worker credential in %s", path)
+			}
+		case !errors.Is(err, os.ErrNotExist):
+			return "", err
+		case pin == "" && joinToken == "":
+			token = strings.TrimSpace(os.Getenv("RAYFLOCK_TOKEN"))
+		}
+	}
+	if pin == "" && joinToken == "" && token == "" {
+		pin = strings.TrimSpace(os.Getenv("RAYFLOCK_PIN"))
+		joinToken = strings.TrimSpace(os.Getenv("RAYFLOCK_JOIN_TOKEN"))
+	}
+	if pin != "" && joinToken != "" {
+		return "", errors.New("specify only one of --pin and --join-token")
+	}
+	if token != "" && (joining || pin != "" || joinToken != "") {
+		return "", errors.New("use worker join with --pin or --join-token to replace an enrolled credential")
+	}
+	enrolling := token == ""
+	if enrolling {
+		if pin == "" && joinToken == "" {
+			return "", errors.New("missing worker credential: enroll with worker join --pin or --join-token")
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return "", err
+		}
+		// Reject invalid destinations before consuming a single-use enrollment.
+		for _, dest := range []string{path, path + ".json"} {
+			if info, err := os.Lstat(dest); err == nil {
+				if !info.Mode().IsRegular() {
+					return "", fmt.Errorf("%s must be a regular file", dest)
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return "", err
+			}
+		}
+		var err error
+		token, err = exchangeWorkerJoin(ctx, hc, baseURL, joinToken, pin, workerID)
+		if err != nil {
+			return "", fmt.Errorf("worker join exchange failed: %w", err)
+		}
+	}
+	if !strings.HasPrefix(token, protocol.TokenPrefixWorker) || len(token) == len(protocol.TokenPrefixWorker) || strings.ContainsAny(token, " \r\n\t") {
+		return "", errors.New("invalid worker credential: expected rf_wrk_ token")
+	}
+	if enrolling {
+		if err := writePrivateFile(path, []byte(token+"\n")); err != nil {
+			return "", fmt.Errorf("save worker credential: %w", err)
+		}
+		if err := writePrivateJSON(path+".json", workerEnrollment{ManagerURL: baseURL, WorkerID: workerID}); err != nil {
+			return "", fmt.Errorf("save worker enrollment: %w", err)
+		}
+	}
+	return token, nil
+}
+
+type cyclesOnlyExecutor struct{ contracts.BlenderExecutor }
+
+func (e cyclesOnlyExecutor) Probe(ctx context.Context) (protocol.NodeCapabilities, error) {
+	caps, err := e.BlenderExecutor.Probe(ctx)
+	caps.Verified.EEVEEVerified = false
+	caps.Verified.SupportsVulkan = false
+	return caps, err
+}
+
+func (e cyclesOnlyExecutor) RunTask(ctx context.Context, spec protocol.TaskExecSpec, progress func(protocol.TaskProgress)) (protocol.TaskExecResult, error) {
+	if spec.Job.Engine != protocol.EngineCycles {
+		return protocol.TaskExecResult{}, errors.New("non-Cycles task refused by --cycles-only")
+	}
+	return e.BlenderExecutor.RunTask(ctx, spec, progress)
+}
+
+func (e cyclesOnlyExecutor) RunFinalize(ctx context.Context, spec protocol.FinalizeExecSpec) (protocol.FinalizeResult, error) {
+	if spec.Job.Engine != protocol.EngineCycles {
+		return protocol.FinalizeResult{}, errors.New("non-Cycles finalization refused by --cycles-only")
+	}
+	return e.BlenderExecutor.RunFinalize(ctx, spec)
+}
+
+func (e cyclesOnlyExecutor) StartWarmSession(ctx context.Context, spec protocol.WarmSessionStartSpec) (contracts.WarmSessionHandle, error) {
+	if spec.Session.Engine != protocol.EngineCycles {
+		return nil, errors.New("non-Cycles session refused by --cycles-only")
+	}
+	return e.BlenderExecutor.StartWarmSession(ctx, spec)
+}
+
+func writeDiscoveryFile(path, managerURL string, ep companion.EndpointInfo) error {
+	return writePrivateJSON(path, struct {
+		Transport  string `json:"transport"`
+		Address    string `json:"address"`
+		SocketPath string `json:"socket_path,omitempty"`
+		Token      string `json:"token"`
+		ManagerURL string `json:"manager_url"`
+	}{ep.Transport, ep.Address, ep.SocketPath, ep.Token, managerURL})
+}
+
+func startCompanion(ctx context.Context, cfg companion.Config, discoveryFile string) (*companion.CompanionServer, error) {
+	srv, err := companion.NewCompanionServer(cfg)
+	if err != nil {
+		return nil, err
+	}
+	ep, err := srv.Start(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := writeDiscoveryFile(discoveryFile, cfg.ManagerURL, ep); err != nil {
+		_ = srv.Close()
+		return nil, fmt.Errorf("write Companion discovery file: %w", err)
+	}
+	return srv, nil
 }

@@ -16,32 +16,23 @@ permissions:
   contents: write
 
 jobs:
-  build-release:
-    name: Build 5-Platform Static Binaries & Blender Extension
+  verify-qa:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Verify SPDX and Blender import boundary
+        run: make license-check
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Determine release version
-        id: meta
-        run: |
-          VER="${{ inputs.version || github.ref_name }}"
-          echo "version=${VER}" >> "$GITHUB_OUTPUT"
-          echo "commit=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
-          echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-
-      - name: Verify license boundary
-        run: make license-check
-
       - name: Build offline RayFlock Monitor SPA
         working-directory: web
         run: |
@@ -50,10 +41,47 @@ jobs:
           npm test
           npm run build
 
+      - name: Race tests
+        run: go test -race -count=1 ./...
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-web-dist
+          path: web/dist
+          if-no-files-found: error
+
+  build-release:
+    needs: [verify-qa]
+    name: Build 5-Platform Static Binaries, Blender Extension and GPL Runtime
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Determine release version
+        id: meta
+        env:
+          VER: ${{ inputs.version || github.ref_name }}
+        run: |
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Download verified Monitor SPA
+        uses: actions/download-artifact@v4
+        with:
+          name: release-web-dist
+          path: web/dist
+      - run: make check-web
+
       - name: Cross-compile 5-platform static binaries (CGO_ENABLED=0)
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
           mkdir -p dist
-          LDFLAGS="-s -w -X github.com/BaiTian6641/RayFlock/cmd/rayflock/version.Version=${{ steps.meta.outputs.version }} -X github.com/BaiTian6641/RayFlock/cmd/rayflock/version.Commit=${{ steps.meta.outputs.commit }} -X github.com/BaiTian6641/RayFlock/cmd/rayflock/version.BuildDate=${{ steps.meta.outputs.date }}"
+          LDFLAGS="-s -w -X github.com/BaiTian6641/RayFlock/cmd/rayflock/version.Version=${VERSION} -X github.com/BaiTian6641/RayFlock/cmd/rayflock/version.Commit=${{ steps.meta.outputs.commit }} -X github.com/BaiTian6641/RayFlock/cmd/rayflock/version.BuildDate=${{ steps.meta.outputs.date }}"
           for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64; do
             GOOS="${target%/*}"
             GOARCH="${target#*/}"
@@ -81,9 +109,12 @@ jobs:
           print("Built", out)
           PY
 
+      - name: Package GPL-3.0-or-later Blender runtime
+        run: make runtime
+
       - name: Generate SHA256SUMS
         working-directory: dist
-        run: sha256sum rayflock_* rayflock_blender_extension.zip > SHA256SUMS
+        run: sha256sum rayflock_darwin_* rayflock_linux_* rayflock_windows_* rayflock_blender_extension.zip rayflock_blender_runtime.tar.gz rayflock_blender_runtime.zip > SHA256SUMS
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4

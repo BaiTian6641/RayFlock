@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import React, { useMemo, useState } from 'react';
-import { api } from '../lib/api';
+import { errorMessage, api } from '../lib/api';
 import type {
   AuditEvent,
   AuthTokenRecord,
@@ -53,6 +53,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
   eventsWsConnected,
   onRefreshTokens,
 }) => {
+  const [actionError, setActionError] = useState<string | null>(null);
   const [role, setRole] = useState<'admin' | 'client' | 'join'>('join');
   const [subjectId, setSubjectId] = useState('wrk-blackwell-new');
   const [ttlSeconds, setTtlSeconds] = useState<number>(3600);
@@ -86,6 +87,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const handleMintToken = async (e: React.FormEvent) => {
     e.preventDefault();
     setMinting(true);
+    setActionError(null);
     try {
       const res = await api.createToken({
         role,
@@ -95,6 +97,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
       });
       setMinted(res.data);
       await onRefreshTokens();
+    } catch (err) {
+      setActionError(errorMessage(err));
     } finally {
       setMinting(false);
     }
@@ -113,6 +117,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const handleDownloadDoctor = async () => {
     setDoctorBusy(true);
     setDoctorNotice(null);
+    setActionError(null);
     try {
       const res = await api.downloadDiagnosticsBundle();
       setDoctorNotice(
@@ -120,6 +125,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
           ? `Exported demo diagnostics snapshot (${res.filename})`
           : `Downloaded redacted bundle (${res.filename})`,
       );
+    } catch (err) {
+      setActionError(errorMessage(err));
     } finally {
       setDoctorBusy(false);
     }
@@ -127,6 +134,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
   return (
     <>
+      {actionError && <div role="alert" className="api-error">{actionError}</div>}
       <div className="admin-grid">
         {/* Left: Token Minting, Pairing Code & Active Tokens */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -308,8 +316,13 @@ export const AdminView: React.FC<AdminViewProps> = ({
                             className="btn btn-danger btn-sm"
                             disabled={isRevoked}
                             onClick={async () => {
-                              await api.revokeToken(tok.token_id);
-                              await onRefreshTokens();
+                              setActionError(null);
+                              try {
+                                await api.revokeToken(tok.token_id);
+                                await onRefreshTokens();
+                              } catch (err) {
+                                setActionError(errorMessage(err));
+                              }
                             }}
                           >
                             Revoke

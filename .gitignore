@@ -13,6 +13,12 @@ coverage.out
 .rayflock/
 work/
 sandboxes/
+internal_creds.json
+companion.json
+worker.token
+worker.token.json
+known_managers.json
+known_managers.json.lock
 
 # Python
 __pycache__/

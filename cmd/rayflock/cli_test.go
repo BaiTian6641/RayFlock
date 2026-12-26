@@ -28,6 +28,19 @@ import (
 	"github.com/BaiTian6641/RayFlock/internal/protocol"
 )
 
+// Use Go's in-memory HTTP network to exercise the real CLI transport and
+// WebSocket upgrades without requiring local ports. These tests run serially.
+func newCLITestServer(t *testing.T, handler http.Handler) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewTestServer(t, handler)
+	previous := http.DefaultTransport
+	tr := previous.(*http.Transport).Clone()
+	tr.DialContext = srv.Client().Transport.(*http.Transport).DialContext
+	http.DefaultTransport = tr
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	return srv
+}
+
 func execCLI(t *testing.T, args ...string) (string, string, error) {
 	t.Helper()
 	cmd := newRootCmd()
@@ -161,7 +174,7 @@ func TestDoctorCommandJSONAndBlackwellGates(t *testing.T) {
 
 	// 5. Optional Manager diagnostics bundle download (.tar.gz).
 	fakeBundle := []byte("\x1f\x8b\x08\x00fake-redacted-tar-gz-bundle")
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newCLITestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/health":
 			w.WriteHeader(http.StatusOK)
@@ -244,19 +257,19 @@ func TestTokenSignAutoexecAndManagerEndpoints(t *testing.T) {
 
 	// 3. Test Manager token create / list / pin / revoke against mock server.
 	var revokedID string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newCLITestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tokens":
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
-			if body["pairing_pin"] == true {
+			if body["with_pin"] == true {
 				w.WriteHeader(http.StatusCreated)
 				_, _ = w.Write([]byte(`{"pin":"482910","token":"rf_join_mockpin","token_id":"tok_pin1"}`))
 				return
 			}
 			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(`{"token":"rf_cli_mock123456","token_id":"tok_cli1","role":"client"}`))
+			_, _ = w.Write([]byte(`{"token":"rf_cli_mock123456","record":{"token_id":"tok_cli1","role":"client"}}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tokens":
 			_, _ = w.Write([]byte(`[{"token_id":"tok_cli1","token_prefix":"rf_cli_mock1234","role":"client","subject_id":"ci"}]`))
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/tokens/"):
@@ -269,7 +282,7 @@ func TestTokenSignAutoexecAndManagerEndpoints(t *testing.T) {
 	defer srv.Close()
 
 	createOut, _, err := execCLI(t, "token", "create", "--manager", srv.URL, "--token", "rf_adm_test", "--role", "client", "--subject", "ci")
-	if err != nil || !strings.Contains(createOut, "rf_cli_mock123456") {
+	if err != nil || !strings.Contains(createOut, "rf_cli_mock123456") || !strings.Contains(createOut, "tok_cli1") || !strings.Contains(createOut, "client") {
 		t.Fatalf("token create failed: err=%v out=%q", err, createOut)
 	}
 	listOut, _, err := execCLI(t, "token", "list", "--manager", srv.URL, "--token", "rf_adm_test")
@@ -307,7 +320,7 @@ func TestRenderCommandEndToEndSingleAndChunked(t *testing.T) {
 	var pollCount atomic.Int32
 	var submittedReq protocol.CreateJobRequest
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newCLITestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cas/missing":
 			var req struct {
@@ -534,7 +547,7 @@ func TestLiveCommandWSAndRFVFMonotonicGuard(t *testing.T) {
 	var receivedDiff protocol.SessionDiff
 	var closedSession atomic.Bool
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newCLITestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/sessions":
 			w.Header().Set("Content-Type", "application/json")
@@ -638,7 +651,7 @@ func TestManagerHookAndUpBanner(t *testing.T) {
 	RunManagerFunc = func(_ context.Context, cfg ManagerRunConfig) error {
 		captured = cfg
 		if cfg.OnReady != nil {
-			cfg.OnReady("https://127.0.0.1:8443", "sha256:deadbeef", "rf_adm_demo", "654321")
+			return cfg.OnReady("https://127.0.0.1:8443", "sha256:deadbeef", "rf_adm_demo", "654321", internalCredentials{})
 		}
 		return nil
 	}

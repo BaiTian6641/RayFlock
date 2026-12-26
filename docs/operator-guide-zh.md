@@ -11,68 +11,64 @@ RayFlock 将工作室内所有闲置与专用 GPU —— 包括 **NVIDIA Blackwe
 
 RayFlock 采用零 CGO 纯 Go 单二进制交付（`rayflock`），内置 **Manager 控制面**、**Worker 执行监督**、**Local Companion 本地伴生代理**、**Worker Tray 托盘**、**CLI** 与嵌入式 **RayFlock Monitor Web 控制台**。
 
-### 1.1 一条命令拉起本地集群
-在主控主机或主力工作站执行：
+### 1.1 启动工作站
+
+在每台 Worker 上安装 CLI 和 Blender，并解压同一版本的 `rayflock_blender_runtime.tar.gz` 或 `rayflock_blender_runtime.zip`。GPL 运行时、Apache 许可的 CLI 和 Blender 扩展分别打包。源码目录中已有 `blender/`，可通过 `make runtime` 打包。
 
 ```bash
-rayflock up
+tar -xzf rayflock_blender_runtime.tar.gz
+rayflock up --data-dir "$HOME/.local/share/rayflock" --blender-scripts-dir "$PWD/blender"
 ```
 
-启动后将自动就绪：
-1. **Manager 控制面**：监听 `https://<局域网IP>:8443`，内置双连接池 SQLite WAL 数据库与只读内容寻址资产池（CAS）。
-2. **嵌入式 Web 控制台**：浏览器打开 `https://localhost:8443` 查看节点在线状态、GPU 显存/功耗遥测、渲染队列与渐进预览。
-3. **本机 Worker**：启动后先执行无头微场景自检，通过硬件校验后自动从 `detected` 晋级为 `ready`。
-4. **局域网 mDNS 发现**：广播 `_rayflock._tcp.local.` 服务，并在终端打印一次性 **6 位配对 PIN 码**。
+打开 `https://127.0.0.1:8443`，在 **Connection & Token** 中输入首次启动时打印的管理员令牌，妥善保管该令牌。**Demo Mode** 默认关闭。手动开启后，所有作业均为本地模拟，退出演示或刷新页面后恢复真实连接。
 
-### 1.2 安装 Blender 4.2 – 5.3.1+ 插件
-1. 下载或构建插件包 `rayflock_blender_extension.zip`（源码构建：`make extension`）。
-2. 在 Blender 中打开 **编辑 → 偏好设置 → 获取扩展（Get Extensions）→ 从磁盘安装…**，选择 `rayflock_blender_extension.zip`。
-3. 启用 **RayFlock**。插件仅依赖纯 Python `py3-none-any.whl`，同一份安装包无缝横跨 Blender 4.2–5.0（Python 3.11）与 5.1–5.3+（Python 3.13）。
-4. 启动本地伴生代理（`rayflock companion`）或在侧边栏开启自动拉起。Blender 原生 Cycles / EEVEE 参数面板保持不变，所有网络通信与大文件哈希上传均交由外部 Go Companion 进程通过本地 IPC 完成，彻底杜绝 Blender 进程内线程安全风险。
+`up` 同时启动 Manager、SQLite WAL、CAS、本机 Worker、托盘控制界面和 Companion，并通过 mDNS 广播 `_rayflock._tcp.local.`。单独部署 Manager 时运行 `rayflock manager --listen 0.0.0.0:8443 --data-dir /var/lib/rayflock/manager`，CAS 保存在该目录下。
+
+### 1.2 连接 Blender 扩展
+
+在 Blender 的 **编辑 → 偏好设置 → 获取扩展 → 从磁盘安装** 中选择 `rayflock_blender_extension.zip` 并启用 RayFlock。将 **Companion URL** 留空，在 **Token or Discovery File** 中选择自动生成的 `companion.json`。该文件含本地 IPC 令牌，请勿共享。
+
+`up` 和 `companion` 默认将此文件写入 Linux 或 macOS 下的 `$XDG_CONFIG_HOME/rayflock/` 或 `~/.config/rayflock/`，Windows 下使用 `%APPDATA%\rayflock\`。可用 `--discovery-file PATH` 修改路径。连接远端 Manager 时，在环境变量 `RAYFLOCK_TOKEN` 中设置客户端令牌，运行 `rayflock companion --manager https://192.168.8.10:8443`。每个发现文件仅供一个 Companion 进程写入。
 
 ---
 
 ## 2. 节点配对与令牌管理
 
-Manager 永不明文落盘任何访问密钥；全部令牌均为 256 位高熵不透明密钥，数据库仅存 SHA-256 摘要与短索引前缀（`rf_adm_`、`rf_wrk_`、`rf_cli_`、`rf_join_`）。
+Manager 数据库保存令牌摘要。`up` 将独立的内置 Worker 和 Companion 客户端凭证保存在 `<data-dir>/internal_creds.json`（0600）中，重启时自动复用。启动时打印的 6 位 PIN 仅供一台外部 Worker 配对，有效期为 30 分钟。
 
-### 方式一：6 位配对 PIN 码（局域网最快捷）
-1. 在 Manager 节点终端（或 Web 控制台 **节点 → 添加 Worker**）生成短期 6 位 PIN 码（默认 10 分钟有效，一次性消费）：
-   ```bash
-   rayflock token create --pin
-   # 输出示例：Pairing PIN: 482910 (expires in 10m)
-   ```
-2. 在待接入工作站执行：
-   ```bash
-   rayflock worker join --manager https://192.168.8.10:8443 --pin 482910
-   ```
-   > 若与 Manager 处于同一局域网网段，可省略 `--manager`，由 mDNS 自动发现 `_rayflock._tcp.local.`。
+在管理员终端中将 `RAYFLOCK_TOKEN` 设置为管理员令牌。可使用启动时的 PIN，也可运行以下命令按需签发新 PIN 或一次性令牌、列出或吊销令牌。
 
-### 方式二：一次性 Join Token（`rf_join_...`，适合自动化脚本 / Docker / Tailscale）
-1. 在 Manager 签发一次性接入令牌：
-   ```bash
-   rayflock token create --role join --subject rtx4000-bw-01 --ttl 30m
-   # 明文 rf_join_... 仅展示一次
-   ```
-2. 在 Worker 节点兑换持久凭证（原子核销 `rf_join_`，签发绑定该节点 Ed25519 公钥的 `rf_wrk_` 令牌）：
-   ```bash
-   rayflock worker join --manager https://192.168.8.10:8443 --join-token rf_join_<secret>
-   ```
-
-### 常用令牌运维命令
 ```bash
-rayflock token list                  # 查看活跃令牌 ID、前缀、角色与权限（绝不输出明文）
-rayflock token revoke <token_id>     # 立即吊销离职或下线节点凭证
+export RAYFLOCK_MANAGER=https://192.168.8.10:8443
+rayflock token pin --ttl 10m
+rayflock token create --role join --subject rtx4000-bw-01 --ttl 30m
+rayflock token list
+rayflock token revoke "$TOKEN_ID"
 ```
+
+在 Worker 上将示例中的 `482910` 换成实际 PIN，或用 `--join-token "$RAYFLOCK_JOIN_TOKEN"` 替换 `--pin 482910`。可用 `--tls-fp` 指定从 Manager 终端核实的指纹。后续启动时沿用相同的数据目录、令牌文件和节点 ID。
+
+```bash
+export RAYFLOCK_MANAGER=https://192.168.8.10:8443
+export RAYFLOCK_DATA_DIR="$HOME/.local/share/rayflock/worker"
+export RAYFLOCK_BLENDER_SCRIPTS="$PWD/blender"
+rayflock worker join --manager "$RAYFLOCK_MANAGER" --pin 482910 \
+  --data-dir "$RAYFLOCK_DATA_DIR" --token-file "$RAYFLOCK_DATA_DIR/worker.token"
+rayflock worker --manager "$RAYFLOCK_MANAGER" --data-dir "$RAYFLOCK_DATA_DIR" \
+  --token-file "$RAYFLOCK_DATA_DIR/worker.token" --blender-scripts-dir "$RAYFLOCK_BLENDER_SCRIPTS"
+```
+
+`worker join` 将 `rf_wrk_` 凭证写入权限为 0600 的文件后退出。`worker` 首次启动时也可通过 `RAYFLOCK_PIN` 或 `RAYFLOCK_JOIN_TOKEN` 配对，成功后清除一次性密钥。令牌和缓存默认路径为 `<data-dir>/worker.token` 和 `<data-dir>/cache`。同目录的 `worker.token.json` 记录 Manager 地址和节点 ID，重启时自动复用。切换地址或节点 ID 时需重新执行 `worker join`。已有 Worker 令牌时可使用 `--token` 或 `RAYFLOCK_TOKEN`。省略 `--manager` 并清除 `RAYFLOCK_MANAGER` 后可通过 mDNS 发现 Manager。
+
+客户端配置 Manager 地址和客户端令牌后，可执行 `rayflock render --manifest /path/to/stage/manifest.json` 提交场景。请保留清单同级的 `blobs/` 目录或清单虚拟路径对应的文件。CLI 会在上传前逐项校验文件。
 
 ---
 
 ## 3. 网络配置、TLS TOFU 与 Tailscale 跨网段部署
 
-### 3.1 默认 HTTPS 与 TLS TOFU（首次信任指纹固定）
-- Manager 默认启用 HTTPS / WSS（端口 `8443`）；未指定证书时自动生成自签名 TLS 证书。
-- Worker 与客户端在首次配对时自动校验并本地固定 Manager 的 SHA-256 证书指纹（TOFU）。后续若检测到证书指纹异常变更，连接立即中止以防中间人劫持。
-- 拥有企业内网 CA 或 Tailscale HTTPS 证书的团队，可通过 `--tls-cert` 与 `--tls-key`（或 `/etc/rayflock/manager.env` 中的 `RAYFLOCK_TLS_CERT` / `RAYFLOCK_TLS_KEY`）挂载正式证书。
+### 3.1 首次信任与证书指纹
+
+Manager 默认启用 HTTPS/WSS，自动生成自签名证书。也可通过 `--tls-cert` 和 `--tls-key` 指定证书和私钥，客户端可通过 `--ca-cert` 指定内部 CA。首次连接时请通过可信渠道核对指纹。CLI 会校验指定或自动发现的指纹，并按主机和端口将叶证书的 SHA-256 保存到 `known_managers.json`（0600）。Worker 使用自己的数据目录，其他 CLI 客户端使用 RayFlock 配置目录。遇到 `TOFU fingerprint mismatch` 时，请先与管理员核实。确认是授权换证后，仅将相应条目更新为已核实的新摘要。
 
 ### 3.2 Tailscale 跨网段与远程算力接入
 mDNS 仅限单一二层局域网广播域。若需接入远程渲染机房或居家高性能工作站，推荐直接走 **Tailscale**：
@@ -127,13 +123,13 @@ mDNS 仅限单一二层局域网广播域。若需接入远程渲染机房或居
 # 模式二：生产级 systemd 守护服务（推荐专用 Linux 算力节点）
 sudo ./deploy/linux/blackwell-linux-1min-quickstart.sh \
     --manager https://192.168.8.10:8443 \
-    --join-token rf_join_<secret> \
+    --join-token "$RAYFLOCK_JOIN_TOKEN" \
     --mode systemd
 
 # 模式三：NVIDIA Docker 容器（内置认证 Blender 5.3.1，零 Xvfb）
 ./deploy/linux/blackwell-linux-1min-quickstart.sh \
     --manager https://192.168.8.10:8443 \
-    --join-token rf_join_<secret> \
+    --join-token "$RAYFLOCK_JOIN_TOKEN" \
     --mode docker
 ```
 
@@ -147,6 +143,14 @@ sudo ./deploy/linux/blackwell-linux-1min-quickstart.sh \
 - **推荐默认（`deploy/windows/install-tray-worker.ps1`）**：以当前桌面登录会话（Session 1+）计划任务自启，**Cycles OptiX 与 EEVEE Vulkan 全功能可用**，支持 `GetLastInputInfo()` 动鼠标瞬退。若无人值守 Windows 渲染机仍需跑 EEVEE Vulkan，可配合 Sysinternals **Autologon** 自动登录至锁屏桌面会话。
 - **可选 Cycles 专用服务（`deploy/windows/install-service-cycles-only.ps1`）**：注册为标准 Windows Session 0 服务，无需登录桌面即可开机运行。由于 Windows Session 0 隔离 WDDM 图形会话，RayFlock 会**自动屏蔽 EEVEE/Vulkan**（`eevee_verified=false`），仅承接 Cycles 作业，绝不静默降级软渲染。
 - **可选 WDDM 超时调优（`deploy/windows/configure-tdr-delay.ps1`）**：将 `TdrDelay` 调至 `30s`、`TdrDdiDelay` 调至 `35s`，支持 `-ShowStatus` 查看现状及 `-Revert` 一键回滚默认（需重启生效）。
+
+**配对与运行时目录**
+
+Windows 托盘安装程序启动 `rayflock worker --tray-listen 127.0.0.1:18443`。使用 `-BlenderScriptsDir` 指定已解压的运行时目录。部署 Session 0 服务时，先将 NSSM 安装到受保护的目录，将运行时解压到 `C:\Program Files\RayFlock`，再以管理员权限执行以下命令。NSSM 将启动 `worker --cycles-only --idle-only=false`。
+
+```powershell
+.\deploy\windows\install-service-cycles-only.ps1 -NssmPath 'C:\Program Files\NSSM\nssm.exe' -ManagerUrl https://192.168.8.10:8443 -Pin 482910 -AcceptCyclesOnlyLimitation
+```
 
 ### 5.2 macOS Apple Silicon（Mac Studio / MacBook Pro）
 通过 **`Aqua` `LaunchAgent`** 部署（严禁使用 `sudo` 安装到 Root LaunchDaemon）：
@@ -165,9 +169,13 @@ macOS 专属底层优化：
 - **统一内存（UMA）防 Swap 熔断**：默认按总内存 **70%** 扣除 `--vram-reserve-mb` 计算准入上限，并实时监控 `kern.memorystatus_vm_pressure_level` 内存压力，防止 Mac 陷入 Swap 死亡螺旋；同卷 APFS 利用纯 Go `unix.Clonefile` 实现 `<5 ms` 零写入放大沙盒。
 - 卸载：`./deploy/macos/uninstall-launchagent.sh`（按需追加 `--purge-cache` / `--purge-config`）。
 
+macOS 安装程序支持 `--blender-scripts-dir`。
+
 ### 5.3 Linux（`systemd` 与 NVIDIA Docker）
 - **`systemd` 单元**：见 [`deploy/linux/rayflock-manager.service`](../deploy/linux/rayflock-manager.service) 与 [`deploy/linux/rayflock-worker.service`](../deploy/linux/rayflock-worker.service)。Worker 以非特权账号 `rayflock`（附加 `video,render` 组）运行，剥离 `DISPLAY`/`WAYLAND_DISPLAY`，通过 `DeviceAllow` 精确放行 `/dev/nvidia*`、`/dev/dri/renderD*`、`/dev/kfd`，依赖 `nvidia-persistenced.service`，并保留 `MemoryDenyWriteExecute=no` 以兼容 OptiX/CUDA JIT。
 - **Docker NVIDIA**：见 [`deploy/linux/Dockerfile.worker-nvidia`](../deploy/linux/Dockerfile.worker-nvidia) 与 [`deploy/linux/docker-compose.yml`](../deploy/linux/docker-compose.yml)。强制配置 `NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics`，挂载宿主机 `OPTIX_CACHE_PATH` 持久化卷与 `shm_size: "2gb"`，全程 **零 `Xvfb`**、非 root 用户运行。
+
+Linux systemd 单元使用 `/opt/rayflock/blender`，从 `/etc/rayflock/worker.env` 读取 `RAYFLOCK_MANAGER`。请在启动服务前用服务账号按单元中指定的路径配对。Docker 宿主机上的 Worker 数据目录和 OptiX 缓存目录需允许 UID 10001 写入。将 `RAYFLOCK_MANAGER` 设置为容器可访问的地址，仅在首次启动时设置 `RAYFLOCK_PIN` 或 `RAYFLOCK_JOIN_TOKEN`。重建容器时保留数据卷。
 
 ---
 
@@ -208,12 +216,14 @@ macOS 专属底层优化：
 ## 8. 诊断工具（`rayflock doctor`）与常见故障排查
 
 ### 8.1 一键生成脱敏诊断包
+下载诊断包前请设置 `RAYFLOCK_MANAGER`，并在 `RAYFLOCK_TOKEN` 中提供具备 `diagnostics:read` 权限的令牌。
+
 ```bash
 # 运行本机与集群健康自检
 rayflock doctor
 
 # 导出可安全附带至 Issue 或工单的脱敏诊断压缩包
-rayflock doctor --bundle rayflock-diag.tar.gz
+rayflock doctor --manager "$RAYFLOCK_MANAGER" --bundle-out rayflock-diag.tar.gz
 ```
 诊断包自动剥离所有 `rf_*` 令牌、TLS / Ed25519 私钥、配对 PIN、原始 `.blend`/贴图资产以及本机路径中的用户名（脱敏细则见 [架构与安全白皮书](architecture-security.md#6-rayflock-doctor-redaction-guarantees)）。
 

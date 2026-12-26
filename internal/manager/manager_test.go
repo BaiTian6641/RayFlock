@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -26,6 +27,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/BaiTian6641/RayFlock/internal/companion"
+	"github.com/BaiTian6641/RayFlock/internal/contracts"
 	"github.com/BaiTian6641/RayFlock/internal/discovery"
 	"github.com/BaiTian6641/RayFlock/internal/manager"
 	"github.com/BaiTian6641/RayFlock/internal/protocol"
@@ -315,11 +317,12 @@ func TestManagerTLSPersistenceAcrossRestart(t *testing.T) {
 }
 
 func TestManagerAuthLifecycleAndRBAC(t *testing.T) {
-	srv, adminTok, client, _ := startTestManager(t)
+	_, adminTok, ts := newHandlerManager(t, manager.Config{})
+	client := ts.Client()
 
 	// 1. Unauthenticated access must return 401.
 	for _, ep := range []string{"/api/v1/tokens", "/api/v1/nodes", "/api/v1/jobs", "/api/v1/sessions", "/api/v1/diagnostics/bundle"} {
-		if status := doJSON(t, client, http.MethodGet, srv.URL()+ep, "", nil, nil); status != http.StatusUnauthorized {
+		if status := doJSON(t, client, http.MethodGet, ts.URL+ep, "", nil, nil); status != http.StatusUnauthorized {
 			t.Fatalf("unauthenticated GET %s: status=%d want 401", ep, status)
 		}
 	}
@@ -329,7 +332,7 @@ func TestManagerAuthLifecycleAndRBAC(t *testing.T) {
 		Token  string                   `json:"token"`
 		Record protocol.AuthTokenRecord `json:"record"`
 	}
-	if st := doJSON(t, client, http.MethodPost, srv.URL()+"/api/v1/tokens", adminTok, map[string]any{
+	if st := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/tokens", adminTok, map[string]any{
 		"role":       "client",
 		"subject_id": "artist-workstation",
 	}, &cliTokResp); st != http.StatusCreated {
@@ -345,7 +348,7 @@ func TestManagerAuthLifecycleAndRBAC(t *testing.T) {
 		PairingCode string                   `json:"pairing_code"`
 		Record      protocol.AuthTokenRecord `json:"record"`
 	}
-	if st := doJSON(t, client, http.MethodPost, srv.URL()+"/api/v1/tokens", adminTok, map[string]any{
+	if st := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/tokens", adminTok, map[string]any{
 		"role":        "join",
 		"subject_id":  "node-pair-1",
 		"ttl_seconds": 600,
@@ -356,7 +359,7 @@ func TestManagerAuthLifecycleAndRBAC(t *testing.T) {
 		t.Fatalf("invalid join token #1 response: %+v", joinResp1)
 	}
 
-	if st := doJSON(t, client, http.MethodPost, srv.URL()+"/api/v1/tokens", adminTok, map[string]any{
+	if st := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/tokens", adminTok, map[string]any{
 		"role":        "join",
 		"subject_id":  "node-pair-2",
 		"ttl_seconds": 600,
@@ -369,7 +372,7 @@ func TestManagerAuthLifecycleAndRBAC(t *testing.T) {
 		WorkerID    string `json:"worker_id"`
 		WorkerToken string `json:"worker_token"`
 	}
-	if st := doJSON(t, client, http.MethodPost, srv.URL()+"/api/v1/nodes/join", "", map[string]any{
+	if st := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/nodes/join", "", map[string]any{
 		"join_token": joinResp1.Token,
 		"worker_id":  "wrk-alpha",
 	}, &wrkJoin1); st != http.StatusOK {
@@ -378,7 +381,7 @@ func TestManagerAuthLifecycleAndRBAC(t *testing.T) {
 	if !strings.HasPrefix(wrkJoin1.WorkerToken, protocol.TokenPrefixWorker) {
 		t.Fatalf("expected rf_wrk_ token, got %q", wrkJoin1.WorkerToken)
 	}
-	if st := doJSON(t, client, http.MethodPost, srv.URL()+"/api/v1/nodes/join", "", map[string]any{
+	if st := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/nodes/join", "", map[string]any{
 		"join_token": joinResp1.Token,
 		"worker_id":  "wrk-alpha-replay",
 	}, nil); st != http.StatusUnauthorized {
@@ -390,7 +393,7 @@ func TestManagerAuthLifecycleAndRBAC(t *testing.T) {
 		WorkerID    string `json:"worker_id"`
 		WorkerToken string `json:"worker_token"`
 	}
-	if st := doJSON(t, client, http.MethodPost, srv.URL()+"/api/v1/nodes/join", "", map[string]any{
+	if st := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/nodes/join", "", map[string]any{
 		"pin":       joinResp2.PairingCode,
 		"worker_id": "wrk-beta",
 	}, &wrkJoin2); st != http.StatusOK {
@@ -399,7 +402,7 @@ func TestManagerAuthLifecycleAndRBAC(t *testing.T) {
 	if !strings.HasPrefix(wrkJoin2.WorkerToken, protocol.TokenPrefixWorker) {
 		t.Fatalf("expected rf_wrk_ token via PIN, got %q", wrkJoin2.WorkerToken)
 	}
-	if st := doJSON(t, client, http.MethodPost, srv.URL()+"/api/v1/nodes/join", "", map[string]any{
+	if st := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/nodes/join", "", map[string]any{
 		"pin":       joinResp2.PIN,
 		"worker_id": "wrk-beta-replay",
 	}, nil); st != http.StatusUnauthorized {
@@ -407,31 +410,32 @@ func TestManagerAuthLifecycleAndRBAC(t *testing.T) {
 	}
 
 	// 5. RBAC enforcement (403 Forbidden for wrong roles).
-	if st := doJSON(t, client, http.MethodGet, srv.URL()+"/api/v1/tokens", cliTokResp.Token, nil, nil); st != http.StatusForbidden {
+	if st := doJSON(t, client, http.MethodGet, ts.URL+"/api/v1/tokens", cliTokResp.Token, nil, nil); st != http.StatusForbidden {
 		t.Fatalf("client GET /api/v1/tokens status=%d want 403", st)
 	}
-	if st := doJSON(t, client, http.MethodGet, srv.URL()+"/api/v1/nodes", wrkJoin1.WorkerToken, nil, nil); st != http.StatusForbidden {
+	if st := doJSON(t, client, http.MethodGet, ts.URL+"/api/v1/nodes", wrkJoin1.WorkerToken, nil, nil); st != http.StatusForbidden {
 		t.Fatalf("worker GET /api/v1/nodes status=%d want 403", st)
 	}
-	if st := doJSON(t, client, http.MethodPost, srv.URL()+"/api/v1/jobs", wrkJoin1.WorkerToken, map[string]any{}, nil); st != http.StatusForbidden {
+	if st := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/jobs", wrkJoin1.WorkerToken, map[string]any{}, nil); st != http.StatusForbidden {
 		t.Fatalf("worker POST /api/v1/jobs status=%d want 403", st)
 	}
 
 	// 6. Token listing (redacted: no token_hash in JSON) and revocation.
 	var tokens []protocol.AuthTokenRecord
-	if st := doJSON(t, client, http.MethodGet, srv.URL()+"/api/v1/tokens", adminTok, nil, &tokens); st != http.StatusOK || len(tokens) < 4 {
+	if st := doJSON(t, client, http.MethodGet, ts.URL+"/api/v1/tokens", adminTok, nil, &tokens); st != http.StatusOK || len(tokens) < 4 {
 		t.Fatalf("GET /api/v1/tokens status=%d count=%d", st, len(tokens))
 	}
-	if st := doJSON(t, client, http.MethodDelete, srv.URL()+"/api/v1/tokens/"+cliTokResp.Record.TokenID, adminTok, nil, nil); st != http.StatusNoContent {
+	if st := doJSON(t, client, http.MethodDelete, ts.URL+"/api/v1/tokens/"+cliTokResp.Record.TokenID, adminTok, nil, nil); st != http.StatusNoContent {
 		t.Fatalf("DELETE /api/v1/tokens status=%d want 204", st)
 	}
-	if st := doJSON(t, client, http.MethodGet, srv.URL()+"/api/v1/nodes", cliTokResp.Token, nil, nil); st != http.StatusUnauthorized {
+	if st := doJSON(t, client, http.MethodGet, ts.URL+"/api/v1/nodes", cliTokResp.Token, nil, nil); st != http.StatusUnauthorized {
 		t.Fatalf("revoked client token status=%d want 401", st)
 	}
 }
 
 func TestManagerCASSingleZstdAndChunkedResumableUpload(t *testing.T) {
-	srv, adminTok, client, _ := startTestManager(t)
+	_, adminTok, ts := newHandlerManager(t, manager.Config{})
+	client := ts.Client()
 
 	// 1. Single Zstd upload + missing check + identity & zstd downloads.
 	payload1 := bytes.Repeat([]byte("RAYFLOCK-SCENE-GEOMETRY-DATA-0123456789"), 2048)
@@ -441,7 +445,7 @@ func TestManagerCASSingleZstdAndChunkedResumableUpload(t *testing.T) {
 		Missing []string `json:"missing"`
 		Present []string `json:"present"`
 	}
-	if st := doJSON(t, client, http.MethodPost, srv.URL()+"/api/v1/cas/missing", adminTok, map[string]any{
+	if st := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/cas/missing", adminTok, map[string]any{
 		"hashes": []string{sha1},
 	}, &missResp); st != http.StatusOK || len(missResp.Missing) != 1 || missResp.Missing[0] != sha1 {
 		t.Fatalf("initial cas/missing: st=%d resp=%+v", st, missResp)
@@ -453,7 +457,7 @@ func TestManagerCASSingleZstdAndChunkedResumableUpload(t *testing.T) {
 	_, _ = zw.Write(payload1)
 	_ = zw.Close()
 
-	putReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPut, srv.URL()+"/api/v1/cas/blobs/"+sha1, bytes.NewReader(comp.Bytes()))
+	putReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPut, ts.URL+"/api/v1/cas/blobs/"+sha1, bytes.NewReader(comp.Bytes()))
 	putReq.Header.Set("Authorization", "Bearer "+adminTok)
 	putReq.Header.Set("Content-Encoding", "zstd")
 	putReq.Header.Set("X-RayFlock-Size", fmt.Sprintf("%d", len(payload1)))
@@ -469,7 +473,7 @@ func TestManagerCASSingleZstdAndChunkedResumableUpload(t *testing.T) {
 	}
 
 	// Checksum mismatch must fail with 400.
-	badReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPut, srv.URL()+"/api/v1/cas/blobs/"+testutil.SHA256Hex([]byte("other")), bytes.NewReader([]byte("corrupt")))
+	badReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPut, ts.URL+"/api/v1/cas/blobs/"+testutil.SHA256Hex([]byte("other")), bytes.NewReader([]byte("corrupt")))
 	badReq.Header.Set("Authorization", "Bearer "+adminTok)
 	badResp, err := client.Do(badReq)
 	if err != nil {
@@ -482,14 +486,14 @@ func TestManagerCASSingleZstdAndChunkedResumableUpload(t *testing.T) {
 	}
 
 	// Missing check should now report present.
-	if st := doJSON(t, client, http.MethodPost, srv.URL()+"/api/v1/cas/missing", adminTok, map[string]any{
+	if st := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/cas/missing", adminTok, map[string]any{
 		"hashes": []string{sha1},
 	}, &missResp); st != http.StatusOK || len(missResp.Missing) != 0 || len(missResp.Present) != 1 {
 		t.Fatalf("post-upload cas/missing: st=%d resp=%+v", st, missResp)
 	}
 
 	// Download with Accept-Encoding: zstd (raw zstd pass-through).
-	getZstdReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL()+"/api/v1/cas/blobs/"+sha1, nil)
+	getZstdReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/api/v1/cas/blobs/"+sha1, nil)
 	getZstdReq.Header.Set("Authorization", "Bearer "+adminTok)
 	getZstdReq.Header.Set("Accept-Encoding", "zstd")
 	getZstdResp, err := client.Do(getZstdReq)
@@ -508,7 +512,7 @@ func TestManagerCASSingleZstdAndChunkedResumableUpload(t *testing.T) {
 	}
 
 	// Download without Accept-Encoding: zstd (transparent decompression to identity).
-	getIDReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL()+"/api/v1/cas/blobs/"+sha1, nil)
+	getIDReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/api/v1/cas/blobs/"+sha1, nil)
 	getIDReq.Header.Set("Authorization", "Bearer "+adminTok)
 	getIDResp, err := client.Do(getIDReq)
 	if err != nil {
@@ -529,7 +533,7 @@ func TestManagerCASSingleZstdAndChunkedResumableUpload(t *testing.T) {
 	const chunkSize = 100000
 
 	var upl protocol.ChunkedUpload
-	if st := doJSON(t, client, http.MethodPost, srv.URL()+"/api/v1/cas/uploads", adminTok, protocol.InitUploadRequest{
+	if st := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/cas/uploads", adminTok, protocol.InitUploadRequest{
 		TargetSHA256: largeSHA,
 		TotalSize:    int64(len(largeData)),
 		ChunkSize:    chunkSize,
@@ -554,7 +558,7 @@ func TestManagerCASSingleZstdAndChunkedResumableUpload(t *testing.T) {
 		req, _ := http.NewRequestWithContext(
 			t.Context(),
 			http.MethodPut,
-			fmt.Sprintf("%s/api/v1/cas/uploads/%s/chunks/%d", srv.URL(), upl.UploadID, idx),
+			fmt.Sprintf("%s/api/v1/cas/uploads/%s/chunks/%d", ts.URL, upl.UploadID, idx),
 			bytes.NewReader(cbuf.Bytes()),
 		)
 		req.Header.Set("Authorization", "Bearer "+adminTok)
@@ -576,7 +580,7 @@ func TestManagerCASSingleZstdAndChunkedResumableUpload(t *testing.T) {
 
 	// Re-init upload to verify resumable state reports received_chunks = [0, 1].
 	var resumed protocol.ChunkedUpload
-	if st := doJSON(t, client, http.MethodPost, srv.URL()+"/api/v1/cas/uploads", adminTok, protocol.InitUploadRequest{
+	if st := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/cas/uploads", adminTok, protocol.InitUploadRequest{
 		TargetSHA256: largeSHA,
 		TotalSize:    int64(len(largeData)),
 		ChunkSize:    chunkSize,
@@ -588,7 +592,7 @@ func TestManagerCASSingleZstdAndChunkedResumableUpload(t *testing.T) {
 	uploadChunk(2)
 
 	var committed protocol.BlobMeta
-	if st := doJSON(t, client, http.MethodPost, srv.URL()+"/api/v1/cas/uploads/"+upl.UploadID+"/commit", adminTok, nil, &committed); st != http.StatusCreated {
+	if st := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/cas/uploads/"+upl.UploadID+"/commit", adminTok, nil, &committed); st != http.StatusCreated {
 		t.Fatalf("commit chunked upload: status=%d", st)
 	}
 	if committed.SHA256 != largeSHA || committed.SizeBytes != int64(len(largeData)) {
@@ -596,7 +600,7 @@ func TestManagerCASSingleZstdAndChunkedResumableUpload(t *testing.T) {
 	}
 
 	// Verify full blob download matches original largeData.
-	dlReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL()+"/api/v1/cas/blobs/"+largeSHA, nil)
+	dlReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/api/v1/cas/blobs/"+largeSHA, nil)
 	dlReq.Header.Set("Authorization", "Bearer "+adminTok)
 	dlResp, err := client.Do(dlReq)
 	if err != nil {
@@ -1132,3 +1136,264 @@ func TestEventHubNonBlockingSlowSubscriber(t *testing.T) {
 	}
 }
 
+func newHandlerManager(t *testing.T, cfg manager.Config) (*manager.Server, string, *httptest.Server) {
+	t.Helper()
+	cfg.DataDir = t.TempDir()
+	srv, err := manager.NewServer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := srv.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	token, err := srv.BootstrapAdminToken(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv, token, httptest.NewTestServer(t, srv.Handler())
+}
+
+func TestManagerScopeAndTaskRedaction(t *testing.T) {
+	srv, admin, ts := newHandlerManager(t, manager.Config{})
+	hc := ts.Client()
+	var client struct {
+		Token string `json:"token"`
+	}
+	if st := doJSON(t, hc, "POST", ts.URL+"/api/v1/tokens", admin, map[string]any{
+		"role": "client", "subject_id": "artist", "scopes": []string{"jobs:read"},
+	}, &client); st != http.StatusCreated {
+		t.Fatal(st)
+	}
+	for _, route := range []string{"nodes", "diagnostics/bundle", "ws/events"} {
+		if st := doJSON(t, hc, "GET", ts.URL+"/api/v1/"+route, client.Token, nil, nil); st != http.StatusForbidden {
+			t.Errorf("%s: got %d, want 403", route, st)
+		}
+	}
+	job := protocol.Job{JobID: "test", Mode: protocol.JobModeStillSingle, Engine: protocol.EngineCycles, FidelityTier: protocol.FidelityVisual, FinalizerProfile: protocol.FinalizerNative}
+	tasks := []protocol.Task{{TaskID: "one", Kind: protocol.TaskRenderFrame, LeaseToken: "hidden-1"}, {TaskID: "two", Kind: protocol.TaskRenderFrame, LeaseToken: "hidden-2"}}
+	if err := srv.Store().CreateJobWithTasksAndPins(t.Context(), job, tasks, nil); err != nil {
+		t.Fatal(err)
+	}
+	var detail struct {
+		Tasks []protocol.Task `json:"tasks"`
+	}
+	if st := doJSON(t, hc, "GET", ts.URL+"/api/v1/jobs/test", client.Token, nil, &detail); st != 200 || len(detail.Tasks) != 2 {
+		t.Fatalf("job detail: %d, %+v", st, detail)
+	}
+	for _, task := range detail.Tasks {
+		if task.LeaseToken != "" {
+			t.Fatal("task detail leaked lease token")
+		}
+		stored, err := srv.Store().GetTask(t.Context(), task.TaskID)
+		if err != nil || stored.LeaseToken == "" {
+			t.Fatal("task lease lost in store", err)
+		}
+	}
+}
+
+func TestDoctorRedactionCanaries(t *testing.T) {
+	srv, _, _ := newHandlerManager(t, manager.Config{})
+	lines := []string{
+		"https://userCanary:passCanary@render.test:8443/path",
+		"Cookie: id=cookieCanary; other=secondCanary",
+		"Set-Cookie: session=setCanary; HttpOnly",
+		`{"pin":"135791","pairing_code":"246802"}`,
+		`{"pairing_code":"357-913"}`,
+		`C:\Users\winCanary\scene.blend`,
+		`C:\\Users\\escapeCanary\\scene.blend`,
+	}
+	for _, line := range lines {
+		got := manager.RedactText(line)
+		for _, secret := range []string{"Canary", "135791", "246802", "357-913"} {
+			if strings.Contains(got, secret) {
+				t.Errorf("redaction failed: %s", got)
+			}
+		}
+	}
+	payload, err := json.Marshal(map[string]any{
+		"lines": lines, "pin": 135791, "pairing_code": "246802",
+		"nested": []any{map[string]any{
+			"password": "passwordCanary", "lease_token": "leaseCanary", "Set-Cookie": []string{"headerCanary"},
+			"Cookie": "rawCanary", "Authorization": "authCanary", "api_key": "keyCanary",
+		}}, "public": "safe-data",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Store().AppendAuditEvent(t.Context(), protocol.AuditEvent{EntityType: "probe", EntityID: "asset", EventType: "test", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := srv.BuildDiagnosticsBundle(t.Context(), &out); err != nil {
+		t.Fatal(err)
+	}
+	gz, err := gzip.NewReader(&out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = gz.Close() }()
+	tr := tar.NewReader(gz)
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			t.Fatal("missing audit_events.json")
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Name != "audit_events.json" {
+			continue
+		}
+		raw, err := io.ReadAll(tr)
+		if err != nil || !json.Valid(raw) || !bytes.Contains(raw, []byte("safe-data")) {
+			t.Fatalf("broken diagnostics: %s %v", raw, err)
+		}
+		for _, secret := range []string{"Canary", "135791", "246802", "357-913"} {
+			if bytes.Contains(raw, []byte(secret)) {
+				t.Fatalf("leak %q in %s", secret, raw)
+			}
+		}
+		break
+	}
+}
+
+func TestEventHubAlreadyCanceled(t *testing.T) {
+	h := manager.NewEventHub(1)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for range 500 {
+		ch, unsub := h.Subscribe(ctx)
+		unsub()
+		unsub()
+		if _, ok := <-ch; ok {
+			t.Fatal("subscription still open")
+		}
+	}
+	if h.SubscriberCount() != 0 {
+		t.Fatal("subscriptions leaked")
+	}
+}
+
+type recordingSessions struct {
+	contracts.SessionCoordinator
+	renewals chan string
+	frames   chan string
+}
+
+func (s *recordingSessions) RenewLease(ctx context.Context, id string) (time.Time, error) {
+	select {
+	case s.renewals <- id:
+		return time.Now().Add(time.Minute), nil
+	case <-ctx.Done():
+		return time.Time{}, ctx.Err()
+	}
+}
+func (s *recordingSessions) SubscribeFrames(context.Context, string) (<-chan []byte, <-chan protocol.SessionEvent, func(), error) {
+	return make(chan []byte), make(chan protocol.SessionEvent), func() {}, nil
+}
+func (s *recordingSessions) HandleWorkerFrame(id string, b []byte) {
+	s.frames <- id + ":" + string(b[protocol.RFVFHeaderSize:])
+}
+
+func dialHandler(t *testing.T, ts *httptest.Server, token, route string) *websocket.Conn {
+	t.Helper()
+	client := ts.Client()
+	c, _, err := websocket.Dial(t.Context(), "ws://example.com/api/v1/ws/"+route, &websocket.DialOptions{
+		HTTPClient: client, HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.CloseNow() })
+	return c
+}
+
+func TestManagerWSKeepalive(t *testing.T) {
+	for _, tc := range []struct {
+		typ string
+		ttl time.Duration
+	}{{"ping", time.Minute}, {"keepalive", time.Minute}, {"", 120 * time.Millisecond}} {
+		t.Run(tc.typ+"-renew", func(t *testing.T) {
+			rec := &recordingSessions{renewals: make(chan string, 8)}
+			_, admin, ts := newHandlerManager(t, manager.Config{Sessions: rec, SessionLeaseTTL: tc.ttl})
+			c := dialHandler(t, ts, admin, "sessions/viewport")
+			for i := range 2 {
+				if i == 1 && tc.typ != "" {
+					if err := c.Write(t.Context(), websocket.MessageText, []byte(`{"type":"`+tc.typ+`"}`)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				select {
+				case id := <-rec.renewals:
+					if id != "viewport" {
+						t.Fatal(id)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("lease was not renewed")
+				}
+			}
+		})
+	}
+}
+
+func TestManagerWSWorkerOwnershipAndReplacement(t *testing.T) {
+	rec := &recordingSessions{frames: make(chan string, 8)}
+	srv, admin, ts := newHandlerManager(t, manager.Config{Sessions: rec})
+	ctx := t.Context()
+	for _, id := range []string{"first", "second"} {
+		if err := srv.Store().UpsertWorker(ctx, protocol.WorkerRecord{WorkerID: id}); err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.Store().CreateSessionWithPins(ctx, protocol.WarmSession{SessionID: "live-" + id, AssignedWorkerID: id, Engine: protocol.EngineCycles}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send := func(c *websocket.Conn, msg string) {
+		t.Helper()
+		if err := c.Write(ctx, websocket.MessageText, []byte(msg)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hello := func(host string) *websocket.Conn {
+		c := dialHandler(t, ts, admin, "worker")
+		send(c, `{"type":"hello","capabilities":{"worker_id":"first","hostname":"`+host+`"},"heartbeat":{"status":"ready","active_session_id":"live-second"}}`)
+		waitForCondition(t, 2*time.Second, "registered worker", func() bool {
+			w, err := srv.Store().GetWorker(ctx, "first")
+			return err == nil && w.Hostname == host && w.ActiveSessionID == "" && w.Status == protocol.WorkerReady
+		})
+		return c
+	}
+	old := hello("old")
+	current := hello("new")
+	_ = old.CloseNow()
+	frame := func(payload string) {
+		data, err := protocol.EncodeBinaryFrame(protocol.BinaryFrameHeader{Codec: protocol.FrameCodecPNGSDR8, Epoch: 1, Width: 1, Height: 1}, []byte(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := current.Write(ctx, websocket.MessageBinary, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	frame("spoof-hello")
+	send(current, `{"type":"session_event","session_event":{"type":"state_changed","session_id":"live-second"}}`)
+	frame("spoof-event")
+	send(current, `{"type":"heartbeat","heartbeat":{"status":"ready","active_session_id":"live-second"}}`)
+	frame("spoof-heartbeat")
+	send(current, `{"type":"heartbeat","heartbeat":{"status":"ready","active_session_id":"live-first"}}`)
+	frame("owned")
+	select {
+	case got := <-rec.frames:
+		if got != "live-first:owned" {
+			t.Fatal(got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing authorized frame")
+	}
+	w, err := srv.Store().GetWorker(ctx, "first")
+	if err != nil || w.Status != protocol.WorkerReady || w.ActiveSessionID != "live-first" {
+		t.Fatalf("replacement lost: %+v %v", w, err)
+	}
+}

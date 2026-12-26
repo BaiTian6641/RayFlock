@@ -40,11 +40,15 @@ func newTokenCmd() *cobra.Command {
 }
 
 func addConnFlags(cmd *cobra.Command, conn *clientConnOpts) {
-	cmd.Flags().StringVar(&conn.ManagerURL, "manager", "", "Manager base URL or host:port (env: RAYFLOCK_MANAGER; auto-discovers via mDNS if omitted)")
+	addManagerFlags(cmd, conn)
 	cmd.Flags().StringVar(&conn.Token, "token", "", "Bearer auth token (env: RAYFLOCK_TOKEN)")
+}
+
+func addManagerFlags(cmd *cobra.Command, conn *clientConnOpts) {
+	cmd.Flags().StringVar(&conn.ManagerURL, "manager", "", "Manager base URL or host:port (env: RAYFLOCK_MANAGER, otherwise mDNS)")
 	cmd.Flags().StringVar(&conn.CACertPath, "ca-cert", "", "Path to custom TLS CA certificate PEM")
 	cmd.Flags().StringVar(&conn.TLSFP, "tls-fp", "", "Expected Manager TLS leaf certificate SHA-256 fingerprint (TOFU)")
-	cmd.Flags().BoolVar(&conn.InsecureTLS, "insecure-tls", false, "Skip TLS certificate verification (self-signed dev labs only)")
+	cmd.Flags().BoolVar(&conn.InsecureTLS, "insecure-tls", false, "Skip CA validation for testing (TOFU pins still enforced)")
 	cmd.Flags().BoolVar(&conn.InsecureHTTP, "insecure-http", false, "Use plain HTTP when scheme is omitted")
 }
 
@@ -67,7 +71,7 @@ func newTokenCreateCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			hc, err := buildHTTPClient(conn.CACertPath, tlsFP, conn.InsecureTLS, 30*time.Second)
+			hc, err := conn.httpClient(baseURL, tlsFP, 30*time.Second)
 			if err != nil {
 				return err
 			}
@@ -94,7 +98,12 @@ func newTokenCreateCmd() *cobra.Command {
 				payload["pubkey_ed25519"] = pubKeyB64
 			}
 
-			var resp map[string]any
+			var resp struct {
+				Token       string                   `json:"token"`
+				Record      protocol.AuthTokenRecord `json:"record"`
+				PIN         string                   `json:"pin,omitempty"`
+				PairingCode string                   `json:"pairing_code,omitempty"`
+			}
 			if _, _, err := doJSONRequest(ctx, hc, baseURL, conn.resolveToken(), http.MethodPost, "/api/v1/tokens", payload, &resp); err != nil {
 				return err
 			}
@@ -102,13 +111,13 @@ func newTokenCreateCmd() *cobra.Command {
 				return writeJSONOut(cmd.OutOrStdout(), resp)
 			}
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Token created:\n")
-			if tok, ok := resp["token"].(string); ok && tok != "" {
+			if tok := resp.Token; tok != "" {
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Token:   %s\n", tok)
 			}
-			if id, ok := resp["token_id"].(string); ok && id != "" {
+			if id := resp.Record.TokenID; id != "" {
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  ID:      %s\n", id)
 			}
-			if r, ok := resp["role"].(string); ok && r != "" {
+			if r := resp.Record.Role; r != "" {
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Role:    %s\n", r)
 			}
 			return nil
@@ -139,7 +148,7 @@ func newTokenListCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			hc, err := buildHTTPClient(conn.CACertPath, tlsFP, conn.InsecureTLS, 30*time.Second)
+			hc, err := conn.httpClient(baseURL, tlsFP, 30*time.Second)
 			if err != nil {
 				return err
 			}
@@ -201,7 +210,7 @@ func newTokenRevokeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			hc, err := buildHTTPClient(conn.CACertPath, tlsFP, conn.InsecureTLS, 30*time.Second)
+			hc, err := conn.httpClient(baseURL, tlsFP, 30*time.Second)
 			if err != nil {
 				return err
 			}
@@ -233,7 +242,7 @@ func newTokenPINCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			hc, err := buildHTTPClient(conn.CACertPath, tlsFP, conn.InsecureTLS, 30*time.Second)
+			hc, err := conn.httpClient(baseURL, tlsFP, 30*time.Second)
 			if err != nil {
 				return err
 			}
@@ -246,7 +255,7 @@ func newTokenPINCmd() *cobra.Command {
 				"role":        "join",
 				"subject_id":  subject,
 				"single_use":  true,
-				"pairing_pin": true,
+				"with_pin":    true,
 				"ttl_seconds": int64(d.Seconds()),
 			}
 			var resp map[string]any

@@ -387,7 +387,7 @@ func runDoctor(ctx context.Context, opts doctorOptions) (DoctorReport, error) {
 				Summary:  "Manager not resolved: " + merr.Error(),
 			})
 		} else {
-			hc, err := buildHTTPClient(opts.Conn.CACertPath, tlsFP, opts.Conn.InsecureTLS, 60*time.Second)
+			hc, err := opts.Conn.httpClient(baseURL, tlsFP, 60*time.Second)
 			if err != nil {
 				return report, err
 			}

@@ -57,6 +57,7 @@ type workerPusher interface {
 
 type workerConn struct {
 	workerID string
+	connGen  uint64
 	push     chan protocol.WorkerServerMsg
 	cancel   context.CancelFunc
 
@@ -119,8 +120,9 @@ type Server struct {
 	wg   sync.WaitGroup
 	wsWG sync.WaitGroup
 
-	workerMu sync.RWMutex
-	workers  map[string]*workerConn
+	workerMu    sync.RWMutex
+	nextConnGen uint64
+	workers     map[string]*workerConn
 }
 
 // NewServer constructs and wires a RayFlock Manager server. Any nil subsystem
@@ -187,9 +189,8 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.Scheduler != nil {
 		s.scheduler = cfg.Scheduler
 	} else {
-		schedStore := &mergeAwareStore{Store: s.store}
 		s.scheduler = scheduler.New(
-			schedStore,
+			s.store,
 			s.auth,
 			scheduler.WithClock(cfg.Clock),
 			scheduler.WithInterval(cfg.SchedulerInterval),
@@ -641,25 +642,42 @@ func (s *Server) resolveManifestHashes(ctx context.Context, manifestHash string)
 
 // --- Worker connection registry ---
 
-func (s *Server) registerWorkerConn(workerID string, wc *workerConn) {
-	s.workerMu.Lock()
-	prev := s.workers[workerID]
-	s.workers[workerID] = wc
-	s.workerMu.Unlock()
-
-	if prev != nil && prev != wc && prev.cancel != nil {
-		prev.cancel()
-	}
-}
-
-func (s *Server) unregisterWorkerConn(workerID string, wc *workerConn) bool {
+// Serialize registry changes with Scheduler notifications. Otherwise a stale
+// disconnect can mark a replacement offline after the generation check.
+func (s *Server) registerWorkerConn(ctx context.Context, rec protocol.WorkerRecord, wc *workerConn) {
 	s.workerMu.Lock()
 	defer s.workerMu.Unlock()
-	if s.workers[workerID] == wc {
-		delete(s.workers, workerID)
-		return true
+	s.nextConnGen++
+	wc.connGen = s.nextConnGen
+	if prev := s.workers[rec.WorkerID]; prev != nil {
+		prev.cancel()
 	}
-	return false
+	s.workers[rec.WorkerID] = wc
+	s.scheduler.OnWorkerConnected(ctx, rec, wc.push)
+}
+
+func (s *Server) unregisterWorkerConn(workerID string, connGen uint64) bool {
+	s.workerMu.Lock()
+	defer s.workerMu.Unlock()
+	if wc := s.workers[workerID]; wc == nil || wc.connGen != connGen {
+		return false
+	}
+	delete(s.workers, workerID)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s.scheduler.OnWorkerDisconnected(ctx, workerID)
+	return true
+}
+
+// RFVF carries no session ID. Recheck the authoritative assignment even for
+// cached IDs, since ownership can change after hello or a heartbeat.
+func (s *Server) workerOwnsSession(ctx context.Context, workerID, sessionID string) bool {
+	if workerID == "" || sessionID == "" {
+		return false
+	}
+	sess, err := s.store.GetSession(ctx, sessionID)
+	return err == nil && sess.AssignedWorkerID == workerID &&
+		sess.State != protocol.SessionClosed && sess.State != protocol.SessionExpired
 }
 
 func (s *Server) cancelAllWorkerConns() {
@@ -696,6 +714,9 @@ func (s *Server) pushToWorker(workerID string, msg protocol.WorkerServerMsg) err
 	switch msg.Type {
 	case "start_session", "session_resync":
 		if msg.Session != nil {
+			if !s.workerOwnsSession(context.Background(), workerID, msg.Session.SessionID) {
+				return protocol.ErrForbidden
+			}
 			wc.setActiveSession(msg.Session.SessionID)
 		}
 	case "stop_session":

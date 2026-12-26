@@ -49,25 +49,22 @@ func (h *EventHub) Subscribe(ctx context.Context) (<-chan protocol.AuditEvent, f
 	h.subs[ch] = struct{}{}
 	h.mu.Unlock()
 
-	var once sync.Once
-	var stopAfter func() bool
-	unsub := func() {
-		once.Do(func() {
-			if stopAfter != nil {
-				stopAfter()
-			}
-			h.mu.Lock()
-			if _, ok := h.subs[ch]; ok {
-				delete(h.subs, ch)
-				close(ch)
-			}
-			h.mu.Unlock()
-		})
+	remove := sync.OnceFunc(func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if _, ok := h.subs[ch]; ok {
+			delete(h.subs, ch)
+			close(ch)
+		}
+	})
+	if ctx == nil || ctx.Done() == nil {
+		return ch, remove
 	}
-	if ctx != nil && ctx.Done() != nil {
-		stopAfter = context.AfterFunc(ctx, unsub)
+	stop := context.AfterFunc(ctx, remove)
+	return ch, func() {
+		stop()
+		remove()
 	}
-	return ch, unsub
 }
 
 // Publish broadcasts ev to every active subscriber without ever blocking.

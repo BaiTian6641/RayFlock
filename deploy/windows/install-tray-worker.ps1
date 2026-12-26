@@ -30,6 +30,7 @@ param(
     [string]$Pin = "",
     [string]$JoinToken = "",
     [string]$BlenderPath = "",
+    [string]$BlenderScriptsDir = (Join-Path $PSScriptRoot "..\..\blender"),
     [string]$OptixCachePath = "$env:LOCALAPPDATA\RayFlock\optix_cache",
     [string]$DataDir = "$env:LOCALAPPDATA\RayFlock\worker",
     [int]$VramReserveMB = 2048,
@@ -108,12 +109,17 @@ Write-Info "Configuring persistent OPTIX_CACHE_PATH=$OptixCachePath (User scope)
 $env:OPTIX_CACHE_PATH = $OptixCachePath
 Write-Ok "OPTIX_CACHE_PATH configured."
 
-# Perform initial cluster pairing if -Pin or -JoinToken supplied
+if (-not (Test-Path -LiteralPath (Join-Path $BlenderScriptsDir "runtime\probe_node.py"))) {
+    throw "Extract the GPL runtime and specify -BlenderScriptsDir."
+}
+$BlenderScriptsDir = (Resolve-Path -LiteralPath $BlenderScriptsDir).Path
+$tokenFile = Join-Path $DataDir "worker.token"
+# Keep one-time credentials out of the scheduled task.
 if ($Pin -and $JoinToken) {
     throw "Specify either -Pin or -JoinToken, not both."
 }
 if ($Pin -or $JoinToken) {
-    $joinArgs = @("worker", "join", "--data-dir", $DataDir)
+    $joinArgs = @("worker", "join", "--data-dir", $DataDir, "--token-file", $tokenFile)
     if ($ManagerUrl) { $joinArgs += @("--manager", $ManagerUrl) }
     if ($Pin)        { $joinArgs += @("--pin", $Pin) }
     if ($JoinToken)  { $joinArgs += @("--join-token", $JoinToken) }
@@ -128,7 +134,16 @@ if ($Pin -or $JoinToken) {
 
 # Build worker launch arguments (Tray mode runs in interactive Session 1+)
 $workerArgs = New-Object System.Collections.Generic.List[string]
-$workerArgs.Add("tray")
+if (-not (Test-Path -LiteralPath $tokenFile -PathType Leaf)) {
+    throw "Enroll the worker using -Pin or -JoinToken."
+}
+$workerArgs.Add("worker")
+$workerArgs.Add("--tray-listen")
+$workerArgs.Add("127.0.0.1:18443")
+$workerArgs.Add("--token-file")
+$workerArgs.Add("`"$tokenFile`"")
+$workerArgs.Add("--blender-scripts-dir")
+$workerArgs.Add("`"$BlenderScriptsDir`"")
 $workerArgs.Add("--data-dir")
 $workerArgs.Add("`"$DataDir`"")
 $workerArgs.Add("--vram-reserve-mb")
