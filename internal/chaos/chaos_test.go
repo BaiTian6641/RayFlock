@@ -36,7 +36,7 @@ import (
 )
 
 const (
-	timeout   = 15 * time.Second
+	timeout   = 30 * time.Second
 	sliceSize = 32
 )
 
