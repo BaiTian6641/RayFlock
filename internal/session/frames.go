@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: Apache-2.0
+package session
+
+import (
+	"bytes"
+	"context"
+	"sync"
+	"time"
+
+	"github.com/BaiTian6641/RayFlock/internal/protocol"
+)
+
+// Frames have their own lock. A slow Store transaction or worker control
+// queue must never stall the binary data path.
+type frameHub struct {
+	mu      sync.Mutex
+	streams map[string]*stream
+}
+
+type stream struct {
+	epoch, rev uint64
+	expiry     time.Time
+	subs       map[*subscription]struct{}
+}
+
+type subscription struct {
+	frames chan []byte
+	ctrl   chan protocol.SessionEvent
+	stop   func() bool
+}
+
+// Every producer holds the hub lock. A subscriber may drain the channel
+// between a failed send and eviction, so both operations are nonblocking.
+func offer[T any](ch chan T, v T) {
+	select {
+	case ch <- v:
+		return
+	default:
+	}
+	select {
+	case <-ch:
+	default:
+	}
+	select {
+	case ch <- v:
+	default:
+	}
+}
+
+func (h *frameHub) track(s protocol.WarmSession) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	st := h.streams[s.SessionID]
+	if st == nil {
+		st = &stream{subs: make(map[*subscription]struct{})}
+		h.streams[s.SessionID] = st
+	}
+	if st.epoch != s.Epoch || st.rev != s.LatestRev {
+		for sub := range st.subs {
+			select {
+			case <-sub.frames:
+			default:
+			}
+		}
+	}
+	st.epoch, st.rev, st.expiry = s.Epoch, s.LatestRev, s.LeaseExpiresAt
+}
+
+func (h *frameHub) notify(ev protocol.SessionEvent, closeStream bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	st := h.streams[ev.SessionID]
+	if st == nil {
+		return
+	}
+	for sub := range st.subs {
+		offer(sub.ctrl, ev)
+		if closeStream {
+			st.remove(sub)
+		}
+	}
+	if closeStream {
+		delete(h.streams, ev.SessionID)
+	}
+}
+
+func (st *stream) remove(sub *subscription) {
+	if _, ok := st.subs[sub]; !ok {
+		return
+	}
+	delete(st.subs, sub)
+	sub.stop()
+	select {
+	case <-sub.frames:
+	default:
+	}
+	close(sub.frames)
+	close(sub.ctrl)
+}
+
+// SubscribeFrames delivers immutable, shared frame snapshots. Unsubscribe
+// and context cancellation are idempotent, including during session teardown.
+func (c *Coordinator) SubscribeFrames(ctx context.Context, id string) (<-chan []byte, <-chan protocol.SessionEvent, func(), error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, err := c.active(ctx, id)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	c.hub.track(s)
+	h := &c.hub
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	st := h.streams[id]
+	sub := &subscription{frames: make(chan []byte, 1), ctrl: make(chan protocol.SessionEvent, 8)}
+	unsub := func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		st.remove(sub)
+	}
+	sub.stop = context.AfterFunc(ctx, unsub)
+	st.subs[sub] = struct{}{}
+	return sub.frames, sub.ctrl, unsub, nil
+}
+
+func (c *Coordinator) HandleWorkerFrame(id string, raw []byte) {
+	epoch, rev, err := protocol.PeekFrameRevision(raw)
+	if err != nil || len(raw) > protocol.RFVFHeaderSize+protocol.MaxFramePayloadBytes ||
+		raw[5] < protocol.FrameCodecWebPSDR8 || raw[5] > protocol.FrameCodecPNGSDR8 {
+		return
+	}
+	h := &c.hub
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	st := h.streams[id]
+	// Reject unsolicited future revisions as well as stale ones. Only a
+	// committed diff or snapshot can move the viewport forward.
+	if st == nil || uint64(epoch) != st.epoch || rev != st.rev || !c.now().Before(st.expiry) || len(st.subs) == 0 {
+		return
+	}
+	buf := bytes.Clone(raw)
+	for sub := range st.subs {
+		offer(sub.frames, buf)
+	}
+}
