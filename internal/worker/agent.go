@@ -1072,8 +1072,8 @@ func (a *WorkerAgent) currentCapabilities(policy OwnerPolicyConfig) protocol.Nod
 func selectedUUIDs(caps protocol.NodeCapabilities, backend string) []string {
 	var ids []string
 	for _, g := range caps.GPUDevices {
-		// The synthesized Metal identifier is not a Blender persistent ID.
-		if g.Enabled && g.UUID != "" && g.UUID != "APPLE-METAL-UMA-0" && strings.EqualFold(g.Backend, backend) {
+		// Synthetic Metal and Linux DRM identifiers are not Blender Cycles device IDs.
+		if g.Enabled && g.UUID != "" && g.UUID != "APPLE-METAL-UMA-0" && !strings.HasPrefix(g.UUID, "AMD-DRM-") && strings.EqualFold(g.Backend, backend) {
 			ids = append(ids, g.UUID)
 		}
 	}

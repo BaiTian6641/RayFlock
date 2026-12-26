@@ -211,7 +211,119 @@ func (t *TelemetryCollector) QueryGPUs(ctx context.Context) ([]GPUHealthReport, 
 		}}, nil
 	}
 
+	// Linux AMD ROCm/HIP GPU telemetry via amdgpu DRM sysfs (zero CGO).
+	if runtime.GOOS == "linux" {
+		if amdReports := queryLinuxAMDGPU("/sys/class/drm", "/dev/kfd"); len(amdReports) > 0 {
+			return amdReports, nil
+		}
+	}
+
 	return nil, err
+}
+
+var drmCardNameRe = regexp.MustCompile(`^card[0-9]+$`)
+
+func queryLinuxAMDGPU(drmRoot, kfdPath string) []GPUHealthReport {
+	if _, err := os.Stat(kfdPath); err != nil {
+		return nil
+	}
+	cards, err := filepath.Glob(filepath.Join(drmRoot, "card*"))
+	if err != nil {
+		return nil
+	}
+	var reports []GPUHealthReport
+	for _, cardDir := range cards {
+		base := filepath.Base(cardDir)
+		if !drmCardNameRe.MatchString(base) {
+			continue
+		}
+		devDir := filepath.Join(cardDir, "device")
+		vendorBytes, err := os.ReadFile(filepath.Join(devDir, "vendor"))
+		if err != nil || !strings.EqualFold(strings.TrimSpace(string(vendorBytes)), "0x1002") {
+			continue
+		}
+		totalBytes, ok := readSysfsInt64(filepath.Join(devDir, "mem_info_vram_total"))
+		if !ok || totalBytes <= 0 {
+			continue
+		}
+		totalMB := totalBytes / (1024 * 1024)
+		freeMB := totalMB
+		freeMeasured := false
+		if usedBytes, ok := readSysfsInt64(filepath.Join(devDir, "mem_info_vram_used")); ok && usedBytes >= 0 {
+			freeBytes := max(int64(0), totalBytes-usedBytes)
+			freeMB = freeBytes / (1024 * 1024)
+			freeMeasured = true
+		}
+
+		slot := base
+		if ueventBytes, err := os.ReadFile(filepath.Join(devDir, "uevent")); err == nil {
+			for _, line := range strings.Split(string(ueventBytes), "\n") {
+				if val, found := strings.CutPrefix(strings.TrimSpace(line), "PCI_SLOT_NAME="); found && val != "" {
+					slot = val
+					break
+				}
+			}
+		}
+
+		name := "AMD Radeon Graphics (" + slot + ")"
+		if prodBytes, err := os.ReadFile(filepath.Join(devDir, "product_name")); err == nil {
+			if p := strings.TrimSpace(string(prodBytes)); p != "" {
+				name = p
+			}
+		}
+
+		var tempC, powerDrawW, powerLimitW float64
+		if hwmons, err := filepath.Glob(filepath.Join(devDir, "hwmon", "hwmon*")); err == nil && len(hwmons) > 0 {
+			hw := hwmons[0]
+			if milliC, ok := readSysfsInt64(filepath.Join(hw, "temp1_input")); ok && milliC > 0 {
+				tempC = float64(milliC) / 1000.0
+			}
+			if microW, ok := readSysfsInt64(filepath.Join(hw, "power1_average")); ok && microW >= 0 {
+				powerDrawW = float64(microW) / 1e6
+			}
+			if microCap, ok := readSysfsInt64(filepath.Join(hw, "power1_cap")); ok && microCap > 0 {
+				powerLimitW = float64(microCap) / 1e6
+			}
+		}
+
+		status := GPUHealthHealthy
+		var advisories []string
+		if tempC >= 95.0 {
+			status = GPUHealthThermalWarning
+			advisories = append(advisories, fmt.Sprintf("AMD GPU temperature elevated (%.1f°C)", tempC))
+		}
+		dev := protocol.GPUDeviceInfo{
+			UUID:         "AMD-DRM-" + slot,
+			Name:         name,
+			Vendor:       "AMD",
+			Backend:      "HIP",
+			TotalVRAMMB:  totalMB,
+			FreeVRAMMB:   freeMB,
+			TemperatureC: tempC,
+			PowerDrawW:   powerDrawW,
+			PowerLimitW:  powerLimitW,
+			Enabled:      true,
+		}
+		reports = append(reports, GPUHealthReport{
+			Device:           dev,
+			Status:           status,
+			FreeVRAMMeasured: freeMeasured,
+			Advisories:       advisories,
+		})
+	}
+	return reports
+}
+
+func readSysfsInt64(path string) (int64, bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
 }
 
 func (t *TelemetryCollector) queryNvidiaSMI(ctx context.Context) ([]GPUHealthReport, error) {
