@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: Apache-2.0
+# RayFlock Headless Linux GPU Worker (NVIDIA Blackwell/RTX OptiX+Vulkan & AMD ROCm/Vulkan)
+#
+# Prerequisites:
+#   sudo useradd --system --home-dir /var/lib/rayflock --shell /usr/sbin/nologin -G video,render rayflock
+#   sudo systemctl enable --now nvidia-persistenced.service   # Recommended on NVIDIA nodes
+#   sudo cp deploy/linux/rayflock-worker.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now rayflock-worker.service
+#
+# Optional /etc/rayflock/worker.env overrides:
+#   RAYFLOCK_MANAGER_URL=https://192.168.8.10:8443
+#   RAYFLOCK_BLENDER_BIN=/usr/bin/blender
+#   RAYFLOCK_VRAM_RESERVE_MB=1024
+
+[Unit]
+Description=RayFlock Headless GPU Render Worker
+Documentation=https://github.com/BaiTian6641/RayFlock
+After=network-online.target nvidia-persistenced.service
+Wants=network-online.target nvidia-persistenced.service
+
+[Service]
+Type=simple
+User=rayflock
+Group=rayflock
+SupplementaryGroups=video render
+
+# Auto-provisioned persistent directories (OPTIX_CACHE_PATH survives service restarts)
+StateDirectory=rayflock rayflock/worker
+CacheDirectory=rayflock rayflock/optix
+ConfigurationDirectory=rayflock
+RuntimeDirectory=rayflock-worker
+
+# Mandatory headless GPU & anti-software-rasterizer guards (zero Xvfb; exit 78 on swrast)
+UnsetEnvironment=DISPLAY WAYLAND_DISPLAY
+Environment="VK_LOADER_DRIVERS_DISABLE=*lavapipe*,*lvp*,*swrast*"
+Environment="OPTIX_CACHE_PATH=/var/cache/rayflock/optix"
+Environment="XDG_CACHE_HOME=/var/cache/rayflock"
+Environment="XDG_CONFIG_HOME=/var/lib/rayflock/worker"
+EnvironmentFile=-/etc/rayflock/worker.env
+
+ExecStart=/usr/local/bin/rayflock worker \
+    --data-dir /var/lib/rayflock/worker
+
+# Give rayflock worker time to gracefully reap Blender process groups (-pgid)
+Restart=on-failure
+RestartSec=5s
+KillMode=mixed
+TimeoutStopSec=90s
+LimitNOFILE=65536
+
+# GPU-safe systemd hardening:
+# - PrivateDevices=no + DevicePolicy=closed + DeviceAllow preserves NVIDIA, DRM render, and AMD KFD nodes.
+# - MemoryDenyWriteExecute=no is REQUIRED because OptiX PTX JIT, CUDA, and Blender Python/LLVM allocate W+X pages.
+PrivateDevices=no
+DevicePolicy=closed
+DeviceAllow=/dev/null rw
+DeviceAllow=/dev/zero rw
+DeviceAllow=/dev/urandom r
+DeviceAllow=/dev/shm rw
+# NVIDIA devices (/dev/nvidia*, /dev/nvidiactl, /dev/nvidia-uvm*, /dev/nvidia-modeset, /dev/nvidia-caps/*)
+DeviceAllow=char-nvidia-frontend rw
+DeviceAllow=char-nvidia-uvm rw
+DeviceAllow=char-nvidia-caps rw
+DeviceAllow=/dev/nvidiactl rw
+DeviceAllow=/dev/nvidia0 rw
+DeviceAllow=/dev/nvidia-uvm rw
+DeviceAllow=/dev/nvidia-uvm-tools rw
+DeviceAllow=/dev/nvidia-modeset rw
+# DRM / Vulkan headless render nodes (/dev/dri/renderD*)
+DeviceAllow=char-drm rw
+DeviceAllow=/dev/dri/renderD128 rw
+# AMD ROCm / HIP compute node (/dev/kfd)
+DeviceAllow=/dev/kfd rw
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+MemoryDenyWriteExecute=no
+ReadWritePaths=/var/lib/rayflock /var/cache/rayflock /dev/shm
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=rayflock-worker
+
+[Install]
+WantedBy=multi-user.target
