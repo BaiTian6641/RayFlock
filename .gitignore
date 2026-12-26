@@ -1,0 +1,32 @@
+# Go
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+coverage.out
+
+# SQLite & local runtime data
+*.db
+*.db-shm
+*.db-wal
+.rayflock/
+work/
+sandboxes/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.egg-info/
+
+# Web UI
+web/node_modules/
+web/dist/
+
+# Blender & OS
+*.blend1
+*.blend2
+.DS_Store
+Thumbs.db
