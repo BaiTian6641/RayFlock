@@ -251,6 +251,21 @@ func (m *memoryStore) CompleteTask(_ context.Context, id string, g int64, token 
 	if err != nil {
 		return false, err
 	}
+	if t.Kind == p.TaskRenderSampleRange {
+		if len(r.Contributions) != 1 {
+			return false, p.ErrInvalidRequest
+		}
+		c := r.Contributions[0]
+		if c.TaskID != id || c.LeaseGeneration != g || c.WorkerID != t.AssignedWorkerID {
+			return false, p.ErrStaleLease
+		}
+		for _, v := range m.ledger[c.JobID] {
+			if v.SampleStart == c.SampleStart {
+				return false, p.ErrConflict
+			}
+		}
+		m.ledger[c.JobID] = append(m.ledger[c.JobID], c)
+	}
 	t.State = p.TaskCompleted
 	t.PeakVRAMMB = r.PeakVRAMMB
 	t.DurationMS = r.DurationMS
@@ -262,20 +277,6 @@ func (m *memoryStore) CompleteTask(_ context.Context, id string, g int64, token 
 			m.tasks[key] = other
 		}
 	}
-	return false, nil
-}
-func (m *memoryStore) RecordSampleContribution(_ context.Context, c p.SampleContribution) (bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.tasks[c.TaskID].LeaseGeneration != c.LeaseGeneration {
-		return false, p.ErrStaleLease
-	}
-	for _, v := range m.ledger[c.JobID] {
-		if v.SampleStart == c.SampleStart {
-			return false, p.ErrConflict
-		}
-	}
-	m.ledger[c.JobID] = append(m.ledger[c.JobID], c)
 	return false, nil
 }
 func (m *memoryStore) ListSampleContributions(_ context.Context, id string, _ int) ([]p.SampleContribution, error) {

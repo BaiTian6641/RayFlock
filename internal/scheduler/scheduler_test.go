@@ -70,6 +70,10 @@ func msg(t *p.Task, kind string) p.WorkerClientMsg {
 func done(task *p.Task) p.WorkerClientMsg {
 	m := msg(task, "task_complete")
 	m.Completion = &p.TaskCompletion{OutputBlobSHA256: digest(task.TaskID), DurationMS: 1000}
+	if task.Kind == p.TaskRenderSampleRange {
+		m.Completion.Contributions = []p.SampleContribution{{FrameNum: task.FrameNum, SampleStart: task.SampleStart,
+			SampleCount: task.SampleCount, EXRBlobSHA256: m.Completion.OutputBlobSHA256}}
+	}
 	return m
 }
 func failure(task *p.Task, class p.ErrorClass) p.WorkerClientMsg {
@@ -305,9 +309,11 @@ func TestLeaseFencing(t *testing.T) {
 	progress := msg(old, "task_progress")
 	progress.Progress = &p.TaskProgress{TaskID: old.TaskID, LeaseGeneration: old.LeaseGeneration}
 	must(t, s.OnWorkerMessage(ctx, "a", progress))
-	m.clock.Advance(11 * time.Second)
-	if err := s.OnWorkerMessage(ctx, "a", done(old)); !errors.Is(err, p.ErrStaleLease) {
-		t.Fatal(err)
+	m.clock.Advance(10 * time.Second)
+	for _, late := range []p.WorkerClientMsg{h, progress, failure(old, p.ErrClassCanceled), done(old)} {
+		if err := s.OnWorkerMessage(ctx, "a", late); !errors.Is(err, p.ErrStaleLease) {
+			t.Fatal(late.Type, err)
+		}
 	}
 	s.OnWorkerDisconnected(ctx, "a")
 	b := connect(t, s, worker("b", 24000, 10))
@@ -326,6 +332,10 @@ func TestLeaseFencing(t *testing.T) {
 		}
 	}
 	forged := done(next)
+	forged.Completion.Contributions = nil
+	if err := s.OnWorkerMessage(ctx, "b", forged); !errors.Is(err, p.ErrInvalidRequest) {
+		t.Fatal("accepted empty contribution", err)
+	}
 	forged.Completion.Contributions = []p.SampleContribution{{SampleStart: 7, SampleCount: 999}}
 	if err := s.OnWorkerMessage(ctx, "b", forged); !errors.Is(err, p.ErrInvalidRequest) {
 		t.Fatal(err)
@@ -389,7 +399,9 @@ func TestHedgeAndFinalize(t *testing.T) {
 func TestConcurrentFrameWinners(t *testing.T) {
 	ctx := t.Context()
 	s, m := setup(t)
-	a := connect(t, s, worker("a", 24000, 60))
+	w := worker("a", 24000, 60)
+	w.ThroughputEMA["CYCLES:frames_per_min"] = 60
+	a := connect(t, s, w)
 	b := connect(t, s, worker("b", 24000, 60))
 	r := request()
 	r.Mode = p.JobModeAnimationPool
@@ -427,6 +439,44 @@ func TestConcurrentFrameWinners(t *testing.T) {
 	}
 	if wins != 1 || len(m.artifacts[j.JobID]) != 1 || m.jobs[j.JobID].CompletedFrames != 1 {
 		t.Fatal("duplicate logical frame")
+	}
+}
+
+func TestHedgeThresholdUsesMatchingUnits(t *testing.T) {
+	w := worker("w", 24000, 1000)
+	workers := []p.WorkerRecord{w}
+	v := &jobView{job: p.Job{Engine: p.EngineCycles}}
+	task := p.Task{TaskID: "task", AssignedWorkerID: "w", Kind: p.TaskRenderFrame, SampleCount: 200}
+	if straggler(task, v, workers, time.Hour) {
+		t.Fatal("sample rate used as a frame rate")
+	}
+	w.ThroughputEMA["CYCLES:frames_per_min"] = 12
+	checkThreshold := func(at time.Duration) {
+		t.Helper()
+		if straggler(task, v, workers, at) || !straggler(task, v, workers, at+time.Millisecond) {
+			t.Fatalf("%s hedge threshold should be strictly above %s", task.Kind, at)
+		}
+	}
+	checkThreshold(12500 * time.Millisecond) // 2.5 × 60/12 seconds
+	task.Kind = p.TaskRenderSampleRange
+	checkThreshold(500 * time.Millisecond) // 2.5 × 200/1000 seconds
+	delete(w.ThroughputEMA, "CYCLES")
+	if straggler(task, v, workers, time.Hour) {
+		t.Fatal("frame rate used as a sample rate")
+	}
+}
+
+func TestClusterPredictionIgnoresFrameRates(t *testing.T) {
+	s, _ := setup(t)
+	for _, id := range []string{"a", "b"} {
+		w := worker(id, 24000, 0)
+		w.ThroughputEMA["CYCLES:frames_per_min"] = 120
+		connect(t, s, w)
+	}
+	r := request()
+	r.Spec.PreferCluster = false
+	if j := submit(t, s, r); j.Mode != p.JobModeStillSingle {
+		t.Fatal("frame rates influenced sample speed prediction", j.Mode)
 	}
 }
 
@@ -491,8 +541,12 @@ func TestRunLoop(t *testing.T) {
 
 type interruptedStore struct{ *memoryStore }
 
-func (m interruptedStore) RecordSampleContribution(context.Context, p.SampleContribution) (bool, error) {
-	return false, errInterrupted
+func (m interruptedStore) ListSampleContributions(ctx context.Context, id string, frame int) ([]p.SampleContribution, error) {
+	rows, err := m.memoryStore.ListSampleContributions(ctx, id, frame)
+	if len(rows) > 0 {
+		return nil, errInterrupted
+	}
+	return rows, err
 }
 func (m interruptedStore) InsertArtifact(context.Context, p.Artifact) error { return errInterrupted }
 
@@ -511,6 +565,9 @@ func TestRecoveryAfterTaskCommit(t *testing.T) {
 	if err := s.OnWorkerMessage(ctx, "w", done(first)); !errors.Is(err, errInterrupted) {
 		t.Fatal(err)
 	}
+	if len(m.ledger[j.JobID]) != 1 || m.tasks[first.TaskID].State != p.TaskCompleted {
+		t.Fatal("completion and ledger did not commit together")
+	}
 	// Restart with the same durable rows but no in-memory state.
 	s = New(m, nil, WithClock(m.clock.Now))
 	ch = connect(t, s, worker("w", 24000, 10))
@@ -528,5 +585,29 @@ func TestRecoveryAfterTaskCommit(t *testing.T) {
 	result := m.jobs[j.JobID]
 	if result.State != p.JobCompleted || result.FinalArtifactID == "" || len(m.pins) > 0 || len(m.artifacts[j.JobID]) != 1 {
 		t.Fatal(result)
+	}
+}
+
+func TestRecoveryNeverReconstructsMissingContributions(t *testing.T) {
+	ctx := t.Context()
+	s, m := setup(t)
+	ch := connect(t, s, worker("w", 24000, 10))
+	r := request()
+	r.Spec.Samples = 32
+	j := submit(t, s, r)
+	must(t, s.Tick(ctx))
+	task := *recv(t, ch, "assign_task").Task
+	row := p.SampleContribution{JobID: j.JobID, FrameNum: task.FrameNum, SampleCount: task.SampleCount,
+		WorkerID: "w", TaskID: task.TaskID, LeaseGeneration: task.LeaseGeneration, EXRBlobSHA256: digest(task.TaskID)}
+	m.ledger[j.JobID] = []p.SampleContribution{row}
+	must(t, s.Tick(ctx))
+	if m.jobs[j.JobID].CompletedSamples != 0 || len(m.order) != 1 {
+		t.Fatal("provisional contribution triggered progress or merge")
+	}
+	delete(m.ledger, j.JobID)
+	task.State, task.OutputBlobSHA256 = p.TaskCompleted, row.EXRBlobSHA256
+	m.tasks[task.TaskID] = task
+	if err := s.Tick(ctx); !errors.Is(err, p.ErrConflict) || len(m.ledger[j.JobID]) != 0 || len(m.order) != 1 {
+		t.Fatal("missing contribution should block finalization", err)
 	}
 }

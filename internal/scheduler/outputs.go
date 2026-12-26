@@ -9,54 +9,50 @@ import (
 	"github.com/BaiTian6641/RayFlock/internal/protocol"
 )
 
-// ledger also repairs an interrupted split Store commit. A completed task
-// contains the fenced owner, generation, immutable output digest and interval.
-// Never infer a contribution from an active lease or from a worker checkpoint.
+// CompleteTask commits the winning lease and its contribution together.
+// Recovery can verify that pair, but cannot reconstruct a missing EXR row.
 func (s *Scheduler) ledger(ctx context.Context, v *jobView) ([]protocol.SampleContribution, error) {
 	j := v.job
 	rows, err := s.store.ListSampleContributions(ctx, j.JobID, j.Spec.FrameStart)
 	if err != nil {
 		return nil, err
 	}
-	byStart := make(map[int]protocol.SampleContribution, len(rows))
+	byTask := make(map[string]protocol.SampleContribution, len(rows))
 	for _, c := range rows {
-		byStart[c.SampleStart] = c
+		if _, exists := byTask[c.TaskID]; exists {
+			return nil, protocol.ErrConflict
+		}
+		byTask[c.TaskID] = c
 	}
-	changed := false
+	winners := make([]protocol.SampleContribution, 0, len(rows))
 	for _, t := range v.tasks {
-		if t.Kind != protocol.TaskRenderSampleRange || t.State != protocol.TaskCompleted {
+		if t.Kind != protocol.TaskRenderSampleRange {
 			continue
 		}
-		if c, ok := byStart[t.SampleStart]; ok {
-			if c.TaskID != t.TaskID || c.LeaseGeneration != t.LeaseGeneration || c.SampleCount != t.SampleCount ||
-				(t.OutputBlobSHA256 != "" && t.OutputBlobSHA256 != c.EXRBlobSHA256) {
-				return nil, protocol.ErrStaleLease
+		c, ok := byTask[t.TaskID]
+		if !ok {
+			if t.State == protocol.TaskCompleted {
+				return nil, fmt.Errorf("%w: missing contribution for task %s", protocol.ErrConflict, t.TaskID)
 			}
 			continue
 		}
-		var c protocol.SampleContribution
-		if v.reported != nil && v.reported.TaskID == t.TaskID {
-			c = *v.reported
-		} else {
-			if t.AssignedWorkerID == "" || t.LeaseGeneration <= 0 {
-				return nil, protocol.ErrStaleLease
-			}
-			c, err = s.contribution(t, protocol.TaskCompletion{OutputBlobSHA256: t.OutputBlobSHA256})
-			if err != nil {
-				return nil, err
-			}
+		delete(byTask, t.TaskID)
+		if c.LeaseGeneration != t.LeaseGeneration || c.WorkerID != t.AssignedWorkerID ||
+			c.SampleStart != t.SampleStart || c.SampleCount != t.SampleCount || c.FrameNum != t.FrameNum {
+			return nil, protocol.ErrStaleLease
 		}
-		if _, err = s.store.RecordSampleContribution(ctx, c); err != nil {
-			return nil, err
+		if active(t) {
+			continue // Standalone writes cannot advance progress or start a merge.
 		}
-		byStart[c.SampleStart] = c
-		changed = true
+		if t.State != protocol.TaskCompleted || t.OutputBlobSHA256 != c.EXRBlobSHA256 {
+			return nil, protocol.ErrStaleLease
+		}
+		winners = append(winners, c)
 	}
-	if changed {
-		// Only the authoritative list can be sent to the finalizer.
-		return s.store.ListSampleContributions(ctx, j.JobID, j.Spec.FrameStart)
+	if len(byTask) != 0 {
+		return nil, protocol.ErrConflict
 	}
-	return rows, nil
+	return winners, nil
 }
 
 func (s *Scheduler) recoverFinal(ctx context.Context, v *jobView) (string, error) {

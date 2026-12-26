@@ -97,6 +97,9 @@ func (s *SQLiteStore) UpdateSessionState(ctx context.Context, sessionID string, 
 		if err != nil {
 			return err
 		}
+		if sess.State == protocol.SessionClosed || sess.State == protocol.SessionExpired {
+			return protocol.ErrStaleLease
+		}
 
 		if patch.State != nil {
 			sess.State = *patch.State
@@ -148,6 +151,7 @@ func (s *SQLiteStore) UpdateSessionState(ctx context.Context, sessionID string, 
 			); err != nil {
 				return mapSQLiteErr(err)
 			}
+			return releasePinsTx(ctx, conn, "session", sessionID)
 		}
 		return nil
 	})

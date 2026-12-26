@@ -51,7 +51,7 @@ func (s *Scheduler) message(ctx context.Context, id string, m protocol.WorkerCli
 		return "", err
 	}
 	if !active(t) || t.AssignedWorkerID != id || t.LeaseGeneration != m.LeaseGen || t.LeaseToken != m.LeaseToken ||
-		(t.LeaseExpiresAt != nil && s.now().After(*t.LeaseExpiresAt)) {
+		t.LeaseExpiresAt == nil || !s.now().Before(*t.LeaseExpiresAt) {
 		return "", protocol.ErrStaleLease
 	}
 	j, err := s.store.GetJob(ctx, t.JobID)
@@ -115,12 +115,14 @@ func (s *Scheduler) fail(ctx context.Context, j protocol.Job, t protocol.Task, f
 	default:
 		return protocol.ErrInvalidRequest
 	}
-	f.NoStrike = f.ErrorClass == protocol.ErrClassUserYield || f.ErrorClass == protocol.ErrClassCanceled
+	// CANCELED is already penalty-free in the store. Only release() may
+	// mark it NoStrike to retire a lease past the worker's deadline.
+	f.NoStrike = f.ErrorClass == protocol.ErrClassUserYield
 	quarantined, err := s.store.FailTaskAndRecordStrike(ctx, t.TaskID, t.LeaseGeneration, t.LeaseToken, f)
 	if err != nil {
 		return err
 	}
-	if !f.NoStrike {
+	if !f.NoStrike && f.ErrorClass != protocol.ErrClassCanceled {
 		if s.strikes[j.JobID] == nil {
 			s.strikes[j.JobID] = make(map[string]int)
 		}
@@ -152,22 +154,21 @@ func (s *Scheduler) fail(ctx context.Context, j protocol.Job, t protocol.Task, f
 // owner and fencing information come from the Manager's claimed task.
 func (s *Scheduler) contribution(t protocol.Task, r protocol.TaskCompletion) (protocol.SampleContribution, error) {
 	c := protocol.SampleContribution{EXRBlobSHA256: r.OutputBlobSHA256}
-	if len(r.Contributions) > 1 {
+	if len(r.Contributions) != 1 {
 		return c, protocol.ErrInvalidRequest
 	}
-	if len(r.Contributions) == 1 {
-		v := r.Contributions[0]
-		if (v.JobID != "" && v.JobID != t.JobID) || (v.WorkerID != "" && v.WorkerID != t.AssignedWorkerID) ||
-			(v.TaskID != "" && v.TaskID != t.TaskID) || (v.LeaseGeneration != 0 && v.LeaseGeneration != t.LeaseGeneration) {
-			return c, protocol.ErrStaleLease
-		}
-		if v.SampleStart != t.SampleStart || v.SampleCount != t.SampleCount || v.FrameNum != t.FrameNum {
-			return c, protocol.ErrInvalidRequest
-		}
-		c.Passes = v.Passes
-		if v.EXRBlobSHA256 != "" {
-			c.EXRBlobSHA256 = v.EXRBlobSHA256
-		}
+	v := r.Contributions[0]
+	if (v.JobID != "" && v.JobID != t.JobID) || (v.WorkerID != "" && v.WorkerID != t.AssignedWorkerID) ||
+		(v.TaskID != "" && v.TaskID != t.TaskID) || (v.LeaseGeneration != 0 && v.LeaseGeneration != t.LeaseGeneration) {
+		return c, protocol.ErrStaleLease
+	}
+	if v.SampleStart != t.SampleStart || v.SampleCount != t.SampleCount || v.FrameNum != t.FrameNum ||
+		(v.EXRBlobSHA256 != "" && r.OutputBlobSHA256 != "" && v.EXRBlobSHA256 != r.OutputBlobSHA256) {
+		return c, protocol.ErrInvalidRequest
+	}
+	c.Passes = v.Passes
+	if v.EXRBlobSHA256 != "" {
+		c.EXRBlobSHA256 = v.EXRBlobSHA256
 	}
 	if !protocol.IsValidSHA256Hex(c.EXRBlobSHA256) {
 		return c, protocol.ErrInvalidRequest
@@ -200,7 +201,6 @@ func (s *Scheduler) complete(ctx context.Context, j protocol.Job, t protocol.Tas
 		}
 		r.Contributions = []protocol.SampleContribution{c}
 		r.OutputBlobSHA256 = c.EXRBlobSHA256
-		v.reported = &c
 	} else if len(r.Contributions) > 0 {
 		return protocol.ErrInvalidRequest
 	}

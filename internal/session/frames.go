@@ -19,6 +19,7 @@ type frameHub struct {
 
 type stream struct {
 	workerID   string
+	ready      bool
 	epoch, rev uint64
 	expiry     time.Time
 	subs       map[*subscription]struct{}
@@ -56,7 +57,8 @@ func (h *frameHub) track(s protocol.WarmSession) {
 		st = &stream{subs: make(map[*subscription]struct{})}
 		h.streams[s.SessionID] = st
 	}
-	if st.workerID != s.AssignedWorkerID || st.epoch != s.Epoch || st.rev != s.LatestRev {
+	ready := s.State == protocol.SessionWarm || s.State == protocol.SessionRendering
+	if !ready || st.workerID != s.AssignedWorkerID || st.epoch != s.Epoch || st.rev != s.LatestRev {
 		for sub := range st.subs {
 			select {
 			case <-sub.frames:
@@ -64,7 +66,7 @@ func (h *frameHub) track(s protocol.WarmSession) {
 			}
 		}
 	}
-	st.workerID = s.AssignedWorkerID
+	st.workerID, st.ready = s.AssignedWorkerID, ready
 	st.epoch, st.rev, st.expiry = s.Epoch, s.LatestRev, s.LeaseExpiresAt
 }
 
@@ -147,7 +149,8 @@ func (c *Coordinator) handleFrame(workerID, id string, raw []byte) bool {
 	st := h.streams[id]
 	// Reject unsolicited future revisions as well as stale ones. Only a
 	// committed diff or snapshot can move the viewport forward.
-	if st == nil || (workerID != "" && st.workerID != workerID) || uint64(epoch) != st.epoch || rev != st.rev || !c.now().Before(st.expiry) || len(st.subs) == 0 {
+	if st == nil || !st.ready || (workerID != "" && st.workerID != workerID) ||
+		uint64(epoch) != st.epoch || rev != st.rev || !c.now().Before(st.expiry) || len(st.subs) == 0 {
 		return false
 	}
 	buf := bytes.Clone(raw)

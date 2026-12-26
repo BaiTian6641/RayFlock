@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/BaiTian6641/RayFlock/internal/cas"
 	p "github.com/BaiTian6641/RayFlock/internal/protocol"
@@ -106,6 +107,10 @@ func TestSessionConflictRetryResolutionAndOwnership(t *testing.T) {
 	must(t, err)
 	defer unsubscribe()
 	raw := frame(t, 1, 0, 9)
+	if c.HandleWorkerFrameFrom("w", s.SessionID, raw) {
+		t.Fatal("frame accepted while provisioning")
+	}
+	warm(t, c, s.SessionID)
 	for _, w := range []string{"", "preferred", "other"} {
 		if c.HandleWorkerFrameFrom(w, s.SessionID, raw) || len(frames) != 0 {
 			t.Fatal("accepted spoofed frame", w)
@@ -118,5 +123,171 @@ func TestSessionConflictRetryResolutionAndOwnership(t *testing.T) {
 	}
 	if !c.HandleWorkerFrameFrom("w", s.SessionID, raw) || !bytes.Equal(receive(t, frames), raw) {
 		t.Fatal("dropped owner frame")
+	}
+}
+
+func TestSessionCodecNegotiation(t *testing.T) {
+	ctx := t.Context()
+	c, m, ch := setup()
+	r := request()
+	r.Codec = "HDR"
+	if _, err := c.CreateSession(ctx, r, "artist"); !errors.Is(err, p.ErrInvalidRequest) ||
+		len(m.sessions) != 0 || len(m.pins) != 0 || len(ch) != 0 {
+		t.Fatal("invalid codec had side effects", err)
+	}
+	for _, tc := range []struct{ in, want string }{
+		{"", "WEBP_SDR8"}, {" rgba16f_zstd ", "RGBA16F_ZSTD"}, {"rgba8_raw", "RGBA8_RAW"}, {"PNG_SDR8", "PNG_SDR8"},
+	} {
+		r.Codec = tc.in
+		s, err := c.CreateSession(ctx, r, "artist")
+		must(t, err)
+		start := receive(t, ch)
+		if start.Type != "start_session" || start.SessionCodec != tc.want || start.Job == nil || start.Diff == nil {
+			t.Fatal(tc, start)
+		}
+		must(t, c.CloseSession(ctx, s.SessionID, "done"))
+		if receive(t, ch).Type != "stop_session" {
+			t.Fatal("missing session stop")
+		}
+	}
+}
+
+func TestWorkerTerminalEventsReleaseReservation(t *testing.T) {
+	ctx := t.Context()
+	db, err := sqlitestore.Open(filepath.Join(t.TempDir(), "terminal.db"))
+	must(t, err)
+	defer func() { _ = db.Close() }()
+	must(t, db.UpsertWorker(ctx, worker("w", 100)))
+	r := request()
+	for _, hash := range r.CASHashes {
+		must(t, db.RecordBlob(ctx, p.BlobMeta{SHA256: hash, Codec: p.CodecIdentity}))
+	}
+	ch := make(chan p.WorkerServerMsg, 8)
+	c := New(db, func(_ string, msg p.WorkerServerMsg) error { ch <- msg; return nil }, WithCoalesceWindow(time.Hour))
+	for _, tc := range []struct {
+		name    string
+		started bool
+		event   p.SessionEvent
+	}{
+		{"startup", false, p.SessionEvent{Type: "error", State: p.SessionClosed, Message: "could not start Blender"}},
+		{"startup before ready", false, p.SessionEvent{Type: "error", Message: "startup failed"}},
+		{"crash with pending edit", true, p.SessionEvent{Type: "error", State: p.SessionClosed, Message: "warm session exited unexpectedly"}},
+		{"unexpected exit without state", true, p.SessionEvent{Type: "error", Message: "warm session exited unexpectedly"}},
+		{"closed", true, p.SessionEvent{Type: "closed", Rev: 1, Message: "worker stopped"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := create(t, c, ch)
+			if tc.started {
+				warm(t, c, id)
+			}
+			frames, ctrl, stop, err := c.SubscribeFrames(ctx, id)
+			must(t, err)
+			defer stop()
+			must(t, c.ApplyDiff(ctx, id, camera(1)))
+			raw := frame(t, 1, 1, 8)
+			if c.HandleWorkerFrameFrom("w", id, raw) != tc.started {
+				t.Fatal("readiness mismatch")
+			}
+			ev := tc.event
+			ev.SessionID, ev.Epoch = id, 1
+			if err := c.HandleWorkerEvent(ctx, "other", ev); !errors.Is(err, p.ErrForbidden) {
+				t.Fatal("accepted spoofed event", err)
+			}
+			if _, err := c.RenewLease(ctx, id); err != nil {
+				t.Fatal("spoofed event closed the session", err)
+			}
+			must(t, c.HandleWorkerEvent(ctx, "w", ev))
+			got := receive(t, ctrl)
+			if got.Type != ev.Type || got.State != p.SessionClosed || got.Message != ev.Message || got.SessionID != id {
+				t.Fatal("lost terminal event", got)
+			}
+			if _, ok := <-ctrl; ok {
+				t.Fatal("control stream remained open")
+			}
+			if _, ok := <-frames; ok || c.HandleWorkerFrameFrom("w", id, raw) {
+				t.Fatal("late or buffered frame delivered after shutdown")
+			}
+			if len(c.pending) != 0 || len(c.hub.streams) != 0 || len(ch) != 0 {
+				t.Fatal("worker termination left pending work")
+			}
+			if _, err := c.RenewLease(ctx, id); !errors.Is(err, p.ErrStaleLease) {
+				t.Fatal("renewed a dead session", err)
+			}
+			sess, err := db.GetSession(ctx, id)
+			must(t, err)
+			if sess.State != p.SessionClosed {
+				t.Fatal(sess.State)
+			}
+			// A late heartbeat from the old worker must not restore its reservation.
+			must(t, db.UpdateWorkerHeartbeat(ctx, "w", p.WorkerHeartbeat{Status: p.WorkerReady, ActiveSessionID: id}))
+			w, err := db.GetWorker(ctx, "w")
+			must(t, err)
+			if w.ActiveSessionID != "" {
+				t.Fatal("retained reservation", w.ActiveSessionID)
+			}
+			blobs, err := db.HasBlobs(ctx, r.CASHashes)
+			must(t, err)
+			for _, h := range r.CASHashes {
+				if blobs[h].RefPinCount != 0 {
+					t.Fatal("retained session pin", h)
+				}
+			}
+		})
+	}
+}
+
+func TestWorkerPatchErrorAndFrameBarrier(t *testing.T) {
+	ctx := t.Context()
+	clock := testutil.NewFakeClock(time.Time{})
+	c, m, ch := setup(WithClock(clock.Now), WithCoalesceWindow(0))
+	first := create(t, c, ch)
+	warm(t, c, first)
+	old, _, stop, err := c.SubscribeFrames(ctx, first)
+	must(t, err)
+	defer stop()
+	raw := frame(t, 1, 0, 5)
+	if !c.HandleWorkerFrameFrom("w", first, raw) {
+		t.Fatal("warm frame rejected")
+	}
+	must(t, c.CloseSession(ctx, first, "done"))
+	if receive(t, ch).Type != "stop_session" {
+		t.Fatal("missing stop")
+	}
+	if _, ok := <-old; ok {
+		t.Fatal("queued frame survived close")
+	}
+
+	second := create(t, c, ch)
+	frames, ctrl, unsub, err := c.SubscribeFrames(ctx, second)
+	must(t, err)
+	defer unsub()
+	if c.HandleWorkerFrameFrom("w", first, raw) || c.HandleWorkerFrameFrom("w", second, raw) {
+		t.Fatal("old frame crossed session boundary")
+	}
+	must(t, c.ApplyDiff(ctx, second, camera(1)))
+	_, err = c.RenewLease(ctx, second)
+	must(t, err)
+	raw = frame(t, 1, 1, 9)
+	if c.HandleWorkerFrameFrom("w", second, raw) {
+		t.Fatal("early edit or renewal bypassed warm barrier")
+	}
+	// Worker readiness can arrive at the original launch revision.
+	warm(t, c, second)
+	if receive(t, ctrl).Type != "state_changed" || m.sessions[second].CompletedRev != 0 {
+		t.Fatal("startup acknowledged a queued revision")
+	}
+	ev := p.SessionEvent{SessionID: second, Type: "error", Epoch: 1, Rev: 1, Message: "invalid light name"}
+	must(t, c.HandleWorkerEvent(ctx, "w", ev))
+	if receive(t, ctrl).Message != ev.Message || len(m.pins[second]) == 0 {
+		t.Fatal("recoverable patch failure closed session")
+	}
+	until, err := c.RenewLease(ctx, second)
+	must(t, err)
+	if !c.HandleWorkerFrameFrom("w", second, raw) || !bytes.Equal(receive(t, frames), raw) {
+		t.Fatal("live session stopped delivering frames")
+	}
+	clock.Set(until)
+	if c.HandleWorkerFrameFrom("w", second, raw) {
+		t.Fatal("expired session accepted a frame before the sweep")
 	}
 }

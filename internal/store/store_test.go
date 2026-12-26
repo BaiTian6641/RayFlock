@@ -545,6 +545,7 @@ func TestFencingTokenStaleLeaseAndSampleContributions(t *testing.T) {
 
 	ready, err := st.CompleteTask(ctx, tB.TaskID, tB.LeaseGeneration, tB.LeaseToken, protocol.TaskCompletion{
 		OutputBlobSHA256: exr1,
+		Contributions:    []protocol.SampleContribution{c1},
 		PeakVRAMMB:       8192,
 		DurationMS:       1200,
 		SamplesPerSec:    53.3,

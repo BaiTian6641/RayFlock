@@ -2,7 +2,6 @@
 package cas
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -45,15 +44,8 @@ func ResolveManifest(ctx context.Context, blobs contracts.BlobStore, hash string
 	if err := protocol.ValidateManifest(m); err != nil {
 		return nil, nil, err
 	}
-	if inline != nil {
-		want, err := json.Marshal(m)
-		if err != nil {
-			return nil, nil, err
-		}
-		got, err := json.Marshal(inline)
-		if err != nil || !bytes.Equal(got, want) {
-			return nil, nil, fmt.Errorf("%w: inline manifest differs from CAS", protocol.ErrInvalidRequest)
-		}
+	if inline != nil && !protocol.ManifestsEqual(m, *inline) {
+		return nil, nil, fmt.Errorf("%w: inline manifest differs from CAS", protocol.ErrInvalidRequest)
 	}
 	pins := []string{hash}
 	seen := map[string]bool{hash: true}
