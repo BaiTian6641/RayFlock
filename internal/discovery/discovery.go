@@ -256,7 +256,7 @@ func (d *MDNSDiscoverer) Discover(ctx context.Context, timeout time.Duration) ([
 		}
 		return nil, fmt.Errorf("mdns open udp socket: %w", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	svc := serviceFQDN()
 	query := BuildPTRQuery(svc)
@@ -275,10 +275,7 @@ func (d *MDNSDiscoverer) Discover(ctx context.Context, timeout time.Duration) ([
 
 	var peers []PeerInfo
 	buf := make([]byte, 4096)
-	for {
-		if browseCtx.Err() != nil {
-			break
-		}
+	for browseCtx.Err() == nil {
 		n, _, err := conn.ReadFromUDP(buf)
 		if err != nil {
 			var ne net.Error

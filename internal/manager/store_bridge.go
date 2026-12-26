@@ -30,7 +30,7 @@ func (m *mergeAwareStore) ClaimNextTask(ctx context.Context, req protocol.TaskCl
 	m.claimMu.Lock()
 	defer m.claimMu.Unlock()
 
-	mergingJobs, err := m.Store.ListJobs(ctx, protocol.JobFilter{
+	mergingJobs, err := m.ListJobs(ctx, protocol.JobFilter{
 		States: []protocol.JobState{protocol.JobMerging},
 	})
 	if err != nil || len(mergingJobs) == 0 {
@@ -41,11 +41,11 @@ func (m *mergeAwareStore) ClaimNextTask(ctx context.Context, req protocol.TaskCl
 	mergeReq.AllowedTaskKinds = []protocol.TaskKind{protocol.TaskFinalizeMerge}
 
 	for _, j := range mergingJobs {
-		if err := m.Store.UpdateJobState(ctx, j.JobID, protocol.JobRunning, protocol.JobStatePatch{}); err != nil {
+		if err := m.UpdateJobState(ctx, j.JobID, protocol.JobRunning, protocol.JobStatePatch{}); err != nil {
 			continue
 		}
 		claimed, claimErr := m.Store.ClaimNextTask(ctx, mergeReq)
-		_ = m.Store.UpdateJobState(ctx, j.JobID, protocol.JobMerging, protocol.JobStatePatch{})
+		_ = m.UpdateJobState(ctx, j.JobID, protocol.JobMerging, protocol.JobStatePatch{})
 		if claimErr != nil {
 			return nil, claimErr
 		}

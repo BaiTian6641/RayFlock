@@ -263,7 +263,7 @@ func (s *CompanionServer) checkMissingCAS(ctx context.Context, hashes []string) 
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		return nil, fmt.Errorf("cas missing check HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
@@ -280,7 +280,7 @@ func (s *CompanionServer) uploadSingleZstdFile(ctx context.Context, localPath, s
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	pr, pw := io.Pipe()
 	go func() {
@@ -314,7 +314,7 @@ func (s *CompanionServer) uploadSingleZstdFile(ctx context.Context, localPath, s
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		return fmt.Errorf("cas put HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
@@ -348,7 +348,7 @@ func (s *CompanionServer) uploadSingleZstdBytes(ctx context.Context, data []byte
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		return fmt.Errorf("cas put bytes HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
@@ -404,7 +404,7 @@ func (s *CompanionServer) uploadChunkedZstd(ctx context.Context, localPath, targ
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	buf := make([]byte, chunkSize)
 	for idx := 0; idx < totalChunks; idx++ {
@@ -471,7 +471,7 @@ func (s *CompanionServer) uploadChunkedZstd(ctx context.Context, localPath, targ
 	if err != nil {
 		return err
 	}
-	defer cresp.Body.Close()
+	defer func() { _ = cresp.Body.Close() }()
 	if cresp.StatusCode < 200 || cresp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(cresp.Body, 2048))
 		return fmt.Errorf("commit chunked upload HTTP %d: %s", cresp.StatusCode, strings.TrimSpace(string(raw)))
@@ -484,7 +484,7 @@ func hashLocalFile(path string) (string, int64, error) {
 	if err != nil {
 		return "", 0, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	h := sha256.New()
 	n, err := io.Copy(h, f)
 	if err != nil {

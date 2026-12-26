@@ -599,7 +599,7 @@ func (s *Server) handleCASGetBlob(w http.ResponseWriter, r *http.Request) {
 		s.writeDomainError(w, err)
 		return
 	}
-	defer rc.Close()
+	defer func() { _ = rc.Close() }()
 
 	ct := meta.MediaType
 	if ct == "" {
@@ -917,7 +917,7 @@ func (s *Server) handleGetJobArtifact(w http.ResponseWriter, r *http.Request) {
 		s.writeDomainError(w, err)
 		return
 	}
-	defer rc.Close()
+	defer func() { _ = rc.Close() }()
 
 	ct := matched.ContentType
 	if ct == "" {

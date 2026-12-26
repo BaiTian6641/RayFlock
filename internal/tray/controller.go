@@ -550,7 +550,7 @@ func (c *TrayController) SyncToManager(ctx context.Context) error {
 		c.recordSyncResult(false, err.Error())
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))

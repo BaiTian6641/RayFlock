@@ -340,7 +340,7 @@ func (s *CompanionServer) handleClusterStatus(w http.ResponseWriter, r *http.Req
 		writeJSONError(w, http.StatusBadGateway, "MANAGER_UNREACHABLE", err.Error())
 		return
 	}
-	defer nresp.Body.Close()
+	defer func() { _ = nresp.Body.Close() }()
 	if nresp.StatusCode < 200 || nresp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(nresp.Body, 2048))
 		writeJSONError(w, http.StatusBadGateway, "MANAGER_ERROR", fmt.Sprintf("HTTP %d: %s", nresp.StatusCode, strings.TrimSpace(string(raw))))
@@ -442,7 +442,7 @@ func (s *CompanionServer) handleSessionsStart(w http.ResponseWriter, r *http.Req
 		writeJSONError(w, http.StatusBadGateway, "MANAGER_UNREACHABLE", err.Error())
 		return
 	}
-	defer mresp.Body.Close()
+	defer func() { _ = mresp.Body.Close() }()
 	respBody, _ := io.ReadAll(io.LimitReader(mresp.Body, 4<<20))
 	if mresp.StatusCode < 200 || mresp.StatusCode >= 300 {
 		w.Header().Set("Content-Type", "application/json")
@@ -625,7 +625,7 @@ func (s *CompanionServer) proxyManagerJSON(w http.ResponseWriter, ctx context.Co
 		writeJSONError(w, http.StatusBadGateway, "MANAGER_UNREACHABLE", err.Error())
 		return
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, "MANAGER_READ_ERROR", err.Error())

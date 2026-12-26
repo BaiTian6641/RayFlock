@@ -156,7 +156,7 @@ func (e *SubprocessBlenderExecutor) Probe(ctx context.Context) (protocol.NodeCap
 	if err != nil {
 		return caps, err
 	}
-	defer os.RemoveAll(probeDir)
+	defer func() { _ = os.RemoveAll(probeDir) }()
 	probeOutPath := filepath.Join(probeDir, "probe_result.json")
 	probeScript := filepath.Join(e.cfg.ScriptsDir, "runtime", "probe_node.py")
 
@@ -187,7 +187,7 @@ func (e *SubprocessBlenderExecutor) Probe(ctx context.Context) (protocol.NodeCap
 		if serr != nil {
 			return serr
 		}
-		defer sp.Close()
+		defer func() { _ = sp.Close() }()
 		return sp.Wait()
 	}
 
@@ -398,7 +398,7 @@ func (e *SubprocessBlenderExecutor) RunTask(
 		if err != nil {
 			return err
 		}
-		defer sp.Close()
+		defer func() { _ = sp.Close() }()
 
 		var ioWG sync.WaitGroup
 		ioWG.Add(2)
@@ -623,7 +623,7 @@ func (e *SubprocessBlenderExecutor) runSimpleBlenderScript(
 	if err != nil {
 		return err
 	}
-	defer sp.Close()
+	defer func() { _ = sp.Close() }()
 
 	if err := sp.Wait(); err != nil {
 		exitCode, sig := extractExitInfo(err)
@@ -838,7 +838,7 @@ func (h *subprocessWarmSessionHandle) acceptAndReadFrames() {
 	if err != nil {
 		return
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	go func() {
 		<-h.closedCh
 		_ = conn.Close()
@@ -849,7 +849,7 @@ func (h *subprocessWarmSessionHandle) acceptAndReadFrames() {
 func (h *subprocessWarmSessionHandle) readFrameLoop(r io.ReadCloser, closeOnDone bool) {
 	defer h.wg.Done()
 	if closeOnDone && r != nil {
-		defer r.Close()
+		defer func() { _ = r.Close() }()
 	}
 	h.readFramesFromReader(r)
 }
@@ -1005,7 +1005,7 @@ func extractExitInfo(err error) (exitCode int, signalName string) {
 	if errors.As(err, &ee) {
 		exitCode = ee.ExitCode()
 		// WaitStatus string includes signal name on Unix (e.g. "signal: killed").
-		s := ee.ProcessState.String()
+		s := ee.String()
 		if strings.Contains(strings.ToLower(s), "killed") {
 			signalName = "SIGKILL"
 		} else if strings.Contains(strings.ToLower(s), "terminated") {

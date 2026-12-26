@@ -152,7 +152,7 @@ func newUpCmd() *cobra.Command {
 
 					hc, err := buildHTTPClient("", tlsFP, tlsFP == "" && strings.HasPrefix(baseURL, "https://"), 60*time.Second)
 					if err != nil {
-						fmt.Fprintf(errOut, "[up] HTTP client setup failed: %v\n", err)
+						_, _ = fmt.Fprintf(errOut, "[up] HTTP client setup failed: %v\n", err)
 						return
 					}
 
@@ -168,14 +168,14 @@ func newUpCmd() *cobra.Command {
 							HTTPClient:        hc,
 						})
 						if cerr != nil {
-							fmt.Fprintf(errOut, "[up] companion init error: %v\n", cerr)
+							_, _ = fmt.Fprintf(errOut, "[up] companion init error: %v\n", cerr)
 						} else if ep, serr := cs.Start(subCtx); serr != nil {
-							fmt.Fprintf(errOut, "[up] companion start error: %v\n", serr)
+							_, _ = fmt.Fprintf(errOut, "[up] companion start error: %v\n", serr)
 						} else {
 							cleanupMu.Lock()
 							compSrv = cs
 							cleanupMu.Unlock()
-							fmt.Fprintf(out, "  Local Companion: %s (%s)\n", ep.Address, ep.Transport)
+							_, _ = fmt.Fprintf(out, "  Local Companion: %s (%s)\n", ep.Address, ep.Transport)
 						}
 					}
 
@@ -207,7 +207,7 @@ func newUpCmd() *cobra.Command {
 
 						execImpl, perr := buildWorkerExecutor(wid, blenderBin, scriptsDir, cacheDir, vramReserveMB, mockMode, mockProfile)
 						if perr != nil {
-							fmt.Fprintf(errOut, "[up] worker executor error: %v\n", perr)
+							_, _ = fmt.Fprintf(errOut, "[up] worker executor error: %v\n", perr)
 							return
 						}
 
@@ -220,21 +220,21 @@ func newUpCmd() *cobra.Command {
 							HTTPClient:    hc,
 						})
 						if cerr != nil {
-							fmt.Fprintf(errOut, "[up] tray controller error: %v\n", cerr)
+							_, _ = fmt.Fprintf(errOut, "[up] tray controller error: %v\n", cerr)
 							return
 						}
 
 						if !noTray && trayListen != "" {
 							ts, terr := tray.NewTrayServer(ctrl, tray.TrayServerConfig{ListenAddr: trayListen})
 							if terr != nil {
-								fmt.Fprintf(errOut, "[up] tray server init error: %v\n", terr)
+								_, _ = fmt.Fprintf(errOut, "[up] tray server init error: %v\n", terr)
 							} else if trayURL, serr := ts.Start(subCtx); serr != nil {
-								fmt.Fprintf(errOut, "[up] tray server start error: %v\n", serr)
+								_, _ = fmt.Fprintf(errOut, "[up] tray server start error: %v\n", serr)
 							} else {
 								cleanupMu.Lock()
 								traySrv = ts
 								cleanupMu.Unlock()
-								fmt.Fprintf(out, "  Worker Tray UI:  %s\n", trayURL)
+								_, _ = fmt.Fprintf(out, "  Worker Tray UI:  %s\n", trayURL)
 							}
 						}
 
@@ -248,15 +248,15 @@ func newUpCmd() *cobra.Command {
 							HTTPClient:  hc,
 						})
 						if aerr != nil {
-							fmt.Fprintf(errOut, "[up] worker agent init error: %v\n", aerr)
+							_, _ = fmt.Fprintf(errOut, "[up] worker agent init error: %v\n", aerr)
 							return
 						}
-						fmt.Fprintf(out, "  Local Worker:    %s (mode=%s, mock=%v)\n", wid, ctrl.Policy().Mode, mockMode)
+						_, _ = fmt.Fprintf(out, "  Local Worker:    %s (mode=%s, mock=%v)\n", wid, ctrl.Policy().Mode, mockMode)
 						subWG.Add(1)
 						go func() {
 							defer subWG.Done()
 							if err := agent.Run(subCtx); err != nil && !errors.Is(err, context.Canceled) {
-								fmt.Fprintf(errOut, "[up] local worker stopped: %v\n", err)
+								_, _ = fmt.Fprintf(errOut, "[up] local worker stopped: %v\n", err)
 							}
 						}()
 					}
@@ -347,7 +347,7 @@ func newWorkerCmd() *cobra.Command {
 					return fmt.Errorf("worker join exchange failed: %w", err)
 				}
 				bearerToken = tok
-				fmt.Fprintf(cmd.OutOrStdout(), "Joined Manager as %s (received worker credential)\n", workerID)
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Joined Manager as %s (received worker credential)\n", workerID)
 			}
 
 			initPol := tray.DefaultPolicy()
@@ -421,8 +421,8 @@ func newWorkerCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				defer traySrv.Close()
-				fmt.Fprintf(cmd.OutOrStdout(), "Worker Tray Control UI: %s\n", trayURL)
+				defer func() { _ = traySrv.Close() }()
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Worker Tray Control UI: %s\n", trayURL)
 			}
 
 			execImpl, err := buildWorkerExecutor(workerID, blenderBin, scriptsDir, cacheDir, vramReserveMB, mockMode, mockProfile)
@@ -443,7 +443,7 @@ func newWorkerCmd() *cobra.Command {
 				return err
 			}
 
-			fmt.Fprintf(cmd.OutOrStdout(), "Starting RayFlock Worker %s -> %s (mode=%s, mock=%v)\n",
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Starting RayFlock Worker %s -> %s (mode=%s, mock=%v)\n",
 				workerID, baseURL, ctrl.Policy().Mode, mockMode)
 			err = agent.Run(ctx)
 			if errors.Is(err, context.Canceled) {
@@ -516,19 +516,19 @@ func newCompanionCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			defer srv.Close()
+			defer func() { _ = srv.Close() }()
 
 			if asJSON {
 				if err := writeJSONOut(cmd.OutOrStdout(), ep); err != nil {
 					return err
 				}
 			} else {
-				fmt.Fprintf(cmd.OutOrStdout(), "RayFlock Local Companion listening:\n")
-				fmt.Fprintf(cmd.OutOrStdout(), "  Transport:  %s\n", ep.Transport)
-				fmt.Fprintf(cmd.OutOrStdout(), "  Address:    %s\n", ep.Address)
-				fmt.Fprintf(cmd.OutOrStdout(), "  IPC Token:  %s\n", ep.Token)
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "RayFlock Local Companion listening:\n")
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Transport:  %s\n", ep.Transport)
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Address:    %s\n", ep.Address)
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  IPC Token:  %s\n", ep.Token)
 				if ep.SecretFilePath != "" {
-					fmt.Fprintf(cmd.OutOrStdout(), "  Token File: %s\n", ep.SecretFilePath)
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Token File: %s\n", ep.SecretFilePath)
 				}
 			}
 
@@ -610,13 +610,13 @@ func newTrayCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			defer srv.Close()
+			defer func() { _ = srv.Close() }()
 
-			fmt.Fprintf(cmd.OutOrStdout(), "RayFlock Worker Tray running:\n")
-			fmt.Fprintf(cmd.OutOrStdout(), "  Dashboard:   %s\n", trayURL)
-			fmt.Fprintf(cmd.OutOrStdout(), "  Worker ID:   %s\n", workerID)
-			fmt.Fprintf(cmd.OutOrStdout(), "  Policy File: %s (mode 0600)\n", policyFile)
-			fmt.Fprintf(cmd.OutOrStdout(), "  Owner Mode:  %s\n", ctrl.Policy().Mode)
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "RayFlock Worker Tray running:\n")
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Dashboard:   %s\n", trayURL)
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Worker ID:   %s\n", workerID)
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Policy File: %s (mode 0600)\n", policyFile)
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Owner Mode:  %s\n", ctrl.Policy().Mode)
 			<-ctx.Done()
 			return nil
 		},
@@ -695,20 +695,20 @@ func exchangeWorkerJoin(ctx context.Context, hc *http.Client, baseURL, joinToken
 }
 
 func printManagerReadyBanner(out interface{ Write([]byte) (int, error) }, baseURL, tlsFP, adminToken, joinPIN string) {
-	fmt.Fprintln(out, "============================================================")
-	fmt.Fprintln(out, "  RayFlock Manager Ready")
-	fmt.Fprintln(out, "============================================================")
-	fmt.Fprintf(out, "  Monitor URL:     %s\n", baseURL)
+	_, _ = fmt.Fprintln(out, "============================================================")
+	_, _ = fmt.Fprintln(out, "  RayFlock Manager Ready")
+	_, _ = fmt.Fprintln(out, "============================================================")
+	_, _ = fmt.Fprintf(out, "  Monitor URL:     %s\n", baseURL)
 	if tlsFP != "" {
-		fmt.Fprintf(out, "  TLS TOFU FP:     %s\n", tlsFP)
+		_, _ = fmt.Fprintf(out, "  TLS TOFU FP:     %s\n", tlsFP)
 	}
 	if adminToken != "" {
-		fmt.Fprintf(out, "  Admin Token:     %s\n", adminToken)
+		_, _ = fmt.Fprintf(out, "  Admin Token:     %s\n", adminToken)
 	}
 	if joinPIN != "" {
-		fmt.Fprintf(out, "  6-Digit JoinPIN: %s\n", joinPIN)
+		_, _ = fmt.Fprintf(out, "  6-Digit JoinPIN: %s\n", joinPIN)
 	}
-	fmt.Fprintln(out, "============================================================")
+	_, _ = fmt.Fprintln(out, "============================================================")
 }
 
 func defaultRayFlockDataDir() string {

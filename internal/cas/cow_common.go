@@ -41,7 +41,7 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return fmt.Errorf("open source %s: %w", src, err)
 	}
-	defer in.Close()
+	defer func() { _ = in.Close() }()
 
 	dstDir := filepath.Dir(dst)
 	tmp, err := os.CreateTemp(dstDir, ".rf-copy-*")

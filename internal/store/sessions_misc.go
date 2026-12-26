@@ -164,7 +164,7 @@ func (s *SQLiteStore) ListActiveSessions(ctx context.Context) ([]protocol.WarmSe
 	if err != nil {
 		return nil, mapSQLiteErr(err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var sessions []protocol.WarmSession
 	for rows.Next() {
@@ -282,7 +282,7 @@ func (s *SQLiteStore) ListArtifacts(ctx context.Context, jobID string) ([]protoc
 	if err != nil {
 		return nil, mapSQLiteErr(err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var list []protocol.Artifact
 	for rows.Next() {
@@ -346,7 +346,7 @@ func (s *SQLiteStore) LookupTokenByPrefix(ctx context.Context, prefix string) ([
 	if err != nil {
 		return nil, mapSQLiteErr(err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	return scanTokens(rows)
 }
@@ -360,7 +360,7 @@ func (s *SQLiteStore) ListTokens(ctx context.Context) ([]protocol.AuthTokenRecor
 	if err != nil {
 		return nil, mapSQLiteErr(err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	return scanTokens(rows)
 }
@@ -469,7 +469,7 @@ func (s *SQLiteStore) ListAuditEvents(ctx context.Context, entityType, entityID 
 	if err != nil {
 		return nil, mapSQLiteErr(err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var events []protocol.AuditEvent
 	for rows.Next() {

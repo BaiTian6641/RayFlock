@@ -253,7 +253,7 @@ func (s *SQLiteStore) SelectEvictableBlobs(ctx context.Context, graceCutoff time
 	if err != nil {
 		return nil, mapSQLiteErr(err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var blobs []protocol.BlobMeta
 	for rows.Next() {

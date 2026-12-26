@@ -557,7 +557,7 @@ func TestLiveCommandWSAndRFVFMonotonicGuard(t *testing.T) {
 			if err != nil {
 				return
 			}
-			defer conn.Close(websocket.StatusNormalClosure, "done")
+			defer func() { _ = conn.Close(websocket.StatusNormalClosure, "done") }()
 
 			ctx := r.Context()
 			_, data, err := conn.Read(ctx)

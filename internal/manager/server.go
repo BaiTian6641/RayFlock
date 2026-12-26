@@ -374,7 +374,7 @@ func (s *Server) Start(ctx context.Context) error {
 		port = tcpAddr.Port
 	}
 
-	var ln net.Listener = rawLn
+	ln := rawLn
 	if !s.cfg.InsecureHTTP && s.tlsMat != nil {
 		ln = tls.NewListener(rawLn, s.tlsMat.config)
 	}
@@ -601,7 +601,7 @@ func (s *Server) resolveManifestHashes(ctx context.Context, manifestHash string)
 		}
 		return nil, err
 	}
-	defer rc.Close()
+	defer func() { _ = rc.Close() }()
 
 	raw, err := io.ReadAll(io.LimitReader(rc, 32<<20))
 	if err != nil {

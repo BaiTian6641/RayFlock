@@ -213,7 +213,7 @@ func (s *SQLiteStore) ListJobs(ctx context.Context, filter protocol.JobFilter) (
 	if err != nil {
 		return nil, mapSQLiteErr(err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var jobs []protocol.Job
 	for rows.Next() {
@@ -335,7 +335,7 @@ func (s *SQLiteStore) ListTasksByJob(ctx context.Context, jobID string) ([]proto
 	if err != nil {
 		return nil, mapSQLiteErr(err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var tasks []protocol.Task
 	for rows.Next() {
@@ -792,7 +792,7 @@ func isFrameSamplesCoveredTx(ctx context.Context, q querier, jobID string, frame
 	if err != nil {
 		return false, mapSQLiteErr(err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	cursor := 0
 	for rows.Next() {
@@ -822,7 +822,7 @@ func (s *SQLiteStore) ListSampleContributions(ctx context.Context, jobID string,
 	if err != nil {
 		return nil, mapSQLiteErr(err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var list []protocol.SampleContribution
 	for rows.Next() {

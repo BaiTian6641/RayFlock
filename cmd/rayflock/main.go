@@ -59,7 +59,7 @@ func newVersionCmd() *cobra.Command {
 			if asJSON {
 				return writeJSONOut(cmd.OutOrStdout(), info)
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "rayflock %s (commit=%s, built=%s, go=%s, %s/%s)\n",
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "rayflock %s (commit=%s, built=%s, go=%s, %s/%s)\n",
 				version.Version, version.Commit, version.BuildDate, runtime.Version(), runtime.GOOS, runtime.GOARCH)
 			return nil
 		},

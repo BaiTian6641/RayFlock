@@ -101,15 +101,15 @@ func newTokenCreateCmd() *cobra.Command {
 			if asJSON {
 				return writeJSONOut(cmd.OutOrStdout(), resp)
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Token created:\n")
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Token created:\n")
 			if tok, ok := resp["token"].(string); ok && tok != "" {
-				fmt.Fprintf(cmd.OutOrStdout(), "  Token:   %s\n", tok)
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Token:   %s\n", tok)
 			}
 			if id, ok := resp["token_id"].(string); ok && id != "" {
-				fmt.Fprintf(cmd.OutOrStdout(), "  ID:      %s\n", id)
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  ID:      %s\n", id)
 			}
 			if r, ok := resp["role"].(string); ok && r != "" {
-				fmt.Fprintf(cmd.OutOrStdout(), "  Role:    %s\n", r)
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  Role:    %s\n", r)
 			}
 			return nil
 		},
@@ -168,16 +168,16 @@ func newTokenListCmd() *cobra.Command {
 				list = env.Tokens
 			}
 			if len(list) == 0 {
-				fmt.Fprintln(cmd.OutOrStdout(), "No tokens found.")
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "No tokens found.")
 				return nil
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "%-28s %-10s %-18s %-20s %s\n", "TOKEN_ID", "ROLE", "PREFIX", "SUBJECT", "REVOKED")
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%-28s %-10s %-18s %-20s %s\n", "TOKEN_ID", "ROLE", "PREFIX", "SUBJECT", "REVOKED")
 			for _, rec := range list {
 				revoked := "no"
 				if rec.RevokedAt != nil {
 					revoked = rec.RevokedAt.Format(time.RFC3339)
 				}
-				fmt.Fprintf(cmd.OutOrStdout(), "%-28s %-10s %-18s %-20s %s\n", rec.TokenID, rec.Role, rec.TokenPrefix, rec.SubjectID, revoked)
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%-28s %-10s %-18s %-20s %s\n", rec.TokenID, rec.Role, rec.TokenPrefix, rec.SubjectID, revoked)
 			}
 			return nil
 		},
@@ -209,7 +209,7 @@ func newTokenRevokeCmd() *cobra.Command {
 			if _, _, err := doJSONRequest(ctx, hc, baseURL, conn.resolveToken(), http.MethodDelete, "/api/v1/tokens/"+url.PathEscape(tokenID), nil, nil); err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Revoked token %s\n", tokenID)
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Revoked token %s\n", tokenID)
 			return nil
 		},
 	}
@@ -257,10 +257,10 @@ func newTokenPINCmd() *cobra.Command {
 				return writeJSONOut(cmd.OutOrStdout(), resp)
 			}
 			if pin, ok := resp["pin"].(string); ok && pin != "" {
-				fmt.Fprintf(cmd.OutOrStdout(), "Pairing PIN:  %s (valid %s)\n", pin, d)
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Pairing PIN:  %s (valid %s)\n", pin, d)
 			}
 			if jt, ok := resp["token"].(string); ok && jt != "" {
-				fmt.Fprintf(cmd.OutOrStdout(), "Join Token:   %s\n", jt)
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Join Token:   %s\n", jt)
 			}
 			return nil
 		},
@@ -326,11 +326,11 @@ func newTokenKeygenCmd() *cobra.Command {
 			if asJSON {
 				return writeJSONOut(cmd.OutOrStdout(), out)
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Ed25519 Public Key (base64): %s\n", pubB64)
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Ed25519 Public Key (base64): %s\n", pubB64)
 			if privOut != "" {
-				fmt.Fprintf(cmd.OutOrStdout(), "Private key written (0600):  %s\n", privOut)
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Private key written (0600):  %s\n", privOut)
 			} else {
-				fmt.Fprintf(cmd.OutOrStdout(), "Ed25519 Private Key (hex):   %s\n", privHex)
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Ed25519 Private Key (hex):   %s\n", privHex)
 			}
 			return nil
 		},
@@ -377,10 +377,10 @@ func newTokenSignAutoexecCmd() *cobra.Command {
 			if asJSON {
 				return writeJSONOut(cmd.OutOrStdout(), res)
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Manifest Hash:    %s\n", manifestHash)
-			fmt.Fprintf(cmd.OutOrStdout(), "Grant Sig (b64):  %s\n", res["signature_base64"])
-			fmt.Fprintf(cmd.OutOrStdout(), "Grant Sig (hex):  %s\n", res["signature_hex"])
-			fmt.Fprintf(cmd.OutOrStdout(), "Public Key (b64): %s\n", res["public_key_base64"])
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Manifest Hash:    %s\n", manifestHash)
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Grant Sig (b64):  %s\n", res["signature_base64"])
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Grant Sig (hex):  %s\n", res["signature_hex"])
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Public Key (b64): %s\n", res["public_key_base64"])
 			return nil
 		},
 	}

@@ -126,10 +126,11 @@ func runDoctor(ctx context.Context, opts doctorOptions) (DoctorReport, error) {
 	if host.OS == "darwin" {
 		umaStatus := "PASS"
 		umaRem := ""
-		if host.UMAPressure == worker.UMAPressureWarn {
+		switch host.UMAPressure {
+		case worker.UMAPressureWarn:
 			umaStatus = "WARN"
 			umaRem = "Close memory-heavy local apps or raise vram_reserved_user_mb"
-		} else if host.UMAPressure == worker.UMAPressureCritical {
+		case worker.UMAPressureCritical:
 			umaStatus = "FAIL"
 			umaRem = "Apple Silicon UMA memory pressure critical — circuit breaker will pause tasks"
 		}
@@ -455,7 +456,7 @@ func downloadDiagnosticsBundle(ctx context.Context, hc *http.Client, baseURL, to
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
@@ -467,7 +468,7 @@ func downloadDiagnosticsBundle(ctx context.Context, hc *http.Client, baseURL, to
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	_, err = io.Copy(f, resp.Body)
 	return err
 }
@@ -516,16 +517,16 @@ func queryBlenderVersion(ctx context.Context, binary string) string {
 }
 
 func printDoctorReport(w io.Writer, r DoctorReport) {
-	fmt.Fprintf(w, "RayFlock Doctor — Overall: %s\n", r.OverallStatus)
-	fmt.Fprintf(w, "Host: %s (%s/%s, %d cores, %d MB RAM, session=%s)\n\n",
+	_, _ = fmt.Fprintf(w, "RayFlock Doctor — Overall: %s\n", r.OverallStatus)
+	_, _ = fmt.Fprintf(w, "Host: %s (%s/%s, %d cores, %d MB RAM, session=%s)\n\n",
 		r.Host.Hostname, r.Host.OS, r.Host.Arch, r.Host.CPUCores, r.Host.SystemRAMMB, r.Host.SessionType)
 	for _, c := range r.Checks {
-		fmt.Fprintf(w, "  [%-4s] %-26s %s\n", c.Status, c.Name, c.Summary)
+		_, _ = fmt.Fprintf(w, "  [%-4s] %-26s %s\n", c.Status, c.Name, c.Summary)
 		if c.Remediation != "" {
-			fmt.Fprintf(w, "         -> %s\n", c.Remediation)
+			_, _ = fmt.Fprintf(w, "         -> %s\n", c.Remediation)
 		}
 	}
 	if r.BundlePath != "" {
-		fmt.Fprintf(w, "\nDiagnostics bundle saved to: %s\n", r.BundlePath)
+		_, _ = fmt.Fprintf(w, "\nDiagnostics bundle saved to: %s\n", r.BundlePath)
 	}
 }

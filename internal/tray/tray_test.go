@@ -441,7 +441,7 @@ func TestTrayHTTPServerAndConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	client := &http.Client{Timeout: 5 * time.Second}
 
@@ -452,7 +452,7 @@ func TestTrayHTTPServerAndConcurrency(t *testing.T) {
 	}
 	var htmlBuf bytes.Buffer
 	_, _ = htmlBuf.ReadFrom(resp.Body)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || !strings.Contains(htmlBuf.String(), "RayFlock Worker Tray") {
 		t.Fatalf("unexpected dashboard response: status=%d", resp.StatusCode)
 	}
@@ -462,7 +462,7 @@ func TestTrayHTTPServerAndConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unauth GET /tray/api/state: %v", err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 without token, got %d", resp.StatusCode)
 	}
@@ -475,7 +475,7 @@ func TestTrayHTTPServerAndConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cross-origin POST /tray/api/pause: %v", err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 for cross-origin request, got %d", resp.StatusCode)
 	}
@@ -506,14 +506,14 @@ func TestTrayHTTPServerAndConcurrency(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("PUT /tray/api/policy status=%d", resp.StatusCode)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 
 	// 5. POST /tray/api/drain, /pause, /resume.
 	resp = doAuth(http.MethodPost, "/tray/api/drain", `{}`)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /tray/api/drain status=%d", resp.StatusCode)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if ctrl.Policy().Mode != ModeDrain {
 		t.Fatalf("expected ModeDrain, got %q", ctrl.Policy().Mode)
 	}
@@ -522,7 +522,7 @@ func TestTrayHTTPServerAndConcurrency(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /tray/api/pause status=%d", resp.StatusCode)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if ctrl.Policy().Mode != ModePaused {
 		t.Fatalf("expected ModePaused, got %q", ctrl.Policy().Mode)
 	}
@@ -531,7 +531,7 @@ func TestTrayHTTPServerAndConcurrency(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /tray/api/resume status=%d", resp.StatusCode)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if ctrl.Policy().Mode != ModeIdleOnly {
 		t.Fatalf("expected ModeIdleOnly after resume, got %q", ctrl.Policy().Mode)
 	}
@@ -545,7 +545,7 @@ func TestTrayHTTPServerAndConcurrency(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
 		t.Fatalf("decode state: %v", err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if snap.WorkerID != "wrk-ui-1" || snap.Policy.VRAMReservedUserMB != 4096 || snap.Policy.CPUThreadLimit != 8 {
 		t.Fatalf("unexpected state snapshot: %+v", snap)
 	}
@@ -563,16 +563,16 @@ func TestTrayHTTPServerAndConcurrency(t *testing.T) {
 				switch (id + j) % 4 {
 				case 0:
 					r := doAuth(http.MethodGet, "/tray/api/state", "")
-					r.Body.Close()
+					_ = r.Body.Close()
 				case 1:
 					r := doAuth(http.MethodPost, "/tray/api/pause", `{}`)
-					r.Body.Close()
+					_ = r.Body.Close()
 				case 2:
 					r := doAuth(http.MethodPost, "/tray/api/drain", `{}`)
-					r.Body.Close()
+					_ = r.Body.Close()
 				case 3:
 					r := doAuth(http.MethodPost, "/tray/api/resume", `{"mode":"active"}`)
-					r.Body.Close()
+					_ = r.Body.Close()
 				}
 			}
 		}(i)

@@ -275,7 +275,7 @@ func (s *SQLiteStore) ListWorkers(ctx context.Context, filter protocol.WorkerFil
 	if err != nil {
 		return nil, mapSQLiteErr(err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var result []protocol.WorkerRecord
 	for rows.Next() {

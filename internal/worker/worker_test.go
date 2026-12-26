@@ -152,7 +152,7 @@ func TestMockBlenderExecutorLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartWarmSession: %v", err)
 	}
-	defer handle.Close()
+	defer func() { _ = handle.Close() }()
 
 	// Burst monotonic diffs 1..5 quickly: only highest rev (5) must settle as final.
 	for rev := uint64(1); rev <= 5; rev++ {
@@ -268,7 +268,7 @@ func TestProcessGroupKillZeroOrphans(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartSupervisedCommand: %v", err)
 	}
-	defer sp.Close()
+	defer func() { _ = sp.Close() }()
 
 	// Read grandchild PID printed by the shell.
 	buf := make([]byte, 64)
@@ -817,7 +817,7 @@ func TestWorkerAgentLifecycleAndIdleOnlyYield(t *testing.T) {
 		case connectedCh <- struct{}{}:
 		default:
 		}
-		defer c.Close(websocket.StatusNormalClosure, "done")
+		defer func() { _ = c.Close(websocket.StatusNormalClosure, "done") }()
 		for {
 			mt, data, err := c.Read(r.Context())
 			if err != nil {
@@ -897,7 +897,9 @@ func TestWorkerAgentLifecycleAndIdleOnlyYield(t *testing.T) {
 		t.Fatalf("expected status=detected when probe fails, got %+v", helloFail.Heartbeat)
 	}
 	cancelFail()
-	<-doneFail
+	if err := <-doneFail; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("agentFail.Run: %v", err)
+	}
 
 	// --- Subtest 2, 3, 4: Ready worker executing task, Idle-Only <500ms yield, and Warm Session ---
 	var idleSec atomic.Int64
@@ -936,7 +938,9 @@ func TestWorkerAgentLifecycleAndIdleOnlyYield(t *testing.T) {
 	go func() { done <- agent.Run(ctx) }()
 	defer func() {
 		cancel()
-		<-done
+		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+			t.Errorf("agent.Run: %v", err)
+		}
 	}()
 
 	hello := waitMsg(t, func(m protocol.WorkerClientMsg) bool { return m.Type == "hello" })

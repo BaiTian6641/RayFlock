@@ -138,7 +138,7 @@ func doJSON(t *testing.T, client *http.Client, method, endpoint, token string, b
 	if err != nil {
 		t.Fatalf("%s %s: %v", method, endpoint, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	rawResp, err := io.ReadAll(resp.Body)
 	if err != nil {
 		t.Fatalf("read response %s %s: %v", method, endpoint, err)
@@ -304,7 +304,7 @@ func TestManagerTLSPersistenceAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewServer #2: %v", err)
 	}
-	defer srv2.Shutdown(t.Context())
+	defer func() { _ = srv2.Shutdown(t.Context()) }()
 
 	if srv2.TLSFingerprintSHA256() != fp1 {
 		t.Fatalf("TLS cert was not persisted across restart: got %s want %s", srv2.TLSFingerprintSHA256(), fp1)
@@ -711,7 +711,7 @@ func TestManagerEndToEndClusterCyclesJobLiveSessionAndDoctor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial /api/v1/ws/events: %v", err)
 	}
-	defer evConn.Close(websocket.StatusNormalClosure, "")
+	defer func() { _ = evConn.Close(websocket.StatusNormalClosure, "") }()
 
 	var evMu sync.Mutex
 	seenEventTypes := map[string]bool{}
@@ -1036,7 +1036,7 @@ func TestManagerEndToEndClusterCyclesJobLiveSessionAndDoctor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("gzip.NewReader: %v", err)
 	}
-	defer gzr.Close()
+	defer func() { _ = gzr.Close() }()
 	tr := tar.NewReader(gzr)
 
 	foundFiles := map[string]string{}

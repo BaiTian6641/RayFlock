@@ -99,7 +99,7 @@ func Eligible(w protocol.WorkerRecord, j protocol.Job, kind protocol.TaskKind, n
 
 	for _, rt := range w.BlenderRuntimes {
 		if rt.BlockedReason != "" || (rt.Version != j.BlenderVersion &&
-			!(strings.Count(j.BlenderVersion, ".") == 1 && strings.HasPrefix(rt.Version, j.BlenderVersion+"."))) {
+			(strings.Count(j.BlenderVersion, ".") != 1 || !strings.HasPrefix(rt.Version, j.BlenderVersion+"."))) {
 			continue
 		}
 		major, minor, patch, ok := Version(rt.Version)

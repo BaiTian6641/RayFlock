@@ -68,7 +68,7 @@ func Open(dbPath string, opts ...Option) (*SQLiteStore, error) {
 		return nil, fmt.Errorf("%w: dbPath cannot be empty", protocol.ErrInvalidRequest)
 	}
 	if dbPath == ":memory:" {
-		return nil, fmt.Errorf("%w: dual-pool SQLite WAL requires a file path, not :memory:", protocol.ErrInvalidRequest)
+		return nil, fmt.Errorf("%w: dual-pool SQLite WAL requires a file path rather than in-memory mode", protocol.ErrInvalidRequest)
 	}
 
 	if !strings.HasPrefix(dbPath, "file:") {
@@ -185,7 +185,7 @@ func (s *SQLiteStore) withWriteTx(ctx context.Context, fn func(conn *sql.Conn) e
 	if err != nil {
 		return fmt.Errorf("acquire write conn: %w", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return fmt.Errorf("begin immediate: %w", err)

@@ -287,7 +287,7 @@ func compressZstd(t testing.TB, raw []byte) []byte {
 	if err != nil {
 		t.Fatalf("zstd.NewWriter: %v", err)
 	}
-	defer enc.Close()
+	defer func() { _ = enc.Close() }()
 	return enc.EncodeAll(raw, nil)
 }
 
@@ -902,7 +902,7 @@ type pinInjectingStore struct {
 func (p *pinInjectingStore) DeleteBlobIfUnpinned(ctx context.Context, sha string) (bool, error) {
 	if sha == p.targetSHA && p.injected.CompareAndSwap(false, true) {
 		// Simulate a concurrent job submission pinning this blob right after SelectEvictableBlobs + HasBlobs!
-		_ = p.memStore.CreateJobWithTasksAndPins(ctx, protocol.Job{JobID: "racy-job"}, nil, []string{sha})
+		_ = p.CreateJobWithTasksAndPins(ctx, protocol.Job{JobID: "racy-job"}, nil, []string{sha})
 	}
 	return p.memStore.DeleteBlobIfUnpinned(ctx, sha)
 }

@@ -91,7 +91,7 @@ func TestOpenIdempotentMigrations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second Open: %v", err)
 	}
-	defer st2.Close()
+	defer func() { _ = st2.Close() }()
 
 	w, err := st2.GetWorker(context.Background(), "w-persist")
 	if err != nil {

@@ -431,7 +431,7 @@ func (a *WorkerAgent) executeAssignedTask(
 		a.reportTaskFailure(parentCtx, rt, protocol.ErrClassTransient, err.Error(), 0, false)
 		return
 	}
-	defer os.RemoveAll(sandboxDir)
+	defer func() { _ = os.RemoveAll(sandboxDir) }()
 
 	// Materialize scene manifest from Manager CAS (if manifest present).
 	blendPath := ""
@@ -989,7 +989,7 @@ func (a *WorkerAgent) pullBlobIntoStore(ctx context.Context, sha string) error {
 	if err != nil {
 		return err
 	}
-	defer body.Close()
+	defer func() { _ = body.Close() }()
 	_, err = a.cfg.BlobStore.PutStream(ctx, sha, -1, codec, body)
 	return err
 }
@@ -1010,7 +1010,7 @@ func (a *WorkerAgent) fetchBlobToFile(ctx context.Context, sha, dstPath string) 
 	if err != nil {
 		return err
 	}
-	defer body.Close()
+	defer func() { _ = body.Close() }()
 
 	var reader io.Reader = body
 	if codec == protocol.CodecZstd {
@@ -1100,7 +1100,7 @@ func (a *WorkerAgent) uploadFileToManagerCAS(ctx context.Context, filePath strin
 	if err != nil {
 		return "", 0, err
 	}
-	defer src.Close()
+	defer func() { _ = src.Close() }()
 
 	var comp bytes.Buffer
 	zw, err := zstd.NewWriter(&comp, zstd.WithEncoderConcurrency(1))
@@ -1131,7 +1131,7 @@ func (a *WorkerAgent) uploadFileToManagerCAS(ctx context.Context, filePath strin
 	if err != nil {
 		return "", 0, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return "", 0, fmt.Errorf("upload CAS blob %s: HTTP %d: %s", sha, resp.StatusCode, strings.TrimSpace(string(msg)))
@@ -1243,7 +1243,7 @@ func linkOrCopyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	defer in.Close()
+	defer func() { _ = in.Close() }()
 	out, err := os.Create(dst)
 	if err != nil {
 		return err

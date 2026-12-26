@@ -111,9 +111,9 @@ func newRenderCmd() *cobra.Command {
 				if asJSON {
 					return writeJSONOut(cmd.OutOrStdout(), jobs)
 				}
-				fmt.Fprintf(cmd.OutOrStdout(), "Submitted Render Set %q (%d jobs):\n", rsReq.Name, len(jobs))
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Submitted Render Set %q (%d jobs):\n", rsReq.Name, len(jobs))
 				for _, j := range jobs {
-					fmt.Fprintf(cmd.OutOrStdout(), "  - %s (%s) state=%s\n", j.JobID, j.Name, j.State)
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  - %s (%s) state=%s\n", j.JobID, j.Name, j.State)
 				}
 				return nil
 			}
@@ -136,7 +136,7 @@ func newRenderCmd() *cobra.Command {
 				return err
 			}
 			if !asJSON {
-				fmt.Fprintf(cmd.OutOrStdout(), "CAS synced: manifest=%s (%d blobs uploaded, %d total hashes)\n",
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "CAS synced: manifest=%s (%d blobs uploaded, %d total hashes)\n",
 					manifestHash[:12], uploadedCount, len(casHashes))
 			}
 
@@ -197,7 +197,7 @@ func newRenderCmd() *cobra.Command {
 				return fmt.Errorf("submit job: %w", err)
 			}
 			if !asJSON {
-				fmt.Fprintf(cmd.OutOrStdout(), "Submitted job %s (%s) state=%s\n", created.JobID, created.Name, created.State)
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Submitted job %s (%s) state=%s\n", created.JobID, created.Name, created.State)
 			}
 
 			finalJob := created
@@ -205,7 +205,7 @@ func newRenderCmd() *cobra.Command {
 			if !noWait {
 				finalJob, latestArtifacts, err = waitForJobCompletion(ctx, hc, baseURL, tok, created.JobID, pollInterval, func(j protocol.Job) {
 					if !asJSON {
-						fmt.Fprintf(cmd.OutOrStdout(), "  [%s] state=%s progress=%.1f%% samples=%d/%d frames=%d/%d\n",
+						_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  [%s] state=%s progress=%.1f%% samples=%d/%d frames=%d/%d\n",
 							j.JobID, j.State, j.ProgressPct, j.CompletedSamples, j.TotalSamples, j.CompletedFrames, j.TotalFrames)
 					}
 				})
@@ -226,7 +226,7 @@ func newRenderCmd() *cobra.Command {
 				}
 				downloadedPath = dest
 				if !asJSON {
-					fmt.Fprintf(cmd.OutOrStdout(), "Downloaded final artifact %q -> %s\n", artifactName, dest)
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Downloaded final artifact %q -> %s\n", artifactName, dest)
 				}
 			}
 
@@ -349,7 +349,7 @@ func newLiveCmd() *cobra.Command {
 				sessionID = sess.SessionID
 				createdSession = true
 				if !asJSON {
-					fmt.Fprintf(cmd.OutOrStdout(), "Live session created: %s (worker=%s, state=%s)\n",
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Live session created: %s (worker=%s, state=%s)\n",
 						sess.SessionID, sess.AssignedWorkerID, sess.State)
 				}
 			} else {
@@ -380,7 +380,7 @@ func newLiveCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("dial live session ws %s: %w", wsURL, err)
 			}
-			defer wsConn.Close(websocket.StatusNormalClosure, "live cli exit")
+			defer func() { _ = wsConn.Close(websocket.StatusNormalClosure, "live cli exit") }()
 			wsConn.SetReadLimit(int64(protocol.RFVFHeaderSize + protocol.MaxFramePayloadBytes))
 
 			// Optionally transmit a declarative SessionDiff (NEVER arbitrary Python!).
@@ -399,7 +399,7 @@ func newLiveCmd() *cobra.Command {
 					return fmt.Errorf("send SessionDiff: %w", err)
 				}
 				if !asJSON {
-					fmt.Fprintf(cmd.OutOrStdout(), "Sent declarative diff: class=%s epoch=%d rev=%d\n",
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Sent declarative diff: class=%s epoch=%d rev=%d\n",
 						diffToSend.Class, diffToSend.Epoch, diffToSend.Rev)
 				}
 			}
@@ -426,10 +426,7 @@ func newLiveCmd() *cobra.Command {
 				summaries     []hudFrameSummary
 			)
 
-			for {
-				if maxFrames > 0 && acceptedCount >= maxFrames {
-					break
-				}
+			for maxFrames <= 0 || acceptedCount < maxFrames {
 				msgType, data, err := wsConn.Read(ctx)
 				if err != nil {
 					if ctx.Err() != nil || websocket.CloseStatus(err) == websocket.StatusNormalClosure {
@@ -479,14 +476,14 @@ func newLiveCmd() *cobra.Command {
 					}
 					summaries = append(summaries, sum)
 					if !asJSON {
-						fmt.Fprintf(cmd.OutOrStdout(), "[RFVF] epoch=%d rev=%d samples=%d/%d %dx%d codec=0x%02x flags=0x%02x render=%dms rtt=%dms bytes=%d stale_dropped=%d\n",
+						_, _ = fmt.Fprintf(cmd.OutOrStdout(), "[RFVF] epoch=%d rev=%d samples=%d/%d %dx%d codec=0x%02x flags=0x%02x render=%dms rtt=%dms bytes=%d stale_dropped=%d\n",
 							h.Epoch, h.Rev, h.SamplesDone, h.SamplesTarget, h.Width, h.Height, h.Codec, h.Flags, h.ElapsedMS, rttMS, len(bf.Payload), staleDropped)
 					}
 
 				case websocket.MessageText:
 					var ev protocol.SessionEvent
 					if json.Unmarshal(data, &ev) == nil && ev.Type != "" && !asJSON {
-						fmt.Fprintf(cmd.OutOrStdout(), "[EVENT] type=%s state=%s epoch=%d rev=%d %s\n",
+						_, _ = fmt.Fprintf(cmd.OutOrStdout(), "[EVENT] type=%s state=%s epoch=%d rev=%d %s\n",
 							ev.Type, ev.State, ev.Epoch, ev.Rev, ev.Message)
 					}
 				}
@@ -809,7 +806,7 @@ func uploadFileSingleZstd(ctx context.Context, hc *http.Client, baseURL, token, 
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	pr, pw := io.Pipe()
 	go func() {
@@ -846,7 +843,7 @@ func uploadFileSingleZstd(ctx context.Context, hc *http.Client, baseURL, token, 
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		return fmt.Errorf("upload blob %s HTTP %d: %s", sha[:12], resp.StatusCode, strings.TrimSpace(string(raw)))
@@ -883,7 +880,7 @@ func uploadBytesSingleZstd(ctx context.Context, hc *http.Client, baseURL, token 
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		return fmt.Errorf("upload manifest blob HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
@@ -919,7 +916,7 @@ func uploadFileChunkedZstd(ctx context.Context, hc *http.Client, baseURL, token,
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	buf := make([]byte, chunkSize)
 	for idx := 0; idx < totalChunks; idx++ {
@@ -969,10 +966,10 @@ func uploadFileChunkedZstd(ctx context.Context, hc *http.Client, baseURL, token,
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			return fmt.Errorf("upload chunk %d HTTP %d: %s", idx, resp.StatusCode, strings.TrimSpace(string(raw)))
 		}
-		resp.Body.Close()
+		_ = resp.Body.Close()
 	}
 
 	commitPath := fmt.Sprintf("/api/v1/cas/uploads/%s/commit", url.PathEscape(upload.UploadID))
@@ -1089,7 +1086,7 @@ func downloadJobArtifact(ctx context.Context, hc *http.Client, baseURL, token, j
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
@@ -1128,7 +1125,7 @@ func sha256File(path string) (string, int64, error) {
 	if err != nil {
 		return "", 0, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	h := sha256.New()
 	n, err := io.Copy(h, f)
 	if err != nil {

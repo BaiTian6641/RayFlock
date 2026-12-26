@@ -309,7 +309,7 @@ func newMockManager(t *testing.T, expectedToken string) *mockManager {
 		m.sessionWS[id] = c
 		m.mu.Unlock()
 		m.wsReady <- id
-		defer c.Close(websocket.StatusNormalClosure, "done")
+		defer func() { _ = c.Close(websocket.StatusNormalClosure, "done") }()
 		for {
 			mt, data, err := c.Read(r.Context())
 			if err != nil {
@@ -380,7 +380,7 @@ func TestCompanionServerLoopbackHTTPAndBearerAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	if ep.Transport != "tcp" || !strings.HasPrefix(ep.Address, "127.0.0.1:") {
 		t.Fatalf("unexpected loopback endpoint: %+v", ep)
@@ -403,7 +403,7 @@ func TestCompanionServerLoopbackHTTPAndBearerAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 without bearer token, got %d", resp.StatusCode)
 	}
@@ -438,7 +438,7 @@ func TestCompanionServerLoopbackHTTPAndBearerAuth(t *testing.T) {
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("health status = %d", res.StatusCode)
 	}
-	res.Body.Close()
+	_ = res.Body.Close()
 
 	res = doAuth(http.MethodGet, "/ipc/v1/cluster/status", nil)
 	if res.StatusCode != http.StatusOK {
@@ -448,7 +448,7 @@ func TestCompanionServerLoopbackHTTPAndBearerAuth(t *testing.T) {
 	if err := json.NewDecoder(res.Body).Decode(&cs); err != nil {
 		t.Fatal(err)
 	}
-	res.Body.Close()
+	_ = res.Body.Close()
 	if cs.ReadyWorkers != 1 || len(cs.Nodes) != 2 || cs.TotalVRAMMB != 24467+45875 {
 		t.Fatalf("unexpected cluster status: %+v", cs)
 	}
@@ -464,14 +464,14 @@ func TestCompanionServerLoopbackHTTPAndBearerAuth(t *testing.T) {
 	if res.StatusCode != http.StatusCreated {
 		t.Fatalf("jobs submit status = %d", res.StatusCode)
 	}
-	res.Body.Close()
+	_ = res.Body.Close()
 
 	res = doAuth(http.MethodGet, "/ipc/v1/jobs", nil)
 	var jobs []protocol.Job
 	if err := json.NewDecoder(res.Body).Decode(&jobs); err != nil {
 		t.Fatal(err)
 	}
-	res.Body.Close()
+	_ = res.Body.Close()
 	if len(jobs) != 1 || jobs[0].Name != "Hero Still" {
 		t.Fatalf("unexpected jobs list: %+v", jobs)
 	}
@@ -487,7 +487,7 @@ func TestCompanionServerUnixDomainSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(sockDir)
+	defer func() { _ = os.RemoveAll(sockDir) }()
 	sockPath := filepath.Join(sockDir, "c.sock")
 
 	srv, err := NewCompanionServer(Config{
@@ -503,7 +503,7 @@ func TestCompanionServerUnixDomainSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	if ep.Transport != "unix" || ep.SocketPath != sockPath {
 		t.Fatalf("unexpected unix endpoint: %+v", ep)
@@ -527,7 +527,7 @@ func TestCompanionServerUnixDomainSocket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UDS health call: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("UDS health HTTP %d", resp.StatusCode)
 	}
@@ -581,7 +581,7 @@ func TestCompanionUploadManifestZstdAndChunked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	reqPayload := UploadManifestRequest{
 		MainBlendPath:  "main.blend",
@@ -604,7 +604,7 @@ func TestCompanionUploadManifestZstdAndChunked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(resp.Body)
 		t.Fatalf("upload-manifest HTTP %d: %s", resp.StatusCode, string(raw))
@@ -652,7 +652,7 @@ func TestCompanionLiveSessionDiffAndMonotonicRFVF(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	baseURL := "http://" + ep.Address
 	client := &http.Client{Timeout: 5 * time.Second}
@@ -688,7 +688,7 @@ func TestCompanionLiveSessionDiffAndMonotonicRFVF(t *testing.T) {
 	}
 	var sess protocol.WarmSession
 	_ = json.NewDecoder(res.Body).Decode(&sess)
-	res.Body.Close()
+	_ = res.Body.Close()
 
 	select {
 	case wsID := <-mgr.wsReady:
@@ -701,7 +701,7 @@ func TestCompanionLiveSessionDiffAndMonotonicRFVF(t *testing.T) {
 
 	// 2. Poll frame before any frame arrives -> 204 No Content.
 	res = doReq(http.MethodGet, "/ipc/v1/sessions/"+sess.SessionID+"/frame", nil)
-	res.Body.Close()
+	_ = res.Body.Close()
 	if res.StatusCode != http.StatusNoContent {
 		t.Fatalf("expected 204 before first frame, got %d", res.StatusCode)
 	}
@@ -719,7 +719,7 @@ func TestCompanionLiveSessionDiffAndMonotonicRFVF(t *testing.T) {
 	if res.StatusCode != http.StatusAccepted {
 		t.Fatalf("expected 202 Accepted for diff, got %d", res.StatusCode)
 	}
-	res.Body.Close()
+	_ = res.Body.Close()
 
 	select {
 	case gotDiff := <-mgr.receivedDiffs:
@@ -764,12 +764,12 @@ func TestCompanionLiveSessionDiffAndMonotonicRFVF(t *testing.T) {
 		r := doReq(http.MethodGet, "/ipc/v1/sessions/"+sess.SessionID+"/frame", nil)
 		if r.StatusCode == http.StatusOK {
 			_ = json.NewDecoder(r.Body).Decode(&poll1)
-			r.Body.Close()
+			_ = r.Body.Close()
 			if poll1.Header.Rev == 1 && poll1.Header.SamplesDone == 16 {
 				break
 			}
 		} else {
-			r.Body.Close()
+			_ = r.Body.Close()
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
@@ -788,7 +788,7 @@ func TestCompanionLiveSessionDiffAndMonotonicRFVF(t *testing.T) {
 
 	// Verify since_seq returns 204 when unchanged.
 	rNoChange := doReq(http.MethodGet, fmt.Sprintf("/ipc/v1/sessions/%s/frame?since_seq=%d", sess.SessionID, poll1.FrameSeq), nil)
-	rNoChange.Body.Close()
+	_ = rNoChange.Body.Close()
 	if rNoChange.StatusCode != http.StatusNoContent {
 		t.Fatalf("expected 204 for unchanged since_seq, got %d", rNoChange.StatusCode)
 	}
@@ -796,7 +796,7 @@ func TestCompanionLiveSessionDiffAndMonotonicRFVF(t *testing.T) {
 	// Verify raw format returns full 36B RFVF binary frame.
 	rRaw := doReq(http.MethodGet, "/ipc/v1/sessions/"+sess.SessionID+"/frame?format=raw", nil)
 	rawBytes, _ := io.ReadAll(rRaw.Body)
-	rRaw.Body.Close()
+	_ = rRaw.Body.Close()
 	if rRaw.StatusCode != http.StatusOK || rRaw.Header.Get("X-RayFlock-Rev") != "1" {
 		t.Fatalf("unexpected raw frame response: status=%d rev=%s", rRaw.StatusCode, rRaw.Header.Get("X-RayFlock-Rev"))
 	}
@@ -812,7 +812,7 @@ func TestCompanionLiveSessionDiffAndMonotonicRFVF(t *testing.T) {
 		Rev:   5,
 		Class: protocol.DiffHot,
 	})
-	rDiff5.Body.Close()
+	_ = rDiff5.Body.Close()
 
 	// Manager injects stale frames (rev=2, rev=4, epoch=0 rev=99), then fresh rev=5 final,
 	// then late stale rev=3 and regressive rev=5 (samples=4 < 16).
@@ -832,12 +832,12 @@ func TestCompanionLiveSessionDiffAndMonotonicRFVF(t *testing.T) {
 		r := doReq(http.MethodGet, "/ipc/v1/sessions/"+sess.SessionID+"/frame", nil)
 		if r.StatusCode == http.StatusOK {
 			_ = json.NewDecoder(r.Body).Decode(&poll5)
-			r.Body.Close()
+			_ = r.Body.Close()
 			if poll5.Header.Rev == 5 && poll5.DroppedStale >= 5 {
 				break
 			}
 		} else {
-			r.Body.Close()
+			_ = r.Body.Close()
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
@@ -855,7 +855,7 @@ func TestCompanionLiveSessionDiffAndMonotonicRFVF(t *testing.T) {
 	// 6. Stop session and confirm cleanup + Manager DELETE.
 	slotPath := poll5.PayloadFilePath
 	rStop := doReq(http.MethodPost, "/ipc/v1/sessions/"+sess.SessionID+"/stop", nil)
-	rStop.Body.Close()
+	_ = rStop.Body.Close()
 	if rStop.StatusCode != http.StatusOK {
 		t.Fatalf("stop status = %d", rStop.StatusCode)
 	}
