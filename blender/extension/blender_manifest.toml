@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+schema_version = "1.0.0"
+id = "rayflock"
+version = "0.1.0"
+name = "RayFlock"
+tagline = "Submit network renders and preview live edits with RayFlock"
+maintainer = "RayFlock contributors"
+type = "add-on"
+blender_version_min = "4.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+tags = ["Render", "3D View"]
+
+[permissions]
+network = "Contact the local RayFlock Companion for jobs and previews"
+files = "Read Companion tokens and frames and save scene snapshots"
+
+[build]
+paths_exclude_pattern = ["tests/*", "__pycache__/*", "*.pyc", ".*", "*.zip"]

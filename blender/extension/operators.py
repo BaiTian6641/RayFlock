@@ -1,0 +1,393 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""RayFlock commands. All IPC is pumped by a single, short-lived Blender timer."""
+
+import tempfile
+import time
+from urllib.parse import urlsplit
+import uuid
+
+import bpy
+from bpy.app.handlers import persistent
+
+from . import preflight
+from .diff_capture import Capture
+from .ipc_client import CompanionClient
+from .live_view import LiveView
+from .properties import preferences
+from .rfvf import FrameFence
+
+
+def _redraw():
+    screen = bpy.context.screen
+    if screen:
+        for area in screen.areas:
+            if area.type in {"VIEW_3D", "PROPERTIES"}:
+                area.tag_redraw()
+
+
+def _client(context):
+    prefs = preferences(context)
+    return CompanionClient.from_file(prefs.endpoint.strip(), bpy.path.abspath(prefs.token_file))
+
+
+def _upload(client, reports):
+    notes = []
+    for report in reports:
+        if report.dirty_images:
+            raise ValueError(report.notes[0])
+        notes.extend(report.notes)
+    with tempfile.TemporaryDirectory(prefix="rayflock-submit-") as folder:
+        request = preflight.upload_request(folder, list(dict.fromkeys(notes)))
+        return (yield from client.upload_manifest(request))
+
+
+def _refresh(client):
+    health = yield from client.health()
+    runtime.manager_url = health["manager_url"]
+    cluster = yield from client.cluster_status()
+    total = len(cluster.get("nodes") or [])
+    ready = cluster["ready_workers"]
+    runtime.fleet = f"{ready} of {total} ready · {cluster['total_vram_mb'] / 1024:.1f} GiB VRAM"
+    runtime.message = "Connected to Companion"
+
+
+def _submit(client, jobs, reports, is_set, fallback):
+    uploaded = yield from _upload(client, reports)
+    for job in jobs:
+        job["manifest_hash"] = uploaded["manifest_hash"]
+        job["spec"].update(manifest=uploaded["manifest"], cas_hashes=uploaded["cas_hashes"])
+    if is_set:
+        # No /render-sets route in Companion v1. Never invent a render_set_id
+        # (a Manager foreign key). Preserve each scene's own engine and flags.
+        request = preflight.render_set_request(jobs)
+        group = uuid.uuid4().hex
+        for job, variant in zip(jobs, request["variants"]):
+            job["spec"]["tags"] = {"render_set": request["name"], "group": group,
+                                   "variant": variant["name"]}
+    for i, job in enumerate(jobs):
+        runtime.message = f"Submitting {i+1} of {len(jobs)}"
+        _redraw()
+        try:
+            result = yield from client.submit_job(job)
+        except Exception as error:
+            raise RuntimeError(f"{i} of {len(jobs)} submitted · {error}") from error
+    if is_set:
+        runtime.message = f"Submitted {len(jobs)} Render Set jobs"
+    else:
+        runtime.message = "Submitted " + result["job_id"]
+        if fallback:
+            runtime.message += " · full-frame fallback"
+
+
+class LiveSession:
+    def __init__(self, client, scene, area, prefs):
+        self.client = client
+        self.scene = scene
+        self.prefs = prefs
+        self.view = LiveView(area, prefs.live_mode)
+        self.capture = None
+        self.session_id = ""
+        self.status = "Preparing snapshot"
+        self.stopping = False
+        self.uploading = False
+
+    def close_local(self):
+        if self.capture:
+            self.capture.close()
+            self.capture = None
+        self.view.close()
+
+    def _snapshot(self):
+        # The coordinator accepts HOT/WARM in ApplyDiff. RESYNC requires
+        # ResyncSnapshot, which Companion v1 does not expose. Upload first,
+        # then release the old worker and re-open on the new manifest.
+        if self.capture:
+            self.capture.close()
+        self.capture = Capture(self.scene, self.view.area, self.prefs.follow_viewport, self.view)
+        self.capture.start()
+        report = preflight.inspect_scene(self.scene, self.view.image)
+        engine = preflight.engine(self.scene)
+        self.uploading = True
+        try:
+            uploaded = yield from _upload(self.client, [report])
+        finally:
+            self.uploading = False
+        if self.session_id:
+            yield from self.client.stop_session(self.session_id)
+            self.session_id = ""
+        if self.stopping:
+            return
+        self.capture.sample(time.monotonic())
+        projection = self.capture.projection
+        session = yield from self.client.start_session({
+            "name": self.scene.name, "engine": engine, "blender_version": preflight.version_string(),
+            "manifest_hash": uploaded["manifest_hash"], "cas_hashes": uploaded["cas_hashes"],
+            "resolution_x": projection["resolution_x"], "resolution_y": projection["resolution_y"],
+        })
+        self.session_id = session["session_id"]
+        self.capture.epoch = session.get("epoch") or 1
+        self.capture.rev = session.get("latest_rev", 0)
+        self.fence = FrameFence(self.capture.epoch, self.capture.rev)
+        self.seq = 0
+        self.status = "Waiting for first frame"
+        _redraw()
+
+    def run(self):
+        if self.scene.camera is None:
+            raise ValueError("Live View needs a scene camera for the remote projection")
+        yield from self._snapshot()
+        if not self.stopping:
+            self.view.open()
+        first = True
+        next_poll = 0
+        while not self.stopping:
+            if (bpy.context.scene != self.scene or self.view.area not in list(bpy.context.screen.areas)
+                    or self.view.area.type != "VIEW_3D"):
+                break
+            self.view.check_overlay()
+            now = time.monotonic()
+            if self.capture.follow != self.prefs.follow_viewport:
+                self.capture.force_resync()
+            self.capture.sample(now)
+            diff = self.capture.flush(self.session_id, now, immediate=first)
+            first = False
+            if diff and diff["class"] == "RESYNC":
+                self.status = "Resyncing snapshot"
+                _redraw()
+                yield from self._snapshot()
+                first = True
+                continue
+            if diff:
+                self.fence.advance(diff["epoch"], diff["rev"])
+                yield from self.client.push_diff(diff)
+            if now >= next_poll:
+                next_poll = now + 0.08
+                # Binary mode reads the same latest slot with header and bytes
+                # atomically paired, even when its on-disk path is replaced.
+                try:
+                    frame = yield from self.client.frame(self.session_id, self.seq)
+                except TimeoutError:
+                    yield
+                    continue
+                if frame is not None and frame.seq > self.seq:
+                    self.seq = frame.seq
+                    if self.fence.accept(frame):
+                        self.view.display(frame)
+                        self.status = (f"Revision {frame.rev} · {frame.samples_done}/"
+                                       f"{frame.samples_target} samples · {frame.elapsed_ms} ms")
+                        _redraw()
+            yield
+
+
+class Runtime:
+    """Own the active request or session, including teardown on file load."""
+
+    def __init__(self):
+        self.task = self.stream = self.live = None
+        self.fleet = self.manager_url = self.message = self.error = ""
+
+    def schedule(self, task, message, live=None):
+        self.error = ""
+        self.message = message
+        if live:
+            self.live, self.stream = live, task
+        else:
+            self.task = task
+        if not bpy.app.timers.is_registered(_tick):
+            bpy.app.timers.register(_tick)
+        _redraw()
+
+    def finish_live(self):
+        live = self.live
+        self.stream.close()
+        self.stream = self.live = None
+        live.close_local()
+        if live.session_id:
+            self.schedule(live.client.stop_session(live.session_id), "Live View stopped")
+
+    def reset(self):
+        if bpy.app.timers.is_registered(_tick):
+            bpy.app.timers.unregister(_tick)
+        if self.task:
+            self.task.close()
+        if self.live:
+            self.stream.close()
+            self.live.close_local()
+            if self.live.session_id:
+                # On file load/disable there is no next timer tick. Best effort
+                # send only, with no wait for the upstream Manager's response.
+                stop = self.live.client.stop_session(self.live.session_id)
+                try:
+                    next(stop, None)
+                except OSError:
+                    pass
+                finally:
+                    stop.close()
+        self.__init__()
+
+
+runtime = Runtime()
+
+
+def _tick():
+    if runtime.task:
+        try:
+            next(runtime.task)
+        except StopIteration:
+            runtime.task = None
+            _redraw()
+        except Exception as error:
+            runtime.task = None
+            runtime.error = str(error)
+            runtime.message = ""
+            _redraw()
+    if runtime.live and runtime.live.stopping and runtime.live.uploading:
+        # Closing the generator immediately cancels the socket and releases
+        # the snapshot. Session creation must instead finish to get its ID.
+        runtime.finish_live()
+        _redraw()
+    elif runtime.stream:
+        try:
+            next(runtime.stream)
+        except StopIteration:
+            runtime.finish_live()
+            _redraw()
+        except Exception as error:
+            runtime.finish_live()
+            runtime.error = str(error)
+            _redraw()
+    if runtime.task or runtime.stream:
+        return 0.025
+    return None
+
+
+@persistent
+def load_pre(*args):
+    runtime.reset()
+
+
+class _Action:
+    @classmethod
+    def poll(cls, context):
+        return not runtime.task and not runtime.live
+
+    def execute(self, context):
+        try:
+            self.run(context, _client(context))
+        except Exception as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class RAYFLOCK_OT_connect(_Action, bpy.types.Operator):
+    bl_idname = "rayflock.connect"
+    bl_label = "Connect / Refresh Fleet"
+    bl_description = "Check the local Companion and query worker readiness"
+
+    def run(self, context, client):
+        runtime.schedule(_refresh(client), "Connecting")
+
+
+class RAYFLOCK_OT_preflight(bpy.types.Operator):
+    bl_idname = "rayflock.preflight"
+    bl_label = "Inspect Scene"
+
+    def execute(self, context):
+        report = preflight.inspect_scene(context.scene, runtime.live.view.image if runtime.live else None)
+        count = sum(1 for _ in preflight.render_matrix(bpy.data.scenes))
+        runtime.message = " · ".join([f"{count} Render Set variants", *report.notes])
+        runtime.error = ""
+        _redraw()
+        return {"FINISHED"}
+
+
+class RAYFLOCK_OT_submit(_Action, bpy.types.Operator):
+    bl_idname = "rayflock.submit"
+    bl_label = "Submit Network Render"
+
+    mode: bpy.props.EnumProperty(items=[
+        ("STILL_SINGLE", "Still", "Render the current frame"),
+        ("STILL_CLUSTER_CYCLES", "Cluster Cycles", "Split a Cycles still into sample ranges"),
+        ("ANIMATION_POOL", "Animation", "Distribute the scene's animation range"),
+        ("RENDER_SET", "Render Set", "Submit one still per scene, camera and view layer"),
+    ])
+
+    def run(self, context, client):
+        is_set = self.mode == "RENDER_SET"
+        targets = (preflight.render_matrix(bpy.data.scenes) if is_set else
+                   [(context.scene, context.scene.camera, context.view_layer)])
+        reports, jobs = {}, []
+        for scene, camera, layer in targets:
+            if scene.name not in reports:
+                reports[scene.name] = preflight.inspect_scene(scene)
+            job = preflight.job_request(scene, camera, layer, "STILL_SINGLE" if is_set else self.mode,
+                                        preferences(context).fidelity_tier, reports[scene.name])
+            jobs.append(job)
+        if not jobs:
+            raise ValueError("No cameras found for the Render Set")
+        fallback = not is_set and jobs[0]["mode"] != self.mode
+        if fallback:
+            self.report({"WARNING"}, "Sample splitting unavailable. Submitting one full frame")
+        runtime.schedule(_submit(client, jobs, reports.values(), is_set, fallback), "Saving snapshot")
+
+
+class RAYFLOCK_OT_start_live(_Action, bpy.types.Operator):
+    bl_idname = "rayflock.start_live"
+    bl_label = "Start RayFlock Live"
+
+    def run(self, context, client):
+        area = context.area
+        if not area or area.type != "VIEW_3D":
+            area = next((a for a in context.screen.areas if a.type == "VIEW_3D"), None)
+        if not area:
+            raise ValueError("Open a 3D Viewport for Live View")
+        live = LiveSession(client, context.scene, area, preferences(context))
+        runtime.schedule(live.run(), "", live)
+
+
+class RAYFLOCK_OT_stop_live(bpy.types.Operator):
+    bl_idname = "rayflock.stop_live"
+    bl_label = "Stop RayFlock Live"
+
+    @classmethod
+    def poll(cls, context):
+        return runtime.live is not None and not runtime.live.stopping
+
+    def execute(self, context):
+        runtime.live.stopping = True
+        runtime.live.status = "Stopping"
+        return {"FINISHED"}
+
+
+class RAYFLOCK_OT_force_resync(bpy.types.Operator):
+    bl_idname = "rayflock.force_resync"
+    bl_label = "Force Resync"
+
+    @classmethod
+    def poll(cls, context):
+        return bool(runtime.live and runtime.live.session_id and not runtime.live.stopping)
+
+    def execute(self, context):
+        runtime.live.capture.force_resync()
+        return {"FINISHED"}
+
+
+class RAYFLOCK_OT_monitor(bpy.types.Operator):
+    bl_idname = "rayflock.monitor"
+    bl_label = "Open Web Monitor"
+
+    @classmethod
+    def poll(cls, context):
+        return bool(runtime.manager_url)
+
+    def execute(self, context):
+        url = urlsplit(runtime.manager_url)
+        if url.scheme not in ("https", "http") or not url.hostname or url.username is not None:
+            self.report({"ERROR"}, "Invalid Manager URL")
+            return {"CANCELLED"}
+        return bpy.ops.wm.url_open(url=runtime.manager_url)
+
+
+CLASSES = (RAYFLOCK_OT_connect, RAYFLOCK_OT_preflight, RAYFLOCK_OT_submit, RAYFLOCK_OT_start_live,
+           RAYFLOCK_OT_stop_live, RAYFLOCK_OT_force_resync, RAYFLOCK_OT_monitor)
