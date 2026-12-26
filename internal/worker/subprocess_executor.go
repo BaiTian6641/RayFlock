@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -110,10 +111,10 @@ func BuildBlenderArgs(blendPath, scriptPath string, allowAutoexec bool, scriptAr
 // Probe inspects host hardware, NVIDIA/Metal GPU telemetry, and executes
 // blender/runtime/probe_node.py to verify real Cycles/EEVEE readiness.
 func (e *SubprocessBlenderExecutor) Probe(ctx context.Context) (protocol.NodeCapabilities, error) {
-	return e.probe(ctx, "")
+	return e.probe(ctx, nil)
 }
 
-func (e *SubprocessBlenderExecutor) probe(ctx context.Context, discovered string) (protocol.NodeCapabilities, error) {
+func (e *SubprocessBlenderExecutor) probe(ctx context.Context, discovered []protocol.GPUDeviceInfo) (protocol.NodeCapabilities, error) {
 	host := DetectHostSystemInfo(ctx, e.cfg.UserReserveMB)
 	caps := protocol.NodeCapabilities{
 		WorkerID:          e.cfg.WorkerID,
@@ -131,30 +132,29 @@ func (e *SubprocessBlenderExecutor) probe(ctx context.Context, discovered string
 	gpuReports, _ := e.telemetry.QueryGPUs(ctx)
 	hasBlackwell := false
 	hasNvidia := false
-	var maxGPUVRAM int64
 	policy := launchOptionsFrom(ctx).policy
 	for _, r := range gpuReports {
 		if e.cfg.CPUOnly || !policy.allowsGPU(r.Device.UUID) {
 			r.Device.Enabled = false
 		}
 		caps.GPUDevices = append(caps.GPUDevices, r.Device)
-		if r.IsBlackwell {
+		if r.Device.Enabled && r.IsBlackwell {
 			hasBlackwell = true
 		}
-		if strings.EqualFold(r.Device.Vendor, "NVIDIA") {
+		if r.Device.Enabled && strings.EqualFold(r.Device.Vendor, "NVIDIA") {
 			hasNvidia = true
-		}
-		if r.Device.Enabled && r.Device.TotalVRAMMB > maxGPUVRAM {
-			maxGPUVRAM = r.Device.TotalVRAMMB
 		}
 		caps.Verified.ProbeNotes = append(caps.Verified.ProbeNotes, r.Advisories...)
 	}
-	if !host.UnifiedMemory && maxGPUVRAM > 0 {
-		budget := maxGPUVRAM - e.cfg.UserReserveMB
-		if budget < 0 {
-			budget = 0
+	if len(discovered) != 0 {
+		caps.GPUDevices = discovered
+	}
+	backend := primaryBackend(caps)
+	ids := selectedUUIDs(caps, backend)
+	if !e.cfg.CPUOnly && len(caps.GPUDevices) != 0 {
+		if err := checkRequestedGPUs(caps, policy); err != nil {
+			return caps, err
 		}
-		caps.AdmissionBudgetMB = budget
 	}
 
 	// 2. Locate Blender binary.
@@ -186,12 +186,12 @@ func (e *SubprocessBlenderExecutor) probe(ctx context.Context, discovered string
 	stderrBuf.limit = MaxStderrCaptureBytes
 	stdoutBuf.limit = MaxStderrCaptureBytes
 
-	backend := primaryBackend(caps)
-	if discovered != "" {
-		backend = discovered
+	scriptArgs := []string{"--out", probeOutPath, "--work-dir", probeDir, "--device", backend}
+	if len(ids) > 0 {
+		scriptArgs = append(scriptArgs, "--gpu-uuids", strings.Join(ids, ","))
 	}
 	runProbe := func(runCtx context.Context) error {
-		args := BuildBlenderArgs("", probeScript, false, []string{"--out", probeOutPath, "--work-dir", probeDir, "--device", backend})
+		args := BuildBlenderArgs("", probeScript, false, scriptArgs)
 		cmd := exec.Command(blenderBin, args...)
 		cmd.Stdout = &stdoutBuf
 		cmd.Stderr = &stderrBuf
@@ -281,9 +281,12 @@ func (e *SubprocessBlenderExecutor) probe(ctx context.Context, discovered string
 			caps.GPUDevices = append(caps.GPUDevices, gpu)
 		}
 		// Blender may be the first source of device data (e.g. HIP).
-		if selected := primaryBackend(caps); backend == "CPU" && selected != "CPU" {
-			return e.probe(ctx, selected)
+		if backend == "CPU" && primaryBackend(caps) != "CPU" {
+			return e.probe(ctx, caps.GPUDevices)
 		}
+	}
+	if !e.cfg.CPUOnly && backend == "CPU" && len(policy.EnabledGPUUUIDs) > 0 {
+		return caps, &TaskExecError{Class: protocol.ErrClassFatal, Detail: "requested GPUs unavailable"}
 	}
 	caps.Verified.CyclesVerified = parsed.Verified.CyclesVerified
 	caps.Verified.EEVEEVerified = parsed.Verified.EEVEEVerified && !e.cfg.CPUOnly
@@ -321,6 +324,9 @@ func (e *SubprocessBlenderExecutor) probe(ctx context.Context, discovered string
 		}
 	}
 
+	policy.VRAMReservedUserMB = max(policy.VRAMReservedUserMB, e.cfg.UserReserveMB)
+	caps.AdmissionBudgetMB = admissionBudget(caps, policy)
+
 	// Ensure AffinityFingerprint is populated.
 	if caps.Verified.AffinityFingerprint == "" {
 		series := "unknown"
@@ -331,6 +337,18 @@ func (e *SubprocessBlenderExecutor) probe(ctx context.Context, discovered string
 	}
 
 	return caps, nil
+}
+
+func checkRequestedGPUs(caps protocol.NodeCapabilities, policy OwnerPolicyConfig) error {
+	backend := primaryBackend(caps)
+	for _, id := range policy.EnabledGPUUUIDs {
+		if !slices.ContainsFunc(caps.GPUDevices, func(g protocol.GPUDeviceInfo) bool {
+			return g.Enabled && g.UUID == id && strings.EqualFold(backend, g.Backend)
+		}) {
+			return &TaskExecError{Class: protocol.ErrClassFatal, Detail: "requested GPU unavailable: " + id}
+		}
+	}
+	return nil
 }
 
 type probeScriptOutput struct {
@@ -522,6 +540,11 @@ func (e *SubprocessBlenderExecutor) RunTask(
 	}
 	if err := verifyOutput(res.OutputPath, spec.OutputDir, spec.SandboxDir); err != nil {
 		return res, err
+	}
+	for _, file := range res.FileOutputPaths {
+		if err := verifyOutput(file, spec.OutputDir); err != nil {
+			return res, err
+		}
 	}
 	if res.DurationMS == 0 {
 		res.DurationMS = elapsedMS

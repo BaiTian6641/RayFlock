@@ -91,23 +91,31 @@ def probe(args):
         oiio_version = None
     prefs = bpy.context.preferences.addons["cycles"].preferences
     prefs.refresh_devices()
+    backend = (args.device or "CPU").upper()
+    requested = None
+    if args.gpu_uuids is not None:
+        requested = {item.strip() for item in args.gpu_uuids.split(",") if item.strip()}
     hardware = compat.nvidia_devices(prefs.devices)
     devices = []
     blocked = []
     for d in prefs.devices:
         info = hardware.get(d.id, {})
         reason = compat.device_block(d, info)
-        if reason:
+        selected = requested is None or (d.type == backend and
+                                          bool({d.id, info.get("uuid")} & requested))
+        if reason and selected:
             blocked.append(reason)
-        devices.append({"uuid": d.id, "name": d.name, "backend": d.type, "enabled": not reason, **info})
+        devices.append({"uuid": d.id, "name": d.name, "backend": d.type,
+                        "enabled": selected and not reason, **info})
     graphics = probe_graphics(out_dir)
     graphics.pop("ok", None)
     notes.extend(graphics.pop("probe_notes", []))
-    backend = args.device or "CPU"
     graphics["cycles_verified"] = False
     try:
         scene.render.engine = "CYCLES"
-        compat.configure_cycles_device(scene, backend)
+        if requested is not None and (not requested or backend == "CPU"):
+            raise ValueError("GPU UUIDs require a non-empty selection and GPU backend")
+        compat.configure_cycles_device(scene, backend, requested)
         scene.cycles.samples = 1
         scene.cycles.use_denoising = False
         graphics["cycles_ms"] = micro_render(scene)

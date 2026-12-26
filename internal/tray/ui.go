@@ -329,7 +329,7 @@ function renderState(s) {
     (s.worker_id ? ("Worker: " + s.worker_id + " · ") : "") + "Owner Local Policy ALWAYS overrides Manager";
   document.getElementById("decisionLine").textContent = "Decision: " + (s.decision_reason || "—");
   document.getElementById("hostLine").textContent =
-    "Host: " + s.host.os + "/" + s.host.arch + " · RAM " + s.host.system_ram_mb + " MB · Idle " + s.host.idle_seconds + "s · Battery: " + (s.host.on_battery ? "Yes" : "AC") + " · UMA: " + s.host.uma_pressure;
+    "Host: " + s.host.os + "/" + s.host.arch + " · RAM " + s.host.system_ram_mb + " MB · Idle " + (s.host.idle_seconds < 0 ? "unavailable" : s.host.idle_seconds + "s") + " · Battery: " + (s.host.on_battery ? "Yes" : "AC") + " · UMA: " + s.host.uma_pressure;
   document.getElementById("syncLine").textContent =
     s.manager_sync.enabled
       ? ("Manager Sync: " + (s.manager_sync.synced ? "Synced" : ("Pending/Err: " + (s.manager_sync.last_error || "none"))))

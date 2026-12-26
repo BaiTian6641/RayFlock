@@ -28,6 +28,9 @@ type OwnerPolicyConfig struct {
 	SharedMounts       map[string]string
 }
 
+// IdleUnsupported distinguishes a missing desktop provider from recent input.
+const IdleUnsupported = -1
+
 // PolicySnapshot captures real-time node telemetry for policy evaluation.
 type PolicySnapshot struct {
 	Now         time.Time
@@ -266,7 +269,7 @@ func (e *LocalPolicyEngine) Evaluate(snap PolicySnapshot) PolicyDecision {
 			Reason:          "workstation owner force_paused",
 		}
 	case idleOnly:
-		if snap.IdleSeconds < cfg.IdleThresholdSec {
+		if snap.IdleSeconds != IdleUnsupported && snap.IdleSeconds < cfg.IdleThresholdSec {
 			return PolicyDecision{
 				Status:          protocol.WorkerIdlePaused,
 				CanAcceptTasks:  false,
@@ -323,10 +326,14 @@ func (e *LocalPolicyEngine) Evaluate(snap PolicySnapshot) PolicyDecision {
 		}
 	}
 
+	reason := "ready"
+	if idleOnly && snap.IdleSeconds == IdleUnsupported {
+		reason = "ready within schedule (idle detection unavailable)"
+	}
 	return PolicyDecision{
 		Status:         protocol.WorkerReady,
 		CanAcceptTasks: true,
-		Reason:         "ready",
+		Reason:         reason,
 	}
 }
 

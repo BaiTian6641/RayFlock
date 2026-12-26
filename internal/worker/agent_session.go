@@ -13,8 +13,7 @@ import (
 	"github.com/BaiTian6641/RayFlock/internal/protocol"
 )
 
-// The frozen envelopes have no codec field. Accept a launcher extension on
-// either the WS envelope or the embedded start settings.
+// Older Managers sent codec on the envelope or embedded start settings.
 func sessionCodec(data, raw []byte) string {
 	if len(raw) == 0 {
 		type settings struct {
@@ -56,6 +55,8 @@ type activeWarmSession struct {
 	wake            chan struct{}
 	done            chan struct{}
 	ready, stopping bool
+	resyncing       bool
+	closeMessage    string
 	width, height   int
 	codec           string
 	latestRev       uint64
@@ -74,6 +75,9 @@ func (s *activeWarmSession) notify() {
 }
 
 func (a *WorkerAgent) startWarmSession(parent context.Context, msg protocol.WorkerServerMsg) {
+	a.sessionMu.Lock()
+	defer a.sessionMu.Unlock()
+	resync := msg.Type == "session_resync"
 	ctx, cancel := context.WithCancelCause(parent)
 	s := &activeWarmSession{session: *msg.Session, cancel: cancel, wake: make(chan struct{}, 1), done: make(chan struct{}), latestRev: msg.Session.LatestRev,
 		width: 640, height: 360, codec: a.cfg.WarmCodec}
@@ -86,8 +90,17 @@ func (a *WorkerAgent) startWarmSession(parent context.Context, msg protocol.Work
 	if prev != nil {
 		if prev.session.SessionID == s.session.SessionID {
 			s.width, s.height, s.codec = prev.width, prev.height, prev.codec
+			// A resync retains the same Manager reservation across epochs.
+			prev.resyncing = resync
 		}
+		prev.stopping = true
 		prev.cancel(nil)
+	}
+	a.mu.Unlock()
+	if prev != nil {
+		// RFVF carries no session ID. Join the pump, handle and terminal
+		// event write before even advertising the next session in a heartbeat.
+		<-prev.done
 	}
 	if job.Spec.ResolutionX > 0 {
 		s.width = job.Spec.ResolutionX
@@ -112,41 +125,48 @@ func (a *WorkerAgent) startWarmSession(parent context.Context, msg protocol.Work
 	if codec := job.Spec.Tags["codec"]; codec != "" {
 		s.codec = codec
 	}
-	if codec := launchOptionsFrom(ctx).Codec; codec != "" {
-		s.codec = codec
+	if msg.SessionCodec != "" {
+		s.codec = msg.SessionCodec
 	}
-	if s.codec == "" {
-		s.codec = "WEBP_SDR8"
-	}
+	var valid bool
+	s.codec, valid = protocol.NormalizeFrameCodecName(s.codec)
+	a.mu.Lock()
 	a.activeSession = s
 	a.mu.Unlock()
 	a.execWG.Go(func() {
 		defer close(s.done)
 		defer cancel(nil)
+		sess := s.session
 		defer func() {
+			a.mu.Lock()
+			s.stopping = true
+			skip, rev := s.resyncing, s.latestRev
+			a.mu.Unlock()
+			if !skip && parent.Err() == nil {
+				a.sendSessionEvent(parent, sess.SessionID, "closed", protocol.SessionClosed, sess.Epoch, rev, s.closeMessage)
+			}
 			a.mu.Lock()
 			if a.activeSession == s {
 				a.activeSession = nil
 			}
 			a.mu.Unlock()
 		}()
-		if prev != nil {
-			<-prev.done
-		}
 		if ctx.Err() != nil {
 			return
 		}
-		sess := s.session
-		if _, decision := a.buildHeartbeat(ctx); !decision.CanAcceptTasks {
-			a.sendSessionEvent(parent, sess.SessionID, "error", protocol.SessionClosed, sess.Epoch, sess.LatestRev, decision.Reason)
+		if !valid {
+			s.closeMessage = "unsupported RFVF codec"
 			return
 		}
-		resync := msg.Type == "session_resync"
+		if _, decision := a.buildHeartbeat(ctx); !decision.CanAcceptTasks {
+			s.closeMessage = decision.Reason
+			return
+		}
 		if resync {
 			a.sendSessionEvent(parent, sess.SessionID, "resync_started", protocol.SessionResyncing, sess.Epoch, sess.LatestRev, "")
 		}
-		if err := a.serveWarmSession(ctx, parent, s, job, resync); err != nil && ctx.Err() == nil {
-			a.sendSessionEvent(parent, sess.SessionID, "error", protocol.SessionClosed, sess.Epoch, sess.LatestRev, err.Error())
+		if err := a.serveWarmSession(ctx, parent, s, job, resync); err != nil {
+			s.closeMessage = err.Error()
 		}
 	})
 }
@@ -173,14 +193,17 @@ func (a *WorkerAgent) serveWarmSession(ctx, parent context.Context, s *activeWar
 		return errors.New("EEVEE GPU disabled or unavailable")
 	}
 	backend := primaryBackend(caps)
-	ctx = withLaunchOptions(ctx, launchOptions{EnvOverrides: env, Codec: s.codec})
+	ctx = a.withSceneOptions(ctx, env, job)
 	handle, err := a.cfg.Executor.StartWarmSession(ctx, protocol.WarmSessionStartSpec{
 		Session: sess, SandboxDir: dir, BlendPath: blend, BlenderBinary: selectBlenderBinary(caps, sess.BlenderVersion),
 		DeviceBackend: backend, GPUUUIDs: selectedUUIDs(caps, backend), ResolutionX: s.width, ResolutionY: s.height,
-		AllowAutoexec: a.autoexecAllowed(job),
+		Codec: s.codec, AllowAutoexec: a.autoexecAllowed(job),
 	})
 	if err != nil {
 		return err
+	}
+	if handle == nil {
+		return errors.New("warm session failed to start")
 	}
 	closeHandle := sync.OnceValue(handle.Close)
 	defer func() { _ = closeHandle() }()
@@ -219,7 +242,6 @@ func (a *WorkerAgent) serveWarmSession(ctx, parent context.Context, s *activeWar
 	}()
 	writerResult := writerDone
 	frames := handle.Frames()
-	closed := false
 	for frames != nil || events != nil {
 		select {
 		case <-ctx.Done():
@@ -233,7 +255,6 @@ func (a *WorkerAgent) serveWarmSession(ctx, parent context.Context, s *activeWar
 				return err
 			}
 			if events == nil {
-				a.sendSessionEvent(parent, sess.SessionID, "closed", protocol.SessionClosed, sess.Epoch, sess.LatestRev, "")
 				return nil
 			}
 		case ev, ok := <-events:
@@ -248,8 +269,15 @@ func (a *WorkerAgent) serveWarmSession(ctx, parent context.Context, s *activeWar
 			case "ack_rev":
 				ev.State = protocol.SessionRendering
 			case "closed":
-				ev.State = protocol.SessionClosed
-				closed = true
+				// Publish once, after both the writer and the frame reader exit.
+				s.closeMessage = ev.Message
+				a.mu.Lock()
+				stopping := s.stopping
+				a.mu.Unlock()
+				if !stopping && ev.Message == "" {
+					return errors.New("warm session exited unexpectedly")
+				}
+				return nil
 			case "error":
 			default:
 				continue
@@ -260,15 +288,17 @@ func (a *WorkerAgent) serveWarmSession(ctx, parent context.Context, s *activeWar
 				frames = nil
 				continue
 			}
-			if err := a.sendBinary(ctx, frame); err != nil {
+			// Canceling a WebSocket write can tear down the shared connection.
+			// Let an in-flight write finish before acknowledging replacement.
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err := a.sendBinary(parent, frame); err != nil {
 				return err
 			}
 		}
 	}
-	if !closed {
-		return errors.New("warm session exited unexpectedly")
-	}
-	return nil
+	return errors.New("warm session exited unexpectedly")
 }
 
 func (a *WorkerAgent) writeSessionCommands(ctx context.Context, s *activeWarmSession, h contracts.WarmSessionHandle) error {

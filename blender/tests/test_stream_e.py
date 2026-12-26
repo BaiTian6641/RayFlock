@@ -78,6 +78,29 @@ class StreamE(unittest.TestCase):
         self.assertTrue(result["verified"]["cycles_verified"])
         self.assertIsInstance(result["verified"]["eevee_verified"], bool)
 
+    def test_probe_rejects_unavailable_gpu(self):
+        log = self.run_script("runtime/probe_node.py", self.root, "--device", "OPTIX",
+                              "--gpu-uuids", "GPU-definitely-not-present", status=1)
+        report = json.loads(log.split("RAYFLOCK_PROBE_JSON:")[1].splitlines()[0])
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["verified"]["cycles_verified"])
+        self.assertFalse(any(g["enabled"] for g in report["gpu_devices"]))
+
+    def test_full_frame_file_outputs(self):
+        self.check("setup")
+        result = self.job("runtime/render_frame.py", blend_path=self.root / "fixture.blend",
+                          task={"kind": "RENDER_FRAME", "frame_num": 1},
+                          total_samples=2, cpu_thread_limit=2, output_format="PNG")
+        outputs = self.root / "file_outputs"
+        paths = [Path(p) for p in result["file_output_paths"]]
+        self.assertTrue(paths, result)
+        self.assertEqual(paths, sorted(p for p in outputs.rglob("*") if p.is_file()))
+        for path in paths:
+            self.assertTrue(path.is_relative_to(outputs))
+            self.assertFalse(path.is_symlink())
+            self.assertGreater(path.stat().st_size, 0)
+        self.assertTrue(Path(result["output_path"]).is_file())
+
     def test_pipeline(self):
         self.check("setup")
         common = {"blend_path": self.root / "fixture.blend", "cpu_thread_limit": 2,

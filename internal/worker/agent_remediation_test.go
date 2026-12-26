@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -20,7 +21,6 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/BaiTian6641/RayFlock/internal/auth"
@@ -75,6 +75,32 @@ func newTestAgent(t *testing.T, srv *httptest.Server, ex contracts.BlenderExecut
 	return a
 }
 
+func TestTracerManifestMatchesGoUpload(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("requires Python 3")
+	}
+	m := newSceneFixture(t).manifest
+	m.PreFlightNotes = []string{"光<&>\u2028\u2029"}
+	m.Entries[0].SharedHint = "assets:/scene.blend"
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), python, "-B", "-c", `
+import json,sys
+from asset_tracer.path_utils import canonical_manifest_bytes
+manifest = json.loads(sys.stdin.buffer.read())
+sys.stdout.buffer.write(canonical_manifest_bytes(json.loads(json.dumps(manifest, sort_keys=True))))
+`)
+	cmd.Dir = "../../blender"
+	cmd.Stdin = strings.NewReader(string(raw))
+	traced, err := cmd.CombinedOutput()
+	if err != nil || string(traced) != string(raw) {
+		t.Fatalf("tracer and CLI digest inputs differ: %v\n%s\n%s", err, traced, raw)
+	}
+}
+
 func TestManifestAuthorityAndIsolation(t *testing.T) {
 	f := newSceneFixture(t)
 	bad := []byte("bad manifest")
@@ -99,6 +125,12 @@ func TestManifestAuthorityAndIsolation(t *testing.T) {
 	}
 	if data, err := os.ReadFile(cache); err != nil || digest(data) != f.manifest.Entries[0].SHA256 {
 		t.Fatal("local cache was modified")
+	}
+	inline := f.manifest
+	inline.PreFlightNotes = []string{}
+	job.Spec.Manifest = &inline
+	if _, _, err := a.prepareScene(t.Context(), &job, t.TempDir()); err != nil {
+		t.Fatalf("empty optional notes differ from omitted notes: %v", err)
 	}
 	mismatch := f.manifest
 	mismatch.BlenderVersion = "wrong"
@@ -127,20 +159,61 @@ func TestAutoexecRequiresOwnerAndGrant(t *testing.T) {
 		t.Fatal(err)
 	}
 	job := protocol.Job{ManifestHash: digest([]byte("scene")), AllowAutoexec: true}
-	a := &WorkerAgent{policy: NewLocalPolicyEngine(OwnerPolicyConfig{AllowAutoexec: true})}
-	if a.autoexecAllowed(job) {
-		t.Fatal("unsigned grant")
+	newAgent := func(keys ...ed25519.PublicKey) *WorkerAgent {
+		t.Helper()
+		a, err := NewWorkerAgent(WorkerAgentConfig{
+			ManagerURL: "https://manager.test", CacheDir: t.TempDir(), Executor: NewMockBlenderExecutor(MockExecutorConfig{}),
+			Policy: NewLocalPolicyEngine(OwnerPolicyConfig{AllowAutoexec: true}), AdminPublicKeys: keys,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
 	}
+	a := newAgent()
 	job.AutoexecGrantSig = auth.SignAutoexecGrant(priv, job.ManifestHash)
-	a.cfg.AdminPublicKeys = []ed25519.PublicKey{nil, key}
-	if !a.autoexecAllowed(job) {
-		t.Fatal("valid domain-separated grant rejected")
-	}
-	job.ManifestHash = digest(nil)
 	if a.autoexecAllowed(job) {
-		t.Fatal("grant reused for another manifest")
+		t.Fatal("accepted a grant without trusted keys")
 	}
-	a.cfg.AdminPublicKeys = nil
+	if !newAgent(nil, key).autoexecAllowed(job) {
+		t.Fatal("valid configured key rejected")
+	}
+	a.handleServerMessage(t.Context(), protocol.WorkerServerMsg{Type: "hello_ack", AdminPublicKeys: [][]byte{key}})
+	if !a.autoexecAllowed(job) {
+		t.Fatal("valid Manager-delivered key rejected")
+	}
+	for _, invalid := range []protocol.Job{
+		{ManifestHash: job.ManifestHash, AllowAutoexec: true},
+		{ManifestHash: job.ManifestHash, AllowAutoexec: true, AutoexecGrantSig: make([]byte, ed25519.SignatureSize)},
+		{ManifestHash: digest(nil), AllowAutoexec: true, AutoexecGrantSig: job.AutoexecGrantSig},
+		{ManifestHash: job.ManifestHash, AutoexecGrantSig: job.AutoexecGrantSig},
+	} {
+		if a.autoexecAllowed(invalid) {
+			t.Fatalf("accepted invalid grant %+v", invalid)
+		}
+	}
+	a.handleServerMessage(t.Context(), protocol.WorkerServerMsg{Type: "policy_update"})
+	if !a.autoexecAllowed(job) {
+		t.Fatal("unrelated policy update cleared keys")
+	}
+	ctx := a.withSceneOptions(t.Context(), nil, job)
+	a.handleServerMessage(t.Context(), protocol.WorkerServerMsg{Type: "policy_update", AdminPublicKeys: [][]byte{}})
+	if a.autoexecAllowed(job) {
+		t.Fatal("empty policy key list failed to revoke grant")
+	}
+	cmd := exec.Command("never-launch", BuildBlenderArgs("", "", true, nil)...)
+	if _, err := StartSupervisedCommand(ctx, cmd, ProcessSupervisionOpts{}); err == nil || !strings.Contains(err.Error(), "grant revoked") {
+		t.Fatalf("launch after key revocation: %v", err)
+	}
+	a.handleServerMessage(t.Context(), protocol.WorkerServerMsg{Type: "policy_update", AdminPublicKeys: [][]byte{key}})
+	if !a.autoexecAllowed(job) {
+		t.Fatal("policy update failed to restore valid key")
+	}
+	a.handleServerMessage(t.Context(), protocol.WorkerServerMsg{Type: "hello_ack"})
+	if a.autoexecAllowed(job) {
+		t.Fatal("reconnected with stale keys")
+	}
+	a = newAgent(key)
 	a.policy.SetOwnerPolicy(OwnerPolicyConfig{})
 	if a.autoexecAllowed(job) {
 		t.Fatal("missing owner opt-in")
@@ -230,7 +303,19 @@ func connectTestAgent(t *testing.T, ex contracts.BlenderExecutor, cas http.Handl
 		defer func() { _ = c.CloseNow() }()
 		for {
 			var m protocol.WorkerClientMsg
-			if err := wsjson.Read(r.Context(), c, &m); err != nil {
+			kind, data, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			if kind == websocket.MessageBinary {
+				frame, err := protocol.DecodeBinaryFrame(data)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				m.Type = "frame:" + string(frame.Payload)
+			} else if err := json.Unmarshal(data, &m); err != nil {
+				t.Error(err)
 				return
 			}
 			select {
@@ -436,7 +521,7 @@ func TestProvisioningQueueEventsAndCancel(t *testing.T) {
 	ex.warm = func(ctx context.Context, s protocol.WarmSessionStartSpec) (contracts.WarmSessionHandle, error) {
 		opts := launchOptionsFrom(ctx)
 		checkOCIO(t, opts.EnvOverrides)
-		if s.ResolutionX != 128 || s.ResolutionY != 72 || opts.Codec != "RGBA8_RAW" || s.AllowAutoexec {
+		if s.ResolutionX != 128 || s.ResolutionY != 72 || s.Codec != "RGBA8_RAW" || s.AllowAutoexec {
 			t.Errorf("incorrect warm spec %+v %+v", s, opts)
 		}
 		close(started)
@@ -448,11 +533,11 @@ func TestProvisioningQueueEventsAndCancel(t *testing.T) {
 		}
 	}
 	link := connectTestAgent(t, ex, f.serveBlob)
-	ctx := withLaunchOptions(t.Context(), launchOptions{Codec: "RGBA8_RAW"})
+	ctx := t.Context()
 	send := func(m protocol.WorkerServerMsg) { link.agent.handleServerMessage(ctx, m) }
 	session := protocol.WarmSession{SessionID: "live", Epoch: 3, ManifestHash: f.hash}
 	width, height := 128, 72
-	send(protocol.WorkerServerMsg{Type: "start_session", Session: &session, Diff: &protocol.SessionDiff{ResolutionX: &width, ResolutionY: &height}})
+	send(protocol.WorkerServerMsg{Type: "start_session", Session: &session, SessionCodec: "rgba8_raw", Diff: &protocol.SessionDiff{ResolutionX: &width, ResolutionY: &height}})
 	awaitValue(t, started)
 	for rev := uint64(1); rev <= 2; rev++ {
 		send(protocol.WorkerServerMsg{Type: "session_diff", Diff: &protocol.SessionDiff{SessionID: "live", Epoch: 3, Rev: rev}})
@@ -484,7 +569,7 @@ func TestProvisioningQueueEventsAndCancel(t *testing.T) {
 	}
 	session.ManifestHash = digest(nil)
 	send(protocol.WorkerServerMsg{Type: "session_resync", Session: &session})
-	for _, kind := range []string{"resync_started", "error"} {
+	for _, kind := range []string{"resync_started", "closed"} {
 		if ev := link.next(t, "session_event").SessionEvent; ev.Type != kind {
 			t.Fatalf("failed live fetch: %+v", ev)
 		}
@@ -586,4 +671,38 @@ func TestSessionCodecSettings(t *testing.T) {
 			t.Fatalf("codec %s, want %s", got, want)
 		}
 	}
+}
+
+func TestAdmissionTracksPolicyAndTelemetry(t *testing.T) {
+	devices := []protocol.GPUDeviceInfo{
+		{UUID: "large", Backend: "OPTIX", Enabled: true, TotalVRAMMB: 24000},
+		{UUID: "small", Backend: "OPTIX", Enabled: true, TotalVRAMMB: 8000},
+		{UUID: "blocked", Backend: "OPTIX", Enabled: false, TotalVRAMMB: 48000},
+	}
+	tel := NewTelemetryCollector(TelemetryConfig{Runner: func(context.Context, string, ...string) ([]byte, error) {
+		return []byte("NVIDIA RTX, small, 580, 8000, 3000, 70, 70, Active, Not Active, 0, 43, 12.0"), nil
+	}})
+	a := &WorkerAgent{policy: NewLocalPolicyEngine(OwnerPolicyConfig{VRAMReservedUserMB: 1000}), telemetry: tel, probedGPUs: devices,
+		caps: protocol.NodeCapabilities{GPUDevices: devices, SystemRAMMB: 64000}}
+	check := func(expected int64) {
+		t.Helper()
+		if a.caps.AdmissionBudgetMB != expected {
+			t.Fatalf("budget %d, want %d", a.caps.AdmissionBudgetMB, expected)
+		}
+	}
+	reserve := int64(2000)
+	a.applyPolicy(protocol.WorkerPolicy{VRAMReservedUserMB: &reserve})
+	check(22000)
+	a.applyPolicy(protocol.WorkerPolicy{EnabledGPUUUIDs: []string{"small", "blocked"}})
+	check(6000)
+	a.refreshTelemetry(t.Context())
+	check(3000)
+	a.applyPolicy(protocol.WorkerPolicy{EnabledGPUUUIDs: []string{}})
+	check(0)
+	a.caps.UnifiedMemory = true
+	a.applyPolicy(protocol.WorkerPolicy{EnabledGPUUUIDs: []string{"large"}})
+	check(42800)
+	reserve = 50000
+	a.applyPolicy(protocol.WorkerPolicy{VRAMReservedUserMB: &reserve})
+	check(0)
 }

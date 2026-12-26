@@ -155,13 +155,11 @@ func (b *SessionBridge) PushDiff(diff protocol.SessionDiff) (uint64, uint64, err
 		}
 	}
 	defer b.filterMu.Unlock()
-	if epoch < b.highWaterEpoch || (epoch == b.highWaterEpoch && rev < b.highWaterRev) {
+	if epoch < b.highWaterEpoch || (epoch == b.highWaterEpoch && rev <= b.highWaterRev) {
 		return 0, 0, fmt.Errorf("%w: obsolete session revision (%d, %d)", protocol.ErrConflict, epoch, rev)
 	}
-	if epoch != b.highWaterEpoch || rev != b.highWaterRev {
-		b.highWaterEpoch, b.highWaterRev = epoch, rev
-		b.invalidateLocked()
-	}
+	b.highWaterEpoch, b.highWaterRev = epoch, rev
+	b.invalidateLocked()
 	diff.SessionID, diff.Epoch, diff.Rev = b.sessionID, epoch, rev
 	if diff.Class == "" {
 		diff.Class = protocol.DiffHot

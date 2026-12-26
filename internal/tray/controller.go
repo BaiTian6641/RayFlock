@@ -103,6 +103,7 @@ type TrayController struct {
 	httpClient *http.Client
 	telemetry  *worker.TelemetryCollector
 
+	syncMu             sync.Mutex
 	mu                 sync.RWMutex
 	policy             TrayPolicy
 	engine             *worker.LocalPolicyEngine
@@ -373,20 +374,13 @@ func (c *TrayController) SyncToManager(ctx context.Context) error {
 		ctx = context.Background()
 	}
 
+	// Serialize snapshots and requests so a slow earlier update cannot
+	// overwrite the latest toggles. The wire type preserves an explicit [].
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
 	snap := c.Snapshot(ctx)
-	c.mu.RLock()
-	wirePol := c.policy.ToProtocolPolicy(snap.Status, snap.GPUs)
-	c.mu.RUnlock()
-
-	// The frozen wire type uses omitempty, which otherwise drops an explicit [].
-	var payload any = wirePol
-	if wirePol.EnabledGPUUUIDs != nil {
-		payload = struct {
-			protocol.WorkerPolicy
-			Enabled []string `json:"enabled_gpu_uuids"`
-		}{wirePol, wirePol.EnabledGPUUUIDs}
-	}
-	body, err := json.Marshal(payload)
+	wirePol := snap.Policy.ToProtocolPolicy(snap.Status, snap.GPUs)
+	body, err := json.Marshal(wirePol)
 	if err != nil {
 		return err
 	}
