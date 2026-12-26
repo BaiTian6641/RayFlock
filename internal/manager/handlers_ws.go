@@ -309,9 +309,8 @@ func (s *Server) buildWorkerRecordFromHello(
 		}
 		rec.ActiveTasks = hb.ActiveTasks
 		rec.ActiveSessionID = hb.ActiveSessionID
-		if !hb.Timestamp.IsZero() {
-			rec.LastHeartbeatAt = hb.Timestamp
-		}
+		// Always keep Manager's authoritative server clock (`now`) for LastHeartbeatAt;
+		// never trust remote worker wall clocks (prevents NTP skew offline sweeps and future-timestamp spoofing).
 	}
 	if rec.Status == "" {
 		rec.Status = protocol.WorkerDetected

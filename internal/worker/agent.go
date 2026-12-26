@@ -1009,9 +1009,18 @@ func (a *WorkerAgent) refreshTelemetry(ctx context.Context) {
 	if devices == nil {
 		devices = slices.Clone(a.caps.GPUDevices)
 	}
+	hasNVIDIAReports := false
+	for _, r := range reports {
+		if strings.EqualFold(r.Device.Vendor, "NVIDIA") {
+			hasNVIDIAReports = true
+			break
+		}
+	}
 	for i, old := range devices {
-		// A partial nvidia-smi result cannot certify a missing GPU.
-		if strings.EqualFold(old.Vendor, "NVIDIA") {
+		// A partial nvidia-smi result cannot certify a missing NVIDIA GPU,
+		// but unrelated vendor telemetry (e.g., Apple Metal/AMD on hybrid or mock hosts)
+		// must not disable NVIDIA devices.
+		if hasNVIDIAReports && strings.EqualFold(old.Vendor, "NVIDIA") {
 			devices[i].Enabled = false
 		}
 		for _, r := range reports {

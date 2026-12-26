@@ -999,7 +999,7 @@ func (s *SQLiteStore) CompleteTask(ctx context.Context, taskID string, leaseGen 
 			if a.Kind == protocol.ArtifactProgressivePreview {
 				latestPreview = a.ArtifactID
 			}
-			if a.Kind == protocol.ArtifactFinalOutput {
+			if a.Kind == protocol.ArtifactFinalOutput || (finalArtifact == "" && kind == protocol.TaskRenderFrame && a.Kind == protocol.ArtifactFrameOutput) {
 				finalArtifact = a.ArtifactID
 			}
 		}

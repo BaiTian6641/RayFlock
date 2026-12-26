@@ -127,11 +127,9 @@ func getWorkerQuery(ctx context.Context, q querier, workerID string) (protocol.W
 }
 
 func (s *SQLiteStore) UpdateWorkerHeartbeat(ctx context.Context, workerID string, hb protocol.WorkerHeartbeat) error {
-	ts := hb.Timestamp
-	if ts.IsZero() {
-		ts = s.now()
-	}
-	tsNano := toUnixNano(ts)
+	// Always stamp last_heartbeat_at with Manager's authoritative clock so
+	// worker clock skew or spoofed future timestamps cannot corrupt liveness.
+	tsNano := toUnixNano(s.now())
 
 	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
 		cur, err := getWorkerQuery(ctx, conn, workerID)
