@@ -17,6 +17,7 @@ _EXT_MAP = {
 _RENDER_IMAGE_NAME = "RayFlock Render"
 _TERMINAL_STATES = {"COMPLETED", "FAILED", "CANCELED"}
 _OUTPUT_KINDS = {"FINAL_OUTPUT", "FRAME_OUTPUT"}
+_OWNED_RENDER_IMAGE = None
 
 
 def _fallback_dir(job_id):
@@ -35,7 +36,7 @@ def resolve_output_path(scene, frame_num, output_format, job_id):
             candidate = Path(bpy.path.abspath(scene.render.frame_path(frame=int(frame_num)))).expanduser()
             if candidate.is_absolute() and ".." not in candidate.parts:
                 if candidate.suffix.lower() not in {".png", ".webp", ".exr"}:
-                    candidate = candidate.with_suffix(ext)
+                    candidate = candidate.with_name(candidate.name + ext)
                 return candidate
         except Exception:
             pass
@@ -67,10 +68,17 @@ def open_image_editor():
 
 def show_image_in_editor(image_path, open_window=True):
     """Load or reload the downloaded render file into Blender's color-managed Image Editor."""
+    global _OWNED_RENDER_IMAGE
     path = Path(image_path)
     if not path.is_file():
         return None
-    img = bpy.data.images.get(_RENDER_IMAGE_NAME)
+    img = None
+    if _OWNED_RENDER_IMAGE is not None:
+        try:
+            if _OWNED_RENDER_IMAGE.name in bpy.data.images and bpy.data.images[_OWNED_RENDER_IMAGE.name] == _OWNED_RENDER_IMAGE:
+                img = _OWNED_RENDER_IMAGE
+        except ReferenceError:
+            _OWNED_RENDER_IMAGE = None
     if img is not None:
         try:
             img.filepath = str(path)
@@ -84,6 +92,9 @@ def show_image_in_editor(image_path, open_window=True):
     if img is None:
         img = bpy.data.images.load(str(path), check_existing=False)
         img.name = _RENDER_IMAGE_NAME
+    if hasattr(img, "is_runtime_data"):
+        img.is_runtime_data = True
+    _OWNED_RENDER_IMAGE = img
     if path.suffix.lower() == ".exr":
         img.alpha_mode = "PREMUL"
     if not open_window or bpy.app.background:
@@ -118,6 +129,7 @@ class RenderTracker:
         self.completed_samples = 0
         self.active_workers = []
         self.downloaded_ids = set()
+        self.downloaded_frames = set()
         self.downloaded_count = 0
         self.latest_path = ""
         self.output_dir = ""
@@ -163,15 +175,20 @@ class RenderTracker:
         return (f"RayFlock {self.state.title()}: {self.completed_samples}/{self.total_samples} "
                 f"samples ({self.progress_pct:.0f}%){workers}")
 
-    def _download_artifact(self, artifact_id, frame_num):
+    def _download_artifact(self, artifact_id, frame_num, *, aux_name=""):
         dest = resolve_output_path(self.scene, frame_num, self.output_format, self.job_id)
+        if aux_name:
+            safe = Path(aux_name).name
+            dest = dest.parent / f"{dest.stem}_aux_{safe}"
         res = yield from self.client.download_artifact(self.job_id, dest, artifact_id)
         saved = res.get("dest_path") or str(dest)
         self.downloaded_ids.add(artifact_id)
-        self.downloaded_count += 1
-        self.latest_path = saved
-        self.output_dir = str(Path(saved).parent)
-        show_image_in_editor(saved, open_window=self.open_window)
+        if not aux_name:
+            self.downloaded_frames.add(int(frame_num))
+            self.downloaded_count = len(self.downloaded_frames)
+            self.latest_path = saved
+            self.output_dir = str(Path(saved).parent)
+            show_image_in_editor(saved, open_window=self.open_window)
         return saved
 
     def run(self):
@@ -187,8 +204,13 @@ class RenderTracker:
                     self._notify()
                     try:
                         yield from self.client.cancel_job(self.job_id)
-                    except Exception:
-                        pass
+                    except Exception as error:
+                        self.canceling = False
+                        self.status_line = f"Cancel failed: {error}"
+                        self._notify()
+                        next_poll = time.monotonic() + 0.55
+                        yield
+                        continue
                     self.state = "CANCELED"
                     self.status_line = f"Canceled {self.job_id}"
                     self._notify()
@@ -219,23 +241,40 @@ class RenderTracker:
                 self._update_wm_progress(self.progress_pct)
                 self._notify()
 
-                # Stream completed frame outputs back to local disk & Blender Image Editor as they finish.
+                # Identify authoritative primary outputs so compositor File Output artifacts never overwrite them.
+                final_id = job.get("final_artifact_id") or ""
+                primary_shas = {
+                    t.get("output_blob_sha256") for t in tasks
+                    if t.get("state") == "COMPLETED" and t.get("output_blob_sha256")
+                }
                 for art in artifacts:
                     kind = art.get("kind") or ""
                     art_id = art.get("artifact_id") or art.get("name") or ""
                     if kind not in _OUTPUT_KINDS or not art_id or art_id in self.downloaded_ids:
                         continue
-                    if not self.is_animation and kind != "FINAL_OUTPUT":
-                        continue
                     frame_num = art.get("frame_num")
                     if frame_num is None:
                         frame_num = self.frame_start
-                    yield from self._download_artifact(art_id, frame_num)
+                    if not self.is_animation:
+                        if kind != "FINAL_OUTPUT":
+                            continue
+                        if final_id and art_id != final_id:
+                            continue
+                        if not final_id and primary_shas and art.get("blob_sha256") and art.get("blob_sha256") not in primary_shas:
+                            continue
+                        yield from self._download_artifact(art_id, frame_num)
+                    else:
+                        sha = art.get("blob_sha256") or ""
+                        is_aux = bool(primary_shas and sha and sha not in primary_shas)
+                        if not is_aux and int(frame_num) in self.downloaded_frames:
+                            is_aux = True
+                        yield from self._download_artifact(
+                            art_id, frame_num, aux_name=(art.get("name") or art_id) if is_aux else ""
+                        )
                     self._notify()
 
                 if self.state in _TERMINAL_STATES:
                     if self.state == "COMPLETED":
-                        final_id = job.get("final_artifact_id") or ""
                         if not self.is_animation and (not final_id or final_id not in self.downloaded_ids):
                             yield from self._download_artifact(final_id or "final", self.frame_start)
                         self.progress_pct = 100.0

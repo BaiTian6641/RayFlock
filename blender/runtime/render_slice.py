@@ -95,6 +95,7 @@ def preview_chunks(scene, spec, path, offset, count, start):
 def main():
     spec = common.read_spec()
     scene = common.load_scene(spec)
+    scene.render.use_sequencer = False
     if spec.get("engine") and spec["engine"] != "CYCLES":
         raise ValueError("only Cycles supports sample ranges")
     backend = common.select_engine(scene, spec)

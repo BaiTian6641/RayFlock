@@ -51,7 +51,7 @@ func checkedDiff(id string, d protocol.SessionDiff) (protocol.SessionDiff, error
 	}
 	d.SessionID = id
 	if d.Camera == nil && d.World == nil && len(d.Lights) == 0 && len(d.Objects) == 0 &&
-		len(d.ShaderInputs) == 0 && d.Frame == nil && d.Samples == nil && d.ResolutionX == nil && d.ResolutionY == nil && d.Denoise == nil && d.Tile == nil {
+		len(d.ShaderInputs) == 0 && d.Frame == nil && d.Samples == nil && d.Progressive == nil && d.ResolutionX == nil && d.ResolutionY == nil && d.Denoise == nil && d.Tile == nil {
 		return d, invalid
 	}
 	if (d.Samples != nil && *d.Samples < 1) || !validSize(d.ResolutionX) || !validSize(d.ResolutionY) || (d.Tile != nil && !d.Tile.Valid()) {
@@ -114,6 +114,7 @@ func merge(dst *protocol.SessionDiff, src protocol.SessionDiff) {
 	dst.SessionID, dst.Class, dst.Epoch, dst.Rev = src.SessionID, src.Class, src.Epoch, src.Rev
 	replace(&dst.Frame, src.Frame)
 	replace(&dst.Samples, src.Samples)
+	replace(&dst.Progressive, src.Progressive)
 	replace(&dst.ResolutionX, src.ResolutionX)
 	replace(&dst.ResolutionY, src.ResolutionY)
 	replace(&dst.Denoise, src.Denoise)

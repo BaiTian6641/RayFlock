@@ -139,8 +139,6 @@ func (a *workerApp) startChild() {
 		"worker",
 		"--data-dir", a.dataDir,
 		"--token-file", a.tokenFile,
-		"--idle-only=false",
-		"--vram-reserve-mb", "2048",
 		"--tray-listen", "127.0.0.1:8445",
 	}
 	if _, err := os.Stat(filepath.Join(a.scriptsDir, "runtime", "probe_node.py")); err == nil {

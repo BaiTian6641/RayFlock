@@ -99,14 +99,24 @@ def render_matrix(scenes):
                     yield scene, obj, layer
 
 
+def _has_active_vse(scene):
+    if not scene.render.use_sequencer:
+        return False
+    ed = getattr(scene, "sequence_editor", None)
+    if not ed:
+        return False
+    return bool(getattr(ed, "strips_all", None) or getattr(ed, "sequences_all", None))
+
+
 def _variant(scene, camera, layer, animation):
     if not camera:
         raise ValueError(f"Select a camera in {scene.name}")
     render = scene.render
     samples = scene.cycles.samples if engine(scene) == "CYCLES" else scene.eevee.taa_render_samples
-    return {
-        "name": f"{scene.name} / {camera.name} / {layer.name}",
-        "scene_name": scene.name, "camera_name": camera.name, "view_layer": layer.name,
+    name = f"{scene.name} / {camera.name} / {layer.name}" if layer else f"{scene.name} / {camera.name}"
+    spec = {
+        "name": name,
+        "scene_name": scene.name, "camera_name": camera.name,
         "frame_start": scene.frame_start if animation else scene.frame_current,
         "frame_end": scene.frame_end if animation else scene.frame_current,
         "frame_step": scene.frame_step if animation else 1,
@@ -114,13 +124,16 @@ def _variant(scene, camera, layer, animation):
         "resolution_x": max(4, render.resolution_x * render.resolution_percentage // 100),
         "resolution_y": max(4, render.resolution_y * render.resolution_percentage // 100),
     }
+    if layer is not None:
+        spec["view_layer"] = layer.name
+    return spec
 
 
 def job_request(scene, camera, layer, mode, tier, report):
     spec = _variant(scene, camera, layer, mode == "ANIMATION_POOL")
     name = spec.pop("name")
     cluster = mode == "STILL_CLUSTER_CYCLES"
-    if cluster and (engine(scene) != "CYCLES" or report.cryptomatte or
+    if cluster and (engine(scene) != "CYCLES" or report.cryptomatte or _has_active_vse(scene) or
                     bpy.app.version < (4, 4, 0) or spec["samples"] < 2):
         mode, cluster = "STILL_SINGLE", False
     fmt = scene.render.image_settings.file_format

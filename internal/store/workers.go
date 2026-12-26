@@ -167,8 +167,12 @@ func (s *SQLiteStore) UpdateWorkerHeartbeat(ctx context.Context, workerID string
 				local_override_mode = ?,
 				active_tasks = MAX(?, (SELECT COUNT(*) FROM tasks
 					WHERE assigned_worker_id = workers.worker_id AND state IN ('DISPATCHED','RUNNING'))),
-				active_session_id = (SELECT session_id FROM warm_sessions
-					WHERE assigned_worker_id = workers.worker_id AND state NOT IN ('CLOSED','EXPIRED')),
+				active_session_id = COALESCE(
+					(SELECT session_id FROM warm_sessions
+						WHERE assigned_worker_id = workers.worker_id AND state NOT IN ('CLOSED','EXPIRED')),
+					(SELECT session_id FROM warm_sessions
+						WHERE session_id = workers.active_session_id AND state NOT IN ('CLOSED','EXPIRED'))
+				),
 				last_heartbeat_at = ?,
 				updated_at = ?
 			WHERE worker_id = ?`,

@@ -112,6 +112,43 @@ class WarmControl(unittest.TestCase):
                     else:
                         self.assertTrue(payload.startswith(b"\x89PNG"))
 
+    def test_progressive_rfvt_sample_waves(self):
+        tile0 = {"tile_id": 0, "total_tiles": 4, "x": 0, "y": 0, "width": 64, "height": 48,
+                 "canvas_w": 128, "canvas_h": 96, "overscan_px": 0, "worker_slot": 1}
+        commands = [
+            {"type": "diff", "diff": {"session_id": "sp", "epoch": 1, "rev": 1, "class": "HOT",
+                                      "samples": 8, "progressive": True, "tile": tile0}},
+            {"type": "shutdown"},
+        ]
+        wire = "".join(json.dumps(cmd) + "\n" for cmd in commands).encode()
+        with tempfile.TemporaryDirectory() as folder:
+            env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+            env.update(HOME=folder, TMPDIR=folder)
+            spec = {
+                "session": {"session_id": "sp", "engine": "CYCLES", "epoch": 1,
+                            "codec": "PNG_SDR8", "resolution_x": 128, "resolution_y": 96},
+                "sandbox_dir": folder, "samples": 8, "device_backend": "CPU", "gpu_uuids": [],
+            }
+            path = Path(folder) / "spec.json"
+            path.write_text(json.dumps(spec))
+            args = [BLENDER, "--background", "--factory-startup", "--disable-autoexec",
+                    "--python-exit-code", "1", "--python", str(WORKER), "--", "--spec", str(path)]
+            proc = subprocess.run(args, env=env, input=wire, capture_output=True, timeout=90)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            raw = (Path(folder) / "frames.rfvf").read_bytes()
+            pos = 0
+            waves = []
+            while pos < len(raw):
+                (flen,) = struct.unpack_from(">I", raw, pos)
+                frame = raw[pos + 4:pos + 4 + flen]
+                pos += 4 + flen
+                hdr = struct.unpack_from(">4sBBBBIQIIHHIHHHHHHBBBB", frame)
+                magic, _ver, _cid, flags, _res, _ep, _rev, sd, st, w, h, *_ = hdr
+                self.assertEqual((magic, w, h, st), (b"RFVT", 64, 48, 8))
+                waves.append((sd, bool(flags & 1)))
+            # 8 samples -> waves 1, 2, 4, 8 (only last has FrameFlagFinal set!)
+            self.assertEqual(waves, [(1, False), (2, False), (4, False), (8, True)])
+
 
 if __name__ == "__main__":
     unittest.main()

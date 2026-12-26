@@ -40,11 +40,11 @@ function Write-Warn([string]$Msg) { Write-Host "  [WARN] $Msg" -ForegroundColor 
 function Write-Fail([string]$Msg) { Write-Host "  [FAIL] $Msg" -ForegroundColor Red }
 
 Write-Host "========================================================================" -ForegroundColor Cyan
-Write-Host " RayFlock — Windows 11 RTX PRO 4000 Blackwell SFF 1-Minute Quickstart" -ForegroundColor Cyan
+Write-Host " RayFlock - Windows 11 RTX PRO 4000 Blackwell SFF 1-Minute Quickstart" -ForegroundColor Cyan
 Write-Host "========================================================================" -ForegroundColor Cyan
 
 # Step 1: Locate Blender executable and enforce Blackwell version gate
-Write-Step "Step 1/5 — Checking Blender version (Blackwell hard gate)"
+Write-Step "Step 1/5 - Checking Blender version (Blackwell hard gate)"
 
 function Find-BlenderExe([string]$Explicit) {
     if ($Explicit -and (Test-Path -LiteralPath $Explicit)) {
@@ -85,7 +85,7 @@ if ($bMaj -lt 4 -or ($bMaj -eq 4 -and $bMin -lt 4)) {
 Write-Ok "Certified Blender $bVer detected at $blenderExe"
 
 # Step 2: Run blackwell_probe.py (E10) and validate GPU driver, 70W envelope, ECC
-Write-Step "Step 2/5 — Probing NVIDIA RTX PRO 4000 Blackwell SFF hardware & driver"
+Write-Step "Step 2/5 - Probing NVIDIA RTX PRO 4000 Blackwell SFF hardware & driver"
 
 $probeScript = Join-Path $PSScriptRoot "..\..\scripts\m0\blackwell_probe.py"
 $probeJsonPath = Join-Path $env:TEMP "rayflock_blackwell_probe.json"
@@ -130,10 +130,10 @@ if (-not $SkipProbe -and $pythonCmd -and (Test-Path -LiteralPath $probeScript)) 
                 Write-Ok "NVIDIA Driver $drv satisfies Blackwell CUDA 13 / OptiX gate."
             }
             if ($gpu.sw_power_cap_healthy_envelope) {
-                Write-Ok "70W SwPowerCap active — healthy normal SFF workstation power envelope."
+                Write-Ok "70W SwPowerCap active - healthy normal SFF workstation power envelope."
             }
             if ($gpu.hw_thermal_slowdown) {
-                Write-Warn "HwThermalSlowdown active — check SFF workstation chassis airflow."
+                Write-Warn "HwThermalSlowdown active - check SFF workstation chassis airflow."
             }
         }
         if ($report.windows_session.applicable -and $report.windows_session.tdr_delay -lt 10) {
@@ -159,14 +159,14 @@ if (-not $SkipProbe -and $pythonCmd -and (Test-Path -LiteralPath $probeScript)) 
 }
 
 # Step 3: Persistent OPTIX_CACHE_PATH
-Write-Step "Step 3/5 — Persisting OPTIX_CACHE_PATH (avoids repeat 10-min cold PTX JIT warmup)"
+Write-Step "Step 3/5 - Persisting OPTIX_CACHE_PATH (avoids repeat 10-min cold PTX JIT warmup)"
 New-Item -ItemType Directory -Force -Path $OptixCachePath | Out-Null
 [Environment]::SetEnvironmentVariable("OPTIX_CACHE_PATH", $OptixCachePath, "User")
 $env:OPTIX_CACHE_PATH = $OptixCachePath
 Write-Ok "OPTIX_CACHE_PATH=$OptixCachePath"
 
 # Step 4: Install & Start Interactive User-Session Tray Worker
-Write-Step "Step 4/5 — Installing & starting User-Session Tray Worker (Session 1+)"
+Write-Step "Step 4/5 - Installing & starting User-Session Tray Worker (Session 1+)"
 $trayInstaller = Join-Path $PSScriptRoot "install-tray-worker.ps1"
 if (-not (Test-Path -LiteralPath $trayInstaller)) {
     throw "Missing $trayInstaller"
@@ -186,7 +186,7 @@ if ($IdleOnly)   { $trayParams["IdleOnly"]   = $true }
 & $trayInstaller @trayParams
 
 # Step 5: Summary
-Write-Step "Step 5/5 — Blackwell SFF Workstation Ready"
+Write-Step "Step 5/5 - Blackwell SFF Workstation Ready"
 Write-Ok "Node is registered as an interactive User-Session Tray Worker (Cycles OptiX + EEVEE Vulkan)."
 Write-Host "  - First Cycles OptiX frame compiles Blackwell sm_120 PTX kernels into OPTIX_CACHE_PATH (up to 10-min grace window); subsequent jobs start immediately."
 Write-Host "  - Run 'rayflock doctor' anytime to verify TLS, VRAM budget, and export a redacted diagnostics bundle."

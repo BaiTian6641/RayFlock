@@ -341,6 +341,11 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		req.SingleUse = true
 	}
 
+	if req.SingleUse && req.Role != protocol.RoleJoin {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_REQUEST", "single_use is only supported for join tokens")
+		return
+	}
+
 	minter, ok := s.auth.(tokenMinter)
 	if !ok {
 		writeAPIError(w, http.StatusNotImplemented, "NOT_IMPLEMENTED", "authenticator does not support token minting")
@@ -390,6 +395,7 @@ func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 		s.writeDomainError(w, err)
 		return
 	}
+	s.revokeWSToken(tokenID)
 	s.recordAuditEvent(r.Context(), "token", tokenID, "token_revoked", map[string]any{})
 	// RevokeToken returns no token metadata. Refresh from the authoritative list.
 	s.pushAdminKeys(r.Context(), nil)
@@ -726,7 +732,7 @@ func (s *Server) handleCASGetBlob(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-RayFlock-Size", strconv.FormatInt(meta.SizeBytes, 10))
 	w.Header().Set("X-RayFlock-Uncompressed-Size", strconv.FormatInt(meta.SizeBytes, 10))
 	w.Header().Set("ETag", `"`+meta.SHA256+`"`)
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.Header().Set("Cache-Control", "private, no-store")
 
 	if outCodec == protocol.CodecZstd {
 		w.Header().Set("Content-Encoding", "zstd")
@@ -1051,8 +1057,15 @@ func (s *Server) handleGetJobArtifact(w http.ResponseWriter, r *http.Request) {
 		safeName = "artifact.bin"
 	}
 
+	disp := "attachment"
+	switch strings.ToLower(strings.TrimSpace(strings.Split(ct, ";")[0])) {
+	case "image/png", "image/jpeg", "image/webp":
+		disp = "inline"
+	}
 	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`inline; filename="%s"`, safeName))
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`%s; filename="%s"`, disp, safeName))
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-RayFlock-SHA256", matched.BlobSHA256)
 	w.Header().Set("X-RayFlock-Size", strconv.FormatInt(meta.SizeBytes, 10))
 	if outCodec == protocol.CodecZstd {

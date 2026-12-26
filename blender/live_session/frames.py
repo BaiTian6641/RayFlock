@@ -186,7 +186,7 @@ def _readback_tile(scene, codec, crop_box, folder):
 
     import OpenImageIO as oiio
 
-    if codec in (1, 4, 2):
+    if codec in (1, 4):
         compat.set_image_format(settings, "PNG", 8)
         settings.color_mode = "RGBA"
         path = folder / "tile_raw.png"
@@ -204,12 +204,10 @@ def _readback_tile(scene, codec, crop_box, folder):
             alpha = np.full(pixels.shape[:2] + (1,), 255, dtype=np.uint8)
             pixels = np.concatenate([pixels, alpha], axis=2)
         cropped = _crop_pixels(pixels, crop_x, crop_y, target_w, target_h)
-        if codec == 2:
-            return cropped.tobytes(), "oiio_tile_raw"
         return _encode_oiio_u8(cropped, codec, folder), "oiio_tile_crop"
 
-    # RGBA16F_ZSTD linear tile
-    compat.set_image_format(settings, "OPEN_EXR", 16, "NONE")
+    # Linear float32 path for RGBA8_RAW (codec 2) and RGBA16F_ZSTD (codec 3)
+    compat.set_image_format(settings, "OPEN_EXR", 16 if codec == 3 else 32, "NONE")
     settings.color_mode = "RGBA"
     path = folder / "tile_linear.exr"
     image.save_render(str(path), scene=scene)
@@ -220,7 +218,14 @@ def _readback_tile(scene, codec, crop_box, folder):
         pixels = inp.read_image(oiio.FLOAT)
     finally:
         inp.close()
+    if pixels is None:
+        raise RuntimeError("failed to read rendered tile EXR")
+    if pixels.shape[2] == 3:
+        alpha = np.ones(pixels.shape[:2] + (1,), dtype=np.float32)
+        pixels = np.concatenate([pixels, alpha], axis=2)
     cropped = _crop_pixels(pixels, crop_x, crop_y, target_w, target_h)
+    if codec == 2:
+        return np.rint(np.clip(cropped, 0.0, 1.0) * 255.0).astype(np.uint8).tobytes(), "oiio_tile_raw"
     return zstd(cropped.astype("<f2").tobytes()), "oiio_tile_exr"
 
 
@@ -246,22 +251,114 @@ def _encode_oiio_u8(pixels, codec, folder):
     return out_path.read_bytes()
 
 
-def encode_tile(scene, codec, revision, tile, crop_box, folder, start):
+def progressive_chunks(target):
+    """Split target samples into exponential streaming waves (e.g. 16 -> [1, 1, 2, 4, 8])."""
+    target = max(1, int(target))
+    if target <= 1:
+        return [1]
+    chunks = []
+    done = 0
+    while done < target:
+        step = min(target - done, max(1, min(done, 32)))
+        chunks.append(step)
+        done += step
+    return chunks
+
+
+def read_linear_crop(scene, crop_box, folder):
+    """Read the latest Render Result as top-down linear float32 RGBA, cropping overscan."""
+    import OpenImageIO as oiio
+
+    settings = scene.render.image_settings
+    compat.set_image_format(settings, "OPEN_EXR", 32, "NONE")
+    settings.color_mode = "RGBA"
+    path = folder / "prog_chunk.exr"
+    bpy.data.images["Render Result"].save_render(str(path), scene=scene)
+    inp = oiio.ImageInput.open(str(path))
+    if not inp:
+        raise OSError(oiio.geterror())
+    try:
+        pixels = inp.read_image(oiio.FLOAT)
+    finally:
+        inp.close()
+    if pixels is None:
+        raise RuntimeError("failed to read progressive EXR chunk")
+    if pixels.shape[2] == 3:
+        alpha = np.ones(pixels.shape[:2] + (1,), dtype=np.float32)
+        pixels = np.concatenate([pixels, alpha], axis=2)
+    if crop_box is not None:
+        crop_x, crop_y, target_w, target_h = crop_box
+        return _crop_pixels(pixels, crop_x, crop_y, target_w, target_h)
+    return np.ascontiguousarray(pixels)
+
+
+def encode_linear_progressive(scene, avg_linear, codec, revision, samples_done, samples_target,
+                              is_final, tile, folder, start):
+    """Color-manage accumulated linear float32 pixels and pack as RFVT or RFVF."""
+    h, w = avg_linear.shape[:2]
+    if codec in (1, 4):
+        fmt = "WEBP" if codec == 1 else "PNG"
+        settings = scene.render.image_settings
+        compat.set_image_format(settings, fmt, 8, quality=82)
+        settings.color_mode = "RGBA"
+        img = bpy.data.images.new("_RayFlockProgTmp", w, h, alpha=True, float_buffer=True)
+        try:
+            img.pixels.foreach_set(np.ascontiguousarray(avg_linear[::-1]).reshape(-1))
+            out_path = folder / ("prog_out." + fmt.lower())
+            img.save_render(str(out_path), scene=scene)
+            payload = out_path.read_bytes()
+        finally:
+            bpy.data.images.remove(img)
+    elif codec == 2:
+        # Linear RGBA8 quantization, matching ordinary RFVF and RFVT paths.
+        payload = np.rint(np.clip(avg_linear, 0.0, 1.0) * 255.0).astype(np.uint8).tobytes()
+    else:
+        payload = zstd(avg_linear.astype("<f2").tobytes())
+
+    if not payload or len(payload) > MAX_PAYLOAD:
+        raise ValueError("invalid progressive frame payload size")
+    flags = (1 if is_final else 0) | 4  # optional final, RGBA
+    if codec in (1, 4):
+        flags |= 8  # display-referred
+    elapsed = common.elapsed_ms(start)
+    if tile is not None:
+        header = TILE_HEADER.pack(
+            b"RFVT", 1, codec, flags, 0,
+            *revision, samples_done, samples_target,
+            tile["width"], tile["height"], elapsed,
+            tile["tile_id"], tile["total_tiles"],
+            tile["x"], tile["y"],
+            tile["canvas_w"], tile["canvas_h"],
+            tile.get("worker_slot", 0), 0, 0, 0,
+        )
+    else:
+        header = HEADER.pack(
+            b"RFVF", 1, codec, flags, 0,
+            *revision, samples_done, samples_target,
+            w, h, elapsed,
+        )
+    return header + payload, "progressive_subset"
+
+
+def encode_tile(scene, codec, revision, tile, crop_box, folder, start,
+                *, samples_done=None, samples_target=None, is_final=True):
     """Encode a rendered tile as a 52-byte RFVT binary frame."""
     r = scene.render
     cycles = r.engine == "CYCLES"
-    samples = scene.cycles.samples if cycles else scene.eevee.taa_render_samples
+    default_samples = scene.cycles.samples if cycles else scene.eevee.taa_render_samples
+    sd = default_samples if samples_done is None else samples_done
+    st = default_samples if samples_target is None else samples_target
     payload, source = _readback_tile(scene, codec, crop_box, folder)
     if not payload or len(payload) > MAX_PAYLOAD:
         raise ValueError("invalid RFVT payload size")
-    flags = 1 | 4  # final, RGBA
+    flags = (1 if is_final else 0) | 4  # final, RGBA
     if cycles and scene.cycles.use_denoising:
         flags |= 2
     if codec in (1, 4):
         flags |= 8  # display-referred
     header = TILE_HEADER.pack(
         b"RFVT", 1, codec, flags, 0,
-        *revision, samples, samples,
+        *revision, sd, st,
         tile["width"], tile["height"], common.elapsed_ms(start),
         tile["tile_id"], tile["total_tiles"],
         tile["x"], tile["y"],
@@ -271,18 +368,21 @@ def encode_tile(scene, codec, revision, tile, crop_box, folder, start):
     return header + payload, source
 
 
-def encode(scene, codec, revision, folder, start):
+def encode(scene, codec, revision, folder, start,
+           *, samples_done=None, samples_target=None, is_final=True):
     r = scene.render
     cycles = r.engine == "CYCLES"
-    samples = scene.cycles.samples if cycles else scene.eevee.taa_render_samples
+    default_samples = scene.cycles.samples if cycles else scene.eevee.taa_render_samples
+    sd = default_samples if samples_done is None else samples_done
+    st = default_samples if samples_target is None else samples_target
     payload, source = readback(scene, codec, folder)
     if not payload or len(payload) > MAX_PAYLOAD:
         raise ValueError("invalid RFVF payload size")
-    flags = 1 | 4  # final, RGBA
+    flags = (1 if is_final else 0) | 4  # final, RGBA
     if cycles and scene.cycles.use_denoising:
         flags |= 2
     if codec in (1, 4):
         flags |= 8  # display-referred
-    header = HEADER.pack(b"RFVF", 1, codec, flags, 0, *revision, samples, samples,
+    header = HEADER.pack(b"RFVF", 1, codec, flags, 0, *revision, sd, st,
                          r.resolution_x, r.resolution_y, common.elapsed_ms(start))
     return header + payload, source

@@ -63,8 +63,14 @@ func (s *Scheduler) reconcile(ctx context.Context, v *jobView, finalID string, r
 			merged = true
 		}
 	}
+	viable := map[logicalUnit]bool{}
 	for _, t := range v.tasks {
-		if t.State == protocol.TaskFailed && !v.won[unit(t)] {
+		if t.State == protocol.TaskQueued || t.State == protocol.TaskDispatched || t.State == protocol.TaskRunning {
+			viable[unit(t)] = true
+		}
+	}
+	for _, t := range v.tasks {
+		if t.State == protocol.TaskFailed && !v.won[unit(t)] && !viable[unit(t)] {
 			failed = true
 		}
 	}
@@ -278,7 +284,7 @@ func (s *Scheduler) claim(ctx context.Context, w protocol.WorkerRecord, j protoc
 	// ClaimNextTask may select a different job with the same version/engine.
 	// Recheck its complete admission policy and scout barrier before sending.
 	req := protocol.TaskClaimRequest{
-		WorkerID: w.WorkerID, AdmissionBudgetMB: w.AdmissionBudgetMB, SupportedVersions: []string{j.BlenderVersion},
+		WorkerID: w.WorkerID, JobID: j.JobID, AdmissionBudgetMB: w.AdmissionBudgetMB, SupportedVersions: []string{j.BlenderVersion},
 		SupportedEngines: []protocol.RenderEngine{j.Engine}, SupportsOSL: w.VerifiedCaps.SupportsOSL,
 		AllowAutoexec: w.AllowAutoexec, AffinityFingerprint: w.VerifiedCaps.AffinityFingerprint,
 		AllowedTaskKinds: []protocol.TaskKind{kind}, LeaseTTL: s.ttl, Now: now,

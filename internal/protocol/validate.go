@@ -24,6 +24,15 @@ func IsValidSHA256Hex(s string) bool {
 	return true
 }
 
+// IsSafeArtifactName enforces a single portable filename with no path separators.
+func IsSafeArtifactName(name string) bool {
+	if strings.ContainsAny(name, `/\`) {
+		return false
+	}
+	clean, err := SanitizeVirtualPath(name)
+	return err == nil && clean == name
+}
+
 // SanitizeVirtualPath normalizes and strictly validates a sandbox-relative POSIX path.
 // Rejects path traversal (..), absolute paths, Windows drive letters, UNC paths,
 // backslashes, control characters, NUL bytes, and reserved Windows device names.

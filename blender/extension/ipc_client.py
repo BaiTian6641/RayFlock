@@ -75,8 +75,9 @@ class LoopbackHTTPConnection(http.client.HTTPConnection):
                         block = sock.recv(256 << 10)
                         if not block:
                             break
-                        if self.incoming.write(block) > _MAX_RESPONSE:
+                        if self.incoming.tell() + len(block) > _MAX_RESPONSE:
                             raise IPCError("Companion response too large")
+                        self.incoming.write(block)
                     if time.monotonic() < budget:
                         continue
                 except BlockingIOError:

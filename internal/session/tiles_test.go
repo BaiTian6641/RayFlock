@@ -281,3 +281,79 @@ func TestTileStartRollbackAndPrimaryExit(t *testing.T) {
 		t.Fatal("primary exit leaked the session")
 	}
 }
+
+func TestProgressiveTileSampleStreaming(t *testing.T) {
+	ctx := t.Context()
+	c, _, ch := setup()
+	r := request()
+	r.Tiled = true
+	s, err := c.CreateSession(ctx, r, "artist")
+	must(t, err)
+	id := s.SessionID
+	receive(t, ch) // start_session
+	must(t, c.HandleWorkerEvent(ctx, "w", p.SessionEvent{SessionID: id, Epoch: 1, Type: "state_changed", State: p.SessionWarm}))
+	frames, ctrl, unsub, err := c.SubscribeFrames(ctx, id)
+	must(t, err)
+	defer unsub()
+	receive(t, ctrl) // initial state_changed
+
+	prog := true
+	must(t, c.ApplyDiff(ctx, id, p.SessionDiff{Epoch: 1, Rev: 1, Class: p.DiffHot, Samples: new(16), Progressive: &prog}))
+	d := receive(t, ch).Diff
+	receive(t, ctrl) // tile_assigned
+
+	mkTile := func(done, target uint32, final bool) []byte {
+		flags := p.FrameFlagHasAlpha | p.FrameFlagDisplayReferred
+		if final {
+			flags |= p.FrameFlagFinal
+		}
+		raw, err := p.EncodeTileFrame(p.TileFrameHeader{
+			BinaryFrameHeader: p.BinaryFrameHeader{
+				Version: 1, Codec: p.FrameCodecPNGSDR8, Flags: flags,
+				Epoch: 1, Rev: 1, SamplesDone: done, SamplesTarget: target,
+				Width: uint16(d.Tile.Width), Height: uint16(d.Tile.Height), ElapsedMS: done * 10,
+			},
+			TileID: uint16(d.Tile.TileID), TotalTiles: uint16(d.Tile.TotalTiles),
+			TileX: uint16(d.Tile.X), TileY: uint16(d.Tile.Y),
+			CanvasW: uint16(d.Tile.CanvasW), CanvasH: uint16(d.Tile.CanvasH),
+			WorkerSlot: uint8(d.Tile.WorkerSlot),
+		}, []byte("png"))
+		must(t, err)
+		return raw
+	}
+
+	if !c.HandleWorkerFrameFrom("w", id, mkTile(1, 16, false)) {
+		t.Fatal("step 1/16 rejected")
+	}
+	if c.HandleWorkerFrameFrom("w", id, mkTile(1, 16, false)) {
+		t.Fatal("duplicate step 1/16 accepted")
+	}
+	receive(t, frames)
+	if ev := receive(t, ctrl); ev.Type != "tile_progress" || ev.SamplesDone != 1 || ev.SamplesTarget != 16 {
+		t.Fatalf("unexpected progress event: %+v", ev)
+	}
+	if len(ch) != 0 {
+		t.Fatal("next tile must not be stolen before final sample")
+	}
+	if !c.HandleWorkerFrameFrom("w", id, mkTile(4, 16, false)) {
+		t.Fatal("step 4/16 rejected")
+	}
+	receive(t, frames)
+	if ev := receive(t, ctrl); ev.Type != "tile_progress" || ev.SamplesDone != 4 {
+		t.Fatalf("unexpected progress event 4/16: %+v", ev)
+	}
+
+	if !c.HandleWorkerFrameFrom("w", id, mkTile(16, 16, true)) {
+		t.Fatal("final 16/16 rejected")
+	}
+	receive(t, frames)
+	if ev := receive(t, ctrl); ev.Type != "tile_completed" || ev.SamplesDone != 16 {
+		t.Fatalf("unexpected completion event: %+v", ev)
+	}
+	if ev := receive(t, ctrl); ev.Type != "tile_assigned" {
+		t.Fatalf("expected stolen tile_assigned, got %+v", ev)
+	}
+	if nextDiff := receive(t, ch).Diff; nextDiff.Tile.TileID == d.Tile.TileID {
+		t.Fatal("same tile re-assigned")
+	}
+}

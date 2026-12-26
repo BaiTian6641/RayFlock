@@ -8,11 +8,20 @@ import bpy
 from .projection import live_projection, row_major
 
 
+def _node_extra(node):
+    if node.type == "VALUE" and node.outputs:
+        return ("val", float(node.outputs[0].default_value))
+    if node.type == "VALTORGB" and getattr(node, "color_ramp", None):
+        cr = node.color_ramp
+        return ("ramp", cr.interpolation, tuple((float(e.position), tuple(float(c) for c in e.color)) for e in cr.elements))
+    return None
+
+
 def _graph(tree):
     if not tree:
         return ()
     nodes = tuple((n.name, n.bl_idname, getattr(getattr(n, "image", None), "name", None),
-                   getattr(getattr(n, "node_tree", None), "name", None)) for n in tree.nodes)
+                   getattr(getattr(n, "node_tree", None), "name", None), _node_extra(n)) for n in tree.nodes)
     links = tuple((link.from_node.name, link.from_socket.identifier,
                    link.to_node.name, link.to_socket.identifier) for link in tree.links)
     return nodes, links
@@ -57,7 +66,7 @@ def _world(tree):
 def _scene_values(scene):
     """Keys identify targets for coalescing. Only values cross the wire."""
     values = {}
-    structure = []
+    structure = [("engine", scene.render.engine)]
     materials = {}
     for obj in scene.objects:
         slots = tuple(slot.material.name if slot.material else None for slot in obj.material_slots)
@@ -72,6 +81,7 @@ def _scene_values(scene):
             size = {"AREA": "size", "SUN": "angle"}.get(light.type, "shadow_soft_size")
             patch.update(energy=light.energy, color=list(light.color), size=getattr(light, size))
             values["lights", obj.name] = patch
+            values["objects", obj.name] = {"name": obj.name, "hide_render": obj.hide_render}
         elif obj.type != "CAMERA":
             patch["hide_render"] = obj.hide_render
             values["objects", obj.name] = patch
@@ -192,7 +202,7 @@ class Capture:
     def flush(self, session_id, now, *, immediate=False):
         if self.first is None:
             return None
-        if not immediate and now - self.last < 0.06 and now - self.first < 0.18:
+        if not immediate and now - self.last < 0.05 and now - self.first < 0.09:
             return None
         self.rev += 1
         kind = "WARM" if ("frame", None) in self.pending else "HOT"

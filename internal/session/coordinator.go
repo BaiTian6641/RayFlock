@@ -186,28 +186,56 @@ func (c *Coordinator) CreateSession(ctx context.Context, r protocol.CreateSessio
 		State: protocol.SessionProvisioning, BlenderVersion: r.BlenderVersion, Engine: r.Engine, Epoch: 1,
 		LeaseExpiresAt: now.Add(c.ttl), CreatedBy: actor, CreatedAt: now, UpdatedAt: now,
 	}
-	var team []protocol.WorkerRecord
+	var candidates []protocol.WorkerRecord
 	for _, w := range workers {
 		if busy[w.WorkerID] || c.LeasedSession(w.WorkerID) != "" || w.ActiveTasks != 0 || w.ActiveSessionID != "" || !admission.Eligible(w, job, protocol.TaskRenderFrame, now) {
 			continue
 		}
-		if s.AssignedWorkerID != "" {
-			team = append(team, w)
-			continue
+		candidates = append(candidates, w)
+	}
+	var team []protocol.WorkerRecord
+	if r.Tiled {
+		for len(candidates) > 0 {
+			s.AssignedWorkerID = candidates[0].WorkerID
+			s.WorkerIDs = make([]string, len(candidates))
+			for i, w := range candidates {
+				s.WorkerIDs[i] = w.WorkerID
+			}
+			err = c.store.CreateSessionWithPins(ctx, s, hashes)
+			if err == nil {
+				team = candidates
+				break
+			}
+			if !errors.Is(err, protocol.ErrConflict) {
+				return protocol.WarmSession{}, err
+			}
+			// Drop any worker that raced with a batch claim and retry once with remaining idle workers.
+			s.AssignedWorkerID, s.WorkerIDs = "", nil
+			next := candidates[:0]
+			for _, w := range candidates {
+				cur, gerr := c.store.GetWorker(ctx, w.WorkerID)
+				if gerr == nil && cur.Status == protocol.WorkerReady && cur.ActiveTasks == 0 && cur.ActiveSessionID == "" {
+					next = append(next, cur)
+				}
+			}
+			if len(next) == len(candidates) {
+				next = candidates[1:]
+			}
+			candidates = next
 		}
-		s.AssignedWorkerID = w.WorkerID
-		err = c.store.CreateSessionWithPins(ctx, s, hashes)
-		if errors.Is(err, protocol.ErrConflict) {
-			s.AssignedWorkerID = ""
-			continue
-		}
-		if err != nil {
-			return protocol.WarmSession{}, err
-		}
-		if !r.Tiled {
+	} else {
+		for _, w := range candidates {
+			s.AssignedWorkerID = w.WorkerID
+			err = c.store.CreateSessionWithPins(ctx, s, hashes)
+			if errors.Is(err, protocol.ErrConflict) {
+				s.AssignedWorkerID = ""
+				continue
+			}
+			if err != nil {
+				return protocol.WarmSession{}, err
+			}
 			break
 		}
-		team = append(team, w)
 	}
 	if s.AssignedWorkerID == "" {
 		return protocol.WarmSession{}, fmt.Errorf("%w: no idle compatible live worker", protocol.ErrConflict)

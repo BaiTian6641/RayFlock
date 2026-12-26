@@ -156,9 +156,21 @@ class BlobStage:
         src_dir: Path,
         cas_prefix: str,
         category: str,
+        *,
+        allowed_suffixes: Optional[set[str]] = None,
     ) -> tuple[Optional[str], int]:
-        """Stage every regular file in src_dir under `cas/<cas_prefix>/<group_hash>/...`."""
-        all_files = sorted(p.resolve() for p in src_dir.rglob("*") if p.is_file())
+        """Stage regular files contained inside src_dir under `cas/<cas_prefix>/<group_hash>/...`."""
+        src_root = src_dir.resolve()
+        all_files = []
+        for p in sorted(src_dir.rglob("*")):
+            if not p.is_file():
+                continue
+            rp = p.resolve()
+            if not rp.is_relative_to(src_root):
+                continue
+            if allowed_suffixes is not None and rp.suffix.lower() not in allowed_suffixes:
+                continue
+            all_files.append(rp)
         if not all_files:
             return None, 0
 
@@ -272,6 +284,8 @@ def extract_dirty_images(dirty_dir: Path) -> dict[str, dict[str, Any]]:
             continue
         if img.source == "VIEWER" or getattr(img, "is_runtime_data", False) or not img.is_dirty:
             continue
+        if img.source == "TILED" and len(getattr(img, "tiles", ())) > 1:
+            raise ValueError(f"Save modified UDIM image tiles before submitting: {img.name}")
         if not img.has_data:
             raise ValueError(f"Cannot read modified pixels for {img.name}")
         width, height = int(img.size[0]), int(img.size[1])
@@ -733,21 +747,33 @@ def _trace_category5_bakes_fluid_pointcache(
             continue
         for mod in list(obj.modifiers):
             if mod.type == "NODES":
+                gn_exts = {".blob", ".meta", ".bphys", ".vdb"}
+                bakes = list(getattr(mod, "bakes", ()))
+                has_explicit_disk_bake = any(
+                    getattr(b, "bake_target", "DISK") == "DISK" for b in bakes
+                )
                 mod_bake_dir = getattr(mod, "bake_directory", "")
                 if mod_bake_dir:
                     abs_dir = resolve_blender_path(mod_bake_dir, base_dir)
                     if abs_dir is not None and abs_dir.is_dir():
-                        vdir, count = stage.stage_directory_tree(abs_dir, "caches", "cache")
-                        if vdir and count > 0:
-                            mod.bake_directory = blender_relative_path(vdir, from_blend_vpath)
-                    elif abs_dir is not None and any(getattr(mod, "bakes", ())):
+                        if has_explicit_disk_bake or abs_dir.resolve().is_relative_to(base_dir.resolve()):
+                            vdir, count = stage.stage_directory_tree(
+                                abs_dir, "caches", "cache", allowed_suffixes=gn_exts
+                            )
+                            if vdir and count > 0:
+                                mod.bake_directory = blender_relative_path(vdir, from_blend_vpath)
+                    elif abs_dir is not None and has_explicit_disk_bake:
                         preflight.add_missing(f"GN_BAKE_DIR:{obj.name}.{mod.name}:{mod_bake_dir}")
 
-                for bake in list(getattr(mod, "bakes", ())):
-                    if getattr(bake, "use_custom_path", False) and getattr(bake, "directory", ""):
+                for bake in bakes:
+                    if (getattr(bake, "bake_target", "DISK") != "PACKED"
+                            and getattr(bake, "use_custom_path", False)
+                            and getattr(bake, "directory", "")):
                         abs_dir = resolve_blender_path(bake.directory, base_dir)
                         if abs_dir is not None and abs_dir.is_dir():
-                            vdir, count = stage.stage_directory_tree(abs_dir, "caches", "cache")
+                            vdir, count = stage.stage_directory_tree(
+                                abs_dir, "caches", "cache", allowed_suffixes=gn_exts
+                            )
                             if vdir and count > 0:
                                 bake.directory = blender_relative_path(vdir, from_blend_vpath)
                         else:
@@ -1154,6 +1180,7 @@ def trace_blend_file(
         rewritten_lib_vpath: dict[str, str] = {}
         for node_key in sorted(cyclic_nodes):
             if node_key == root_key:
+                rewritten_lib_vpath[root_key] = "main.blend"
                 continue
             p = open_paths[node_key]
             key_hash = hashlib.sha256(node_key.encode("utf-8")).hexdigest()[:16]

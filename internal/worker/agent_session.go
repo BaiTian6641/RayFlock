@@ -86,6 +86,12 @@ func (a *WorkerAgent) startWarmSession(parent context.Context, msg protocol.Work
 		job = *msg.Job
 	}
 	a.mu.Lock()
+	if !resync && len(a.activeTasks) > 0 {
+		a.mu.Unlock()
+		cancel(nil)
+		a.sendSessionEvent(parent, s.session.SessionID, "closed", protocol.SessionClosed, s.session.Epoch, s.session.LatestRev, "worker busy with batch task")
+		return
+	}
 	prev := a.activeSession
 	if prev != nil {
 		if prev.session.SessionID == s.session.SessionID {

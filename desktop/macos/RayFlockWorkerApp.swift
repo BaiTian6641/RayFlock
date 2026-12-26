@@ -284,8 +284,6 @@ final class WorkerAppDelegate: NSObject, NSApplicationDelegate {
         let binary = RayFlockPaths.bundledRayFlockBinary()
         let scripts = RayFlockPaths.ensureRuntimeInstalled()
         let blender = RayFlockPaths.detectBlenderBinary()
-        let totalGB = Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024))
-        let reserveMB = totalGB >= 48 ? "6144" : "4096"
 
         var args = [
             binary, "worker",
@@ -293,8 +291,6 @@ final class WorkerAppDelegate: NSObject, NSApplicationDelegate {
             "--token-file", RayFlockPaths.workerTokenFile.path,
             "--blender-scripts-dir", scripts,
             "--blender", blender,
-            "--vram-reserve-mb", reserveMB,
-            "--idle-only=false",
             "--tray-listen", "127.0.0.1:8445",
         ]
         if !managerURL.isEmpty { args += ["--manager", managerURL] }

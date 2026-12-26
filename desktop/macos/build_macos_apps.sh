@@ -159,9 +159,11 @@ assemble_app() {
   cp "${GO_BIN}" "${app_dir}/Contents/Resources/bin/rayflock"
   chmod +x "${app_dir}/Contents/Resources/bin/rayflock"
 
-  if [[ -f "${DIST_DIR}/rayflock_blender_runtime.tar.gz" ]]; then
-    tar -xzf "${DIST_DIR}/rayflock_blender_runtime.tar.gz" -C "${app_dir}/Contents/Resources/blender" --strip-components=1
+  if [[ ! -f "${DIST_DIR}/rayflock_blender_runtime.tar.gz" ]]; then
+    echo "[RayFlock] ERROR: Missing ${DIST_DIR}/rayflock_blender_runtime.tar.gz. Run deploy/package_runtime.py first." >&2
+    exit 1
   fi
+  tar -xzf "${DIST_DIR}/rayflock_blender_runtime.tar.gz" -C "${app_dir}/Contents/Resources/blender" --strip-components=1
   if [[ -f "${DIST_DIR}/rayflock_blender_extension.zip" ]]; then
     cp "${DIST_DIR}/rayflock_blender_extension.zip" "${app_dir}/Contents/Resources/rayflock_blender_extension.zip"
   fi

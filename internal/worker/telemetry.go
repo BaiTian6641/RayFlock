@@ -94,11 +94,15 @@ func (t *TelemetryCollector) EnsureOptiXCacheDir() (string, error) {
 	t.mu.Unlock()
 
 	if dir == "" {
-		base, err := os.UserCacheDir()
-		if err != nil || base == "" {
-			base = os.TempDir()
+		if envDir := strings.TrimSpace(os.Getenv("OPTIX_CACHE_PATH")); envDir != "" {
+			dir = envDir
+		} else {
+			base, err := os.UserCacheDir()
+			if err != nil || base == "" {
+				base = os.TempDir()
+			}
+			dir = filepath.Join(base, "rayflock", "optix_cache")
 		}
-		dir = filepath.Join(base, "rayflock", "optix_cache")
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", fmt.Errorf("create OPTIX_CACHE_PATH %q: %w", dir, err)

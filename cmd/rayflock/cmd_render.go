@@ -219,6 +219,9 @@ func newRenderCmd() *cobra.Command {
 				artifactName := selectFinalArtifactName(finalJob, latestArtifacts)
 				dest := outputPath
 				if dest == "" {
+					if !protocol.IsSafeArtifactName(artifactName) {
+						return fmt.Errorf("unsafe artifact name %q", artifactName)
+					}
 					dest = filepath.Join(downloadDir, artifactName)
 				}
 				if err := downloadJobArtifact(ctx, hc, baseURL, tok, finalJob.JobID, artifactName, dest); err != nil {

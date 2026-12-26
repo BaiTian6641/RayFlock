@@ -44,8 +44,9 @@ type Config struct {
 	// FrameCacheDir stores optional atomic latest-frame files for Blender Image Editor reload.
 	FrameCacheDir string
 	// HTTPClient is an optional custom HTTP client for talking to Manager (e.g. self-signed TLS).
-	HTTPClient        *http.Client
-	KeepaliveInterval time.Duration // Defaults to 15 seconds of WS inactivity.
+	HTTPClient         *http.Client
+	KeepaliveInterval  time.Duration // Defaults to 15 seconds of WS inactivity.
+	SessionIdleTimeout time.Duration // Defaults to 90 seconds without local IPC polls/diffs.
 }
 
 // EndpointInfo describes how the local Blender Extension connects to CompanionServer.
@@ -481,7 +482,10 @@ func (s *CompanionServer) handleSessionsStart(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	bridge, err := newSessionBridge(context.Background(), wsURL, s.cfg.ManagerToken, s.httpClient, sess, s.frameDir, s.cfg.KeepaliveInterval)
+	var bridge *SessionBridge
+	bridge, err = newSessionBridge(context.Background(), wsURL, s.cfg.ManagerToken, s.httpClient, sess, s.frameDir, s.cfg.KeepaliveInterval, s.cfg.SessionIdleTimeout, func() {
+		s.expireSession(sess.SessionID, bridge)
+	})
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, "SESSION_WS_FAILED", err.Error())
 		return
@@ -638,6 +642,20 @@ func (s *CompanionServer) handleSessionStop(w http.ResponseWriter, r *http.Reque
 }
 
 // Cleanup must outlive a disconnected IPC caller or a failed WebSocket dial.
+func (s *CompanionServer) expireSession(id string, target *SessionBridge) {
+	s.mu.Lock()
+	if s.sessions[id] != target {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.sessions, id)
+	s.mu.Unlock()
+	if target != nil {
+		_ = target.Close()
+	}
+	s.closeUpstream(id)
+}
+
 func (s *CompanionServer) closeUpstream(id string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

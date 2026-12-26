@@ -100,7 +100,6 @@ def load_scene(spec):
     scene = bpy.data.scenes[spec["scene_name"]] if spec.get("scene_name") else bpy.context.scene
     if scene != bpy.context.scene:
         bpy.context.window.scene = scene
-    scene.render.use_sequencer = False
     # Cycles and the 5.x compositor have independent device selectors.
     if spec["device_backend"].upper() == "CPU" or spec.get("gpu_uuids") == []:
         for key in ("compositor_device", "compositor_denoise_device"):

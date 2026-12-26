@@ -62,6 +62,8 @@ def configure_cycles_sampling(scene, seed, total_samples, use_subset, offset, su
             (use_subset and (c.sample_offset != offset or c.sample_subset_length != subset_len))):
         raise ValueError("Cycles clamped the requested seed or sample range")
     choices = ("TABULATED_SOBOL", "SOBOL_BURLEY", "BLUE_NOISE")
+    if pattern == "BLUE_NOISE_PURE":
+        pattern = "BLUE_NOISE"
     if pattern in choices[:2]:
         choices = choices[:2]  # Same sequence, different spelling across releases.
     elif pattern and pattern != "AUTOMATIC":
@@ -183,7 +185,27 @@ def check_gpu_hardware_guard(require_hw_gpu=True):
             raise RuntimeError("no default Metal device")
         if hasattr(gpu, "init"):
             gpu.init()
-        renderer = gpu.platform.renderer_get() or ""
+            renderer = gpu.platform.renderer_get() or ""
+        else:
+            try:
+                renderer = gpu.platform.renderer_get() or ""
+            except SystemError:
+                # Blender 4.2-5.1 lack public gpu.init(); bootstrap context via minimal EEVEE render.
+                scene = bpy.context.scene
+                orig_eng, orig_x, orig_y, orig_s = (
+                    scene.render.engine, scene.render.resolution_x,
+                    scene.render.resolution_y, scene.eevee.taa_render_samples,
+                )
+                try:
+                    scene.render.engine = get_eevee_engine_id(scene)
+                    scene.render.resolution_x = scene.render.resolution_y = 16
+                    scene.eevee.taa_render_samples = 1
+                    bpy.ops.render.render(write_still=False)
+                finally:
+                    scene.render.engine = orig_eng
+                    scene.render.resolution_x, scene.render.resolution_y = orig_x, orig_y
+                    scene.eevee.taa_render_samples = orig_s
+                renderer = gpu.platform.renderer_get() or ""
     except (OSError, RuntimeError, SystemError, ValueError) as error:
         print(f"GPU initialization failed: {error}", file=sys.stderr)
         renderer = ""

@@ -220,7 +220,8 @@ func (s *Scheduler) complete(ctx context.Context, j protocol.Job, t protocol.Tas
 		if isOutput(*a) && t.Kind != protocol.TaskRenderFrame && t.Kind != protocol.TaskFinalizeMerge {
 			return protocol.ErrInvalidRequest
 		}
-		if !protocol.IsValidSHA256Hex(a.BlobSHA256) || (a.JobID != "" && a.JobID != j.JobID) {
+		if !protocol.IsValidSHA256Hex(a.BlobSHA256) || (a.JobID != "" && a.JobID != j.JobID) ||
+			(a.Name != "" && !protocol.IsSafeArtifactName(a.Name)) {
 			return protocol.ErrInvalidRequest
 		}
 		if a.ArtifactID == "" {

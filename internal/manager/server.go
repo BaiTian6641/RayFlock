@@ -252,6 +252,75 @@ type Server struct {
 	nextConnGen   uint64
 	workers       map[string]*workerConn
 	workerConns   sync.Map // lock-free workerID -> *workerConn mirror for Scheduler.isWorkerLiveBusy
+
+	wsTokMu  sync.Mutex
+	wsTokSeq atomic.Uint64
+	wsTokens map[string]map[uint64]context.CancelFunc
+}
+
+func (s *Server) bindWSToken(parent context.Context, p protocol.Principal) (context.Context, context.CancelFunc) {
+	var ctx context.Context
+	var baseCancel context.CancelFunc
+	if p.ExpiresAt != nil && !p.ExpiresAt.IsZero() {
+		ctx, baseCancel = context.WithDeadline(parent, *p.ExpiresAt)
+	} else {
+		ctx, baseCancel = context.WithCancel(parent)
+	}
+	if p.TokenID == "" {
+		return ctx, baseCancel
+	}
+	id := s.wsTokSeq.Add(1)
+	s.wsTokMu.Lock()
+	if s.wsTokens == nil {
+		s.wsTokens = make(map[string]map[uint64]context.CancelFunc)
+	}
+	if s.wsTokens[p.TokenID] == nil {
+		s.wsTokens[p.TokenID] = make(map[uint64]context.CancelFunc)
+	}
+	s.wsTokens[p.TokenID][id] = baseCancel
+	s.wsTokMu.Unlock()
+	var once sync.Once
+	return ctx, func() {
+		once.Do(func() {
+			s.wsTokMu.Lock()
+			if m := s.wsTokens[p.TokenID]; m != nil {
+				delete(m, id)
+				if len(m) == 0 {
+					delete(s.wsTokens, p.TokenID)
+				}
+			}
+			s.wsTokMu.Unlock()
+			baseCancel()
+		})
+	}
+}
+
+func (s *Server) revokeWSToken(tokenID string) {
+	if tokenID == "" {
+		return
+	}
+	s.wsTokMu.Lock()
+	cancels := s.wsTokens[tokenID]
+	delete(s.wsTokens, tokenID)
+	s.wsTokMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
+func (s *Server) disconnectStaleWorker(ctx context.Context, workerID string) {
+	s.workerMu.RLock()
+	wc := s.workers[workerID]
+	s.workerMu.RUnlock()
+	if wc == nil {
+		return
+	}
+	// Recheck DB status before canceling so a fresh reconnection is not torn down.
+	if rec, err := s.store.GetWorker(ctx, workerID); err == nil && rec.Status != protocol.WorkerOffline {
+		return
+	}
+	wc.cancel()
+	s.unregisterWorkerConn(workerID, wc.connGen)
 }
 
 // NewServer constructs and wires a RayFlock Manager server. Any nil subsystem
@@ -690,6 +759,7 @@ func (s *Server) runMaintenanceOnce(ctx context.Context) {
 		s.logger.Warn("mark stale workers offline", "error", err)
 	} else {
 		for _, id := range offlineIDs {
+			s.disconnectStaleWorker(ctx, id)
 			s.recordAuditEvent(ctx, "worker", id, "worker_stale_offline", map[string]any{
 				"cutoff": cutoff,
 			})

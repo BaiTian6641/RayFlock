@@ -118,6 +118,9 @@ class RayFlockClient:
         )
         self._ssl_context: Optional[ssl.SSLContext] = None
 
+        if self._scheme != "https" and (ca_cert is not None or self._expected_fp is not None):
+            raise ValueError("TLS verification options (ca_cert/tls_fingerprint) require an https:// base_url")
+
         if self._scheme == "https":
             if ca_cert is not None:
                 ctx = ssl.create_default_context(cafile=str(ca_cert))
@@ -181,6 +184,8 @@ class RayFlockClient:
         else:
             raw = Path(data_or_path).read_bytes()
 
+        if codec != "identity":
+            raise ValueError(f"unsupported upload_blob codec {codec!r}; only 'identity' is supported")
         digest = expected_sha256.lower() if expected_sha256 else hashlib.sha256(raw).hexdigest()
         headers = {
             "Content-Type": content_type,

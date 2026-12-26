@@ -178,6 +178,12 @@ class LiveSession:
         if self.tiled_requested:
             req["tiled"] = True
             req["codec"] = "PNG_SDR8"
+            cols = int(getattr(self.prefs, "tile_cols", 0))
+            rows = int(getattr(self.prefs, "tile_rows", 0))
+            if cols > 0:
+                req["tile_cols"] = cols
+            if rows > 0:
+                req["tile_rows"] = rows
             if engine == "BLENDER_EEVEE":
                 req["overscan_px"] = int(getattr(self.prefs, "eevee_tile_overscan", 32))
         session = yield from self.client.start_session(req)
@@ -210,6 +216,9 @@ class LiveSession:
                     or self.view.area.type != "VIEW_3D"):
                 break
             if self.hijacked_shading:
+                if (not getattr(self.scene, "rayflock_use_cluster", True)
+                        or not getattr(self.prefs, "hijack_rendered_shading", True)):
+                    break
                 shading = self.view.area.spaces.active.shading.type
                 if shading in {"WIREFRAME", "MATERIAL"}:
                     break
@@ -224,6 +233,7 @@ class LiveSession:
                 self.capture.force_resync()
             self.capture.sample(now)
             diff = self.capture.flush(self.session_id, now, immediate=first)
+            was_first = first
             first = False
             if diff and diff["class"] == "RESYNC":
                 self.status = "Resyncing snapshot"
@@ -232,14 +242,29 @@ class LiveSession:
                 first = True
                 continue
             target_samples = max(1, int(getattr(self.prefs, "live_preview_samples", 16)))
+            progressive = bool(getattr(self.prefs, "progressive_live", True))
+            orbit_scale = max(0.25, min(1.0, float(getattr(self.prefs, "interactive_scale", 0.5))))
+            full_w = int((self.capture.projection or {}).get("resolution_x") or 640)
+            full_h = int((self.capture.projection or {}).get("resolution_y") or 360)
+
             if diff:
-                if self.is_tiled:
-                    draft = min(4, target_samples)
-                    diff["samples"] = draft
-                    self.refine_at = (now + 0.35) if target_samples > draft else 0.0
+                if not was_first and (orbit_scale < 0.99 or target_samples > 1):
+                    # Fast blurry low-res 1-sample pass during active viewport orbit/editing.
+                    diff["resolution_x"] = max(64, int(round(full_w * orbit_scale)) & ~1)
+                    diff["resolution_y"] = max(64, int(round(full_h * orbit_scale)) & ~1)
+                    diff["samples"] = 1
+                    diff["progressive"] = False
+                    self.refine_at = now + 0.25
+                else:
+                    diff["resolution_x"] = full_w
+                    diff["resolution_y"] = full_h
+                    diff["samples"] = target_samples
+                    diff["progressive"] = progressive
+                    self.refine_at = 0.0
                 self.fence.advance(diff["epoch"], diff["rev"])
                 yield from self.client.push_diff(diff)
-            elif self.is_tiled and self.refine_at and now >= self.refine_at:
+            elif self.refine_at and now >= self.refine_at:
+                # Viewport settled: upgrade from blurry preview to full-res progressive 0->N streaming.
                 self.refine_at = 0.0
                 self.capture.rev += 1
                 refine_diff = {
@@ -247,13 +272,16 @@ class LiveSession:
                     "epoch": self.capture.epoch,
                     "rev": self.capture.rev,
                     "class": "HOT",
+                    "resolution_x": full_w,
+                    "resolution_y": full_h,
                     "samples": target_samples,
+                    "progressive": progressive,
                 }
                 self.fence.advance(refine_diff["epoch"], refine_diff["rev"])
                 yield from self.client.push_diff(refine_diff)
 
             if now >= next_poll:
-                next_poll = now + (0.06 if self.is_tiled else 0.08)
+                next_poll = now + (0.045 if self.is_tiled else 0.06)
                 try:
                     if self.is_tiled:
                         batch = yield from self.client.tiles(self.session_id, self.tile_seq)
@@ -325,12 +353,15 @@ class Runtime:
             self.stream.close()
             self.live.close_local()
             if self.live.session_id:
-                # On file load/disable there is no next timer tick. Best effort
-                # send only, with no wait for the upstream Manager's response.
+                # On file load/disable there is no next timer tick. Pump briefly
+                # (<=150ms) so EINPROGRESS sockets actually flush the stop request.
                 stop = self.live.client.stop_session(self.live.session_id)
+                deadline = time.monotonic() + 0.15
                 try:
-                    next(stop, None)
-                except OSError:
+                    while time.monotonic() < deadline:
+                        next(stop)
+                        time.sleep(0.005)
+                except (StopIteration, OSError, TimeoutError):
                     pass
                 finally:
                     stop.close()
@@ -526,7 +557,7 @@ class RAYFLOCK_OT_preflight(bpy.types.Operator):
 def _launch_submit(operator, context, client, mode, *, watch=False):
     is_set = mode == "RENDER_SET"
     targets = (preflight.render_matrix(bpy.data.scenes) if is_set else
-               [(context.scene, context.scene.camera, context.view_layer)])
+               [(context.scene, context.scene.camera, None)])
     reports, jobs = {}, []
     prefs = preferences(context)
     for scene, camera, layer in targets:

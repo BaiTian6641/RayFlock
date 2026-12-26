@@ -77,9 +77,6 @@ func samplingPattern(version, pattern string) string {
 		}
 		return "TABULATED_SOBOL"
 	case "BLUE_NOISE", "BLUE_NOISE_PURE":
-		if major == 4 {
-			return "BLUE_NOISE_PURE"
-		}
 		return "BLUE_NOISE"
 	default:
 		return ""

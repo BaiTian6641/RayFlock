@@ -205,6 +205,10 @@ if [[ "${MODE}" != "docker" ]]; then
   fi
   ok "Certified Blender ${B_MAJ}.${B_MIN}.${B_PAT} verified at ${BLENDER_BIN}"
 else
+  if (( MIN_DRIVER_MAJOR < 580 )); then
+    fail "Docker mode ships Blender 5.3.1 (CUDA 13), which requires NVIDIA R580+ on Blackwell; detected R${MIN_DRIVER_MAJOR}."
+    exit 1
+  fi
   ok "Docker mode selected — container ships certified Blender 5.3.1 Linux runtime."
 fi
 
@@ -317,21 +321,7 @@ else
     fail "--mode systemd requires root privileges (re-run with sudo)."
     exit 1
   fi
-  if [[ -n "${PIN}" || -n "${JOIN_TOKEN}" ]]; then
-    JOIN_ARGS=("worker" "join" "--data-dir" "${DATA_DIR}" "--token-file" "${TOKEN_FILE}")
-    [[ -n "${MANAGER_URL}" ]] && JOIN_ARGS+=("--manager" "${MANAGER_URL}")
-    [[ -n "${PIN}" ]]         && JOIN_ARGS+=("--pin" "${PIN}")
-    [[ -n "${JOIN_TOKEN}" ]]  && JOIN_ARGS+=("--join-token" "${JOIN_TOKEN}")
-    echo "  Pairing worker with Manager..."
-    "${RAYFLOCK_BIN}" "${JOIN_ARGS[@]}"
-    ok "Worker paired; credentials stored under ${DATA_DIR}."
-  fi
-
   if [[ "${MODE}" == "systemd" ]]; then
-    if [[ ! -s "${TOKEN_FILE}" ]]; then
-      fail "Supply --pin or --join-token to enroll the service."
-      exit 1
-    fi
     id -u rayflock >/dev/null 2>&1 || useradd --system --home-dir /var/lib/rayflock --shell /usr/sbin/nologin -G video,render rayflock
     if [[ ! "${RAYFLOCK_BIN}" -ef /usr/local/bin/rayflock ]]; then
       install -m 0755 "${RAYFLOCK_BIN}" /usr/local/bin/rayflock
@@ -343,6 +333,19 @@ else
       done
     fi
     install -d -m 0750 -o rayflock -g rayflock "${DATA_DIR}" "${OPTIX_CACHE_DIR}"
+    if [[ -n "${PIN}" || -n "${JOIN_TOKEN}" ]]; then
+      JOIN_ARGS=("worker" "join" "--data-dir" "${DATA_DIR}" "--token-file" "${TOKEN_FILE}")
+      [[ -n "${MANAGER_URL}" ]] && JOIN_ARGS+=("--manager" "${MANAGER_URL}")
+      [[ -n "${PIN}" ]]         && JOIN_ARGS+=("--pin" "${PIN}")
+      [[ -n "${JOIN_TOKEN}" ]]  && JOIN_ARGS+=("--join-token" "${JOIN_TOKEN}")
+      echo "  Pairing worker with Manager as service user 'rayflock'..."
+      su -s /bin/sh rayflock -c "$(printf '%q ' /usr/local/bin/rayflock "${JOIN_ARGS[@]}")"
+      ok "Worker paired; credentials stored under ${DATA_DIR}."
+    fi
+    if [[ ! -s "${TOKEN_FILE}" ]]; then
+      fail "Supply --pin or --join-token to enroll the service."
+      exit 1
+    fi
     install -d -m 0755 /etc/rayflock
     cat > /etc/rayflock/worker.env <<EOF
 RAYFLOCK_DATA_DIR=${DATA_DIR}
@@ -354,16 +357,21 @@ EOF
     if [[ -n "${MANAGER_URL}" ]]; then
       echo "RAYFLOCK_MANAGER=${MANAGER_URL}" >> /etc/rayflock/worker.env
     fi
-    chown rayflock:rayflock "${TOKEN_FILE}"
-    for file in "${TOKEN_FILE}.json" "${DATA_DIR}"/known_managers.json{,.lock}; do
-      if [[ -f "${file}" ]]; then chown rayflock:rayflock "${file}"; fi
-    done
     cp "${SCRIPT_DIR}/rayflock-worker.service" /etc/systemd/system/rayflock-worker.service
     systemctl daemon-reload
     systemctl enable --now rayflock-worker.service
     ok "systemd service rayflock-worker.service enabled and started."
     echo "  Inspect logs: journalctl -u rayflock-worker.service -f"
   else
+    if [[ -n "${PIN}" || -n "${JOIN_TOKEN}" ]]; then
+      JOIN_ARGS=("worker" "join" "--data-dir" "${DATA_DIR}" "--token-file" "${TOKEN_FILE}")
+      [[ -n "${MANAGER_URL}" ]] && JOIN_ARGS+=("--manager" "${MANAGER_URL}")
+      [[ -n "${PIN}" ]]         && JOIN_ARGS+=("--pin" "${PIN}")
+      [[ -n "${JOIN_TOKEN}" ]]  && JOIN_ARGS+=("--join-token" "${JOIN_TOKEN}")
+      echo "  Pairing worker with Manager..."
+      "${RAYFLOCK_BIN}" "${JOIN_ARGS[@]}"
+      ok "Worker paired; credentials stored under ${DATA_DIR}."
+    fi
     step "Step 6/6 — Starting RayFlock Worker in foreground (Ctrl+C to stop)"
     WORKER_ARGS=("worker" "--data-dir" "${DATA_DIR}" "--token-file" "${TOKEN_FILE}" "--blender-scripts-dir" "${SCRIPTS_DIR}" "--blender" "${BLENDER_BIN}" "--vram-reserve-mb" "${VRAM_RESERVE_MB}")
     [[ -n "${MANAGER_URL}" ]] && WORKER_ARGS+=("--manager" "${MANAGER_URL}")

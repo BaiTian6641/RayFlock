@@ -7,7 +7,7 @@
     Install NSSM in an administrator-controlled directory and pass -NssmPath
     or put nssm.exe on PATH. NSSM owns the Windows service lifecycle and starts
     the console worker. Extract the GPL runtime into C:\Program Files\RayFlock.
-    WARNING — SESSION 0 LIMITATION:
+    WARNING - SESSION 0 LIMITATION:
     Windows Session 0 isolates services from the interactive WDDM desktop graphics
     session. RayFlock automatically detects Session 0 (ProcessIdToSessionId == 0)
     and masks EEVEE / Vulkan off (eevee_verified = false), restricting this worker
@@ -77,7 +77,7 @@ if ($Uninstall) {
 
 Write-Host ""
 Write-Host "========================================================================" -ForegroundColor Yellow
-Write-Host " WARNING: Windows Session 0 Service Mode — CYCLES ONLY (No EEVEE/Vulkan)" -ForegroundColor Yellow
+Write-Host " WARNING: Windows Session 0 Service Mode - CYCLES ONLY (No EEVEE/Vulkan)" -ForegroundColor Yellow
 Write-Host "========================================================================" -ForegroundColor Yellow
 Write-Host " - Session 0 auto-masks EEVEE/Vulkan off (eevee_verified = false)."
 Write-Host " - Win32 GetLastInputInfo() Idle-Only detection is unavailable."

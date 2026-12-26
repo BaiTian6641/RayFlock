@@ -51,20 +51,34 @@ func (s *SQLiteStore) CreateSessionWithPins(ctx context.Context, sess protocol.W
 		// Closed epoch snapshots are pin owners only. They must never
 		// overwrite the active live reservation during resync.
 		if sess.State != protocol.SessionClosed && sess.State != protocol.SessionExpired {
-			res, err := conn.ExecContext(ctx, `
-				UPDATE workers SET active_session_id = ?, updated_at = ?
-				WHERE worker_id = ? AND status = 'ready' AND active_tasks = 0
-				  AND (active_session_id IS NULL OR active_session_id = '')`,
-				sess.SessionID, toUnixNano(now), sess.AssignedWorkerID)
-			if err != nil {
-				return mapSQLiteErr(err)
+			targets := sess.WorkerIDs
+			if len(targets) == 0 {
+				targets = []string{sess.AssignedWorkerID}
 			}
-			n, err := res.RowsAffected()
-			if err != nil {
-				return err
-			}
-			if n != 1 {
-				return protocol.ErrConflict
+			seen := make(map[string]struct{}, len(targets))
+			for _, wid := range targets {
+				if wid == "" {
+					continue
+				}
+				if _, dup := seen[wid]; dup {
+					continue
+				}
+				seen[wid] = struct{}{}
+				res, err := conn.ExecContext(ctx, `
+					UPDATE workers SET active_session_id = ?, updated_at = ?
+					WHERE worker_id = ? AND status = 'ready' AND active_tasks = 0
+					  AND (active_session_id IS NULL OR active_session_id = '')`,
+					sess.SessionID, toUnixNano(now), wid)
+				if err != nil {
+					return mapSQLiteErr(err)
+				}
+				n, err := res.RowsAffected()
+				if err != nil {
+					return err
+				}
+				if n != 1 {
+					return protocol.ErrConflict
+				}
 			}
 		}
 
@@ -146,8 +160,8 @@ func (s *SQLiteStore) UpdateSessionState(ctx context.Context, sessionID string, 
 			if _, err := conn.ExecContext(ctx, `
 				UPDATE workers
 				SET active_session_id = NULL, updated_at = ?
-				WHERE worker_id = ? AND active_session_id = ?`,
-				nowNano, sess.AssignedWorkerID, sessionID,
+				WHERE active_session_id = ?`,
+				nowNano, sessionID,
 			); err != nil {
 				return mapSQLiteErr(err)
 			}
@@ -244,8 +258,8 @@ func (s *SQLiteStore) ExpireStaleSessions(ctx context.Context, now time.Time) ([
 			if _, err := conn.ExecContext(ctx, `
 				UPDATE workers
 				SET active_session_id = NULL, updated_at = ?
-				WHERE worker_id = ? AND active_session_id = ?`,
-				nowNano, sess.AssignedWorkerID, sess.SessionID,
+				WHERE active_session_id = ?`,
+				nowNano, sess.SessionID,
 			); err != nil {
 				return mapSQLiteErr(err)
 			}
@@ -273,6 +287,9 @@ func (s *SQLiteStore) InsertArtifact(ctx context.Context, a protocol.Artifact) e
 func insertArtifactTx(ctx context.Context, conn *sql.Conn, a protocol.Artifact, now time.Time) error {
 	if strings.TrimSpace(a.ArtifactID) == "" || strings.TrimSpace(a.JobID) == "" {
 		return fmt.Errorf("%w: artifact_id and job_id are required", protocol.ErrInvalidRequest)
+	}
+	if a.Name != "" && !protocol.IsSafeArtifactName(a.Name) {
+		return fmt.Errorf("%w: invalid artifact name %q", protocol.ErrInvalidRequest, a.Name)
 	}
 	if a.CreatedAt.IsZero() {
 		a.CreatedAt = now

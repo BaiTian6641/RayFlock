@@ -289,7 +289,13 @@ func (c *Coordinator) HandleWorkerEvent(ctx context.Context, worker string, ev p
 				patch.CompletedRev = &ev.Rev
 			}
 		}
-	case "error", "resync_started":
+	case "error":
+		if t != nil {
+			return c.tileError(t, worker, ev)
+		}
+		c.hub.notify(ev, false)
+		return nil
+	case "resync_started":
 		c.hub.notify(ev, false)
 		return nil
 	default:

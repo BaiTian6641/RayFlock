@@ -498,6 +498,10 @@ func (s *SQLiteStore) ClaimNextTask(ctx context.Context, req protocol.TaskClaimR
 			t.FinishedAt = fromNullUnixNano(finishedNI)
 			t.UpdatedAt = fromUnixNano(updatedNano)
 
+			// Constrain claim to the scheduler's chosen job when specified.
+			if req.JobID != "" && t.JobID != req.JobID {
+				continue
+			}
 			// Engine capability check.
 			if _, ok := engineSet[protocol.RenderEngine(engineStr)]; !ok {
 				continue

@@ -291,8 +291,7 @@ final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
             "token", "pin",
             "--manager", "https://127.0.0.1:8443",
             "--tls-fp", fp,
-            "--token", token,
-        ])
+        ], env: ["RAYFLOCK_TOKEN": token])
         guard res.exitCode == 0 else {
             let alert = NSAlert()
             alert.alertStyle = .warning

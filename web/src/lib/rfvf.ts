@@ -22,8 +22,11 @@
 
 export const RFVF_MAGIC = 'RFVF';
 export const RFVF_MAGIC_BYTES = [0x52, 0x46, 0x56, 0x46] as const;
+export const RFVT_MAGIC = 'RFVT';
+export const RFVT_MAGIC_BYTES = [0x52, 0x46, 0x56, 0x54] as const;
 export const RFVF_VERSION = 0x01;
 export const RFVF_HEADER_SIZE = 36;
+export const RFVT_HEADER_SIZE = 52;
 export const RFVF_MAX_PAYLOAD_BYTES = 64 * 1024 * 1024;
 
 export const RFVFCodec = {
@@ -51,6 +54,16 @@ export interface RFVFFlags {
   isDisplayReferred: boolean;
 }
 
+export interface RFVTTileInfo {
+  tileId: number;
+  totalTiles: number;
+  x: number;
+  y: number;
+  canvasW: number;
+  canvasH: number;
+  workerSlot: number;
+}
+
 export interface RFVFFrame {
   version: number;
   codec: RFVFCodecCode;
@@ -65,6 +78,7 @@ export interface RFVFFrame {
   height: number;
   elapsedMs: number;
   payload: Uint8Array;
+  tile?: RFVTTileInfo;
 }
 
 export interface RFVFEncodeHeader {
@@ -168,11 +182,25 @@ export function parseRFVFFrame(input: ArrayBuffer | ArrayBufferView): RFVFFrame 
     );
   }
 
-  for (let i = 0; i < 4; i++) {
-    if (bytes[i] !== RFVF_MAGIC_BYTES[i]) {
-      const actual = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
-      throw new RFVFParseError('INVALID_MAGIC', `Invalid RFVF magic: "${actual}"`);
+  const isTile =
+    bytes[0] === RFVT_MAGIC_BYTES[0] &&
+    bytes[1] === RFVT_MAGIC_BYTES[1] &&
+    bytes[2] === RFVT_MAGIC_BYTES[2] &&
+    bytes[3] === RFVT_MAGIC_BYTES[3];
+  if (!isTile) {
+    for (let i = 0; i < 4; i++) {
+      if (bytes[i] !== RFVF_MAGIC_BYTES[i]) {
+        const actual = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
+        throw new RFVFParseError('INVALID_MAGIC', `Invalid RFVF magic: "${actual}"`);
+      }
     }
+  }
+  const headerSize = isTile ? RFVT_HEADER_SIZE : RFVF_HEADER_SIZE;
+  if (bytes.byteLength < headerSize) {
+    throw new RFVFParseError(
+      'SHORT_BUFFER',
+      `RFVF frame too short: ${bytes.byteLength} < ${headerSize} bytes`,
+    );
   }
 
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -192,7 +220,7 @@ export function parseRFVFFrame(input: ArrayBuffer | ArrayBufferView): RFVFFrame 
     );
   }
 
-  const payloadLen = bytes.byteLength - RFVF_HEADER_SIZE;
+  const payloadLen = bytes.byteLength - headerSize;
   if (payloadLen > RFVF_MAX_PAYLOAD_BYTES) {
     throw new RFVFParseError(
       'PAYLOAD_TOO_LARGE',
@@ -213,7 +241,19 @@ export function parseRFVFFrame(input: ArrayBuffer | ArrayBufferView): RFVFFrame 
   const height = view.getUint16(30, false);
   const elapsedMs = view.getUint32(32, false);
 
-  const payload = bytes.slice(RFVF_HEADER_SIZE);
+  let tile: RFVTTileInfo | undefined;
+  if (isTile) {
+    const tileId = view.getUint16(36, false);
+    const totalTiles = view.getUint16(38, false);
+    const x = view.getUint16(40, false);
+    const y = view.getUint16(42, false);
+    const canvasW = view.getUint16(44, false);
+    const canvasH = view.getUint16(46, false);
+    const workerSlot = view.getUint8(48);
+    tile = { tileId, totalTiles, x, y, canvasW, canvasH, workerSlot };
+  }
+
+  const payload = bytes.slice(headerSize);
 
   return {
     version,
@@ -229,6 +269,7 @@ export function parseRFVFFrame(input: ArrayBuffer | ArrayBufferView): RFVFFrame 
     height,
     elapsedMs,
     payload,
+    tile,
   };
 }
 

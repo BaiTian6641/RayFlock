@@ -11,16 +11,18 @@ import (
 )
 
 type ActiveTileInfo struct {
-	TileID     int    `json:"tile_id"`
-	X          int    `json:"x"`
-	Y          int    `json:"y"`
-	Width      int    `json:"width"`
-	Height     int    `json:"height"`
-	CanvasW    int    `json:"canvas_w"`
-	CanvasH    int    `json:"canvas_h"`
-	WorkerSlot int    `json:"worker_slot"`
-	WorkerID   string `json:"worker_id"`
-	ColorHex   string `json:"color_hex"`
+	TileID        int    `json:"tile_id"`
+	X             int    `json:"x"`
+	Y             int    `json:"y"`
+	Width         int    `json:"width"`
+	Height        int    `json:"height"`
+	CanvasW       int    `json:"canvas_w"`
+	CanvasH       int    `json:"canvas_h"`
+	WorkerSlot    int    `json:"worker_slot"`
+	WorkerID      string `json:"worker_id"`
+	ColorHex      string `json:"color_hex"`
+	SamplesDone   uint32 `json:"samples_done,omitempty"`
+	SamplesTarget uint32 `json:"samples_target,omitempty"`
 }
 
 type TileFrameInfo struct {
@@ -53,6 +55,8 @@ type tileState struct {
 	width, height, total int
 	active               map[int]ActiveTileInfo
 	completed            map[int]*cachedTile
+	finalDone            map[int]bool
+	lastSamples          map[int]uint32
 	frames               []*cachedTile
 }
 
@@ -69,6 +73,8 @@ func (s *tileState) canvas(t protocol.TileRegion) bool {
 		s.width, s.height, s.total = t.CanvasW, t.CanvasH, t.TotalTiles
 		s.active = make(map[int]ActiveTileInfo)
 		s.completed = make(map[int]*cachedTile)
+		s.finalDone = make(map[int]bool)
+		s.lastSamples = make(map[int]uint32)
 	}
 	return s.width == t.CanvasW && s.height == t.CanvasH && s.total == t.TotalTiles
 }
@@ -88,13 +94,20 @@ func (b *SessionBridge) tileEventLocked(ev protocol.SessionEvent) {
 	done := s.completed[t.TileID]
 	switch ev.Type {
 	case "tile_assigned":
-		if done == nil {
+		if !s.finalDone[t.TileID] {
 			s.active[t.TileID] = tileInfo(t, ev.WorkerID, ev.ColorHex)
-		} else if int(done.header.WorkerSlot) == t.WorkerSlot {
+		} else if done != nil && int(done.header.WorkerSlot) == t.WorkerSlot {
 			done.workerID, done.colorHex = ev.WorkerID, ev.ColorHex
+		}
+	case "tile_progress":
+		if !s.finalDone[t.TileID] {
+			info := tileInfo(t, ev.WorkerID, ev.ColorHex)
+			info.SamplesDone, info.SamplesTarget = ev.SamplesDone, ev.SamplesTarget
+			s.active[t.TileID] = info
 		}
 	case "tile_completed":
 		delete(s.active, t.TileID)
+		s.finalDone[t.TileID] = true
 		if done == nil {
 			done = &cachedTile{}
 			s.completed[t.TileID] = done
@@ -119,50 +132,76 @@ func (b *SessionBridge) acceptTile(raw []byte) bool {
 		b.droppedStale++
 		return false
 	}
-	frame := s.completed[t.TileID]
-	if frame != nil && frame.seq != 0 {
+	isFinal := (h.Flags&protocol.FrameFlagFinal) != 0 || h.SamplesTarget == 0 || h.SamplesDone >= h.SamplesTarget
+	if s.finalDone[t.TileID] && s.completed[t.TileID] != nil && s.completed[t.TileID].seq != 0 {
 		b.droppedStale++
 		return false
 	}
-	if frame == nil {
-		active := s.active[t.TileID]
-		frame = &cachedTile{workerID: active.WorkerID, colorHex: active.ColorHex}
-		s.completed[t.TileID] = frame
+	if !isFinal && h.SamplesDone <= s.lastSamples[t.TileID] {
+		b.droppedStale++
+		return false
 	}
+	s.lastSamples[t.TileID] = h.SamplesDone
+
+	workerID := s.active[t.TileID].WorkerID
+	colorHex := s.active[t.TileID].ColorHex
 	for _, w := range b.workers {
 		if w.Slot == t.WorkerSlot {
-			frame.workerID, frame.colorHex = w.WorkerID, w.ColorHex
+			workerID, colorHex = w.WorkerID, w.ColorHex
 			break
 		}
 	}
 	b.tileSeq++
-	frame.seq, frame.header, frame.payload = b.tileSeq, h, payload
-	delete(s.active, t.TileID)
+	frame := &cachedTile{
+		seq: b.tileSeq, header: h, workerID: workerID, colorHex: colorHex, payload: payload,
+	}
+	// Retain only the newest wave per tile_id so memory stays bounded to TotalTiles.
+	s.frames = slices.DeleteFunc(s.frames, func(prev *cachedTile) bool {
+		return int(prev.header.TileID) == t.TileID
+	})
 	s.frames = append(s.frames, frame)
+	if isFinal {
+		s.finalDone[t.TileID] = true
+		s.completed[t.TileID] = frame
+		delete(s.active, t.TileID)
+	} else {
+		info := tileInfo(t, workerID, colorHex)
+		info.SamplesDone, info.SamplesTarget = h.SamplesDone, h.SamplesTarget
+		s.active[t.TileID] = info
+	}
 	return true
 }
+
+const maxTilePollPayloadBytes = 24 << 20 // ~32 MiB base64, well below Blender's 90 MiB IPC limit
 
 // TilesSince returns one revision's telemetry and only the requested pixels.
 // Sequence numbers keep increasing across revisions so clients can reuse a cursor.
 func (b *SessionBridge) TilesSince(since uint64) TilePollResponse {
+	b.touch()
 	b.filterMu.Lock()
 	defer b.filterMu.Unlock()
 	s := &b.tiles
 	first := sort.Search(len(s.frames), func(i int) bool { return s.frames[i].seq > since })
 	out := TilePollResponse{SessionID: b.sessionID, SessionState: b.sessionState, Epoch: b.highWaterEpoch, Rev: b.highWaterRev,
-		CanvasW: s.width, CanvasH: s.height, TotalTiles: s.total, CompletedTiles: len(s.completed), LatestSeq: b.tileSeq,
+		CanvasW: s.width, CanvasH: s.height, TotalTiles: s.total, CompletedTiles: len(s.finalDone), LatestSeq: b.tileSeq,
 		Workers: append([]protocol.SessionWorkerInfo{}, b.workers...), ActiveTiles: make([]ActiveTileInfo, 0, len(s.active)),
 		Tiles: make([]TileFrameInfo, 0, len(s.frames)-first)}
 	for _, active := range s.active {
 		out.ActiveTiles = append(out.ActiveTiles, active)
 	}
 	slices.SortFunc(out.ActiveTiles, func(a, b ActiveTileInfo) int { return cmp.Compare(a.TileID, b.TileID) })
-	for _, f := range s.frames[first:] {
+	var sentBytes int
+	for i, f := range s.frames[first:] {
+		if i > 0 && sentBytes+len(f.payload) > maxTilePollPayloadBytes {
+			out.LatestSeq = s.frames[first+i-1].seq
+			break
+		}
 		h := f.header
 		out.Tiles = append(out.Tiles, TileFrameInfo{
 			ActiveTileInfo: tileInfo(h.Region(), f.workerID, f.colorHex), Seq: f.seq, Payload: f.payload,
 			Codec: h.Codec, Flags: h.Flags, ElapsedMS: h.ElapsedMS, SamplesDone: h.SamplesDone, SamplesTarget: h.SamplesTarget,
 		})
+		sentBytes += len(f.payload)
 	}
 	return out
 }

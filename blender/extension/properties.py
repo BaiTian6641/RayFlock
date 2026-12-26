@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import bpy
-from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 
 
 def preferences(context):
@@ -50,15 +50,31 @@ class RayFlockPreferences(bpy.types.AddonPreferences):
         description="Automatically route 3D Viewport Rendered shading mode to RayFlock tiled cluster rendering",
     )
     tiled_live: BoolProperty(
-        name="Multi-Node Tiled Live", default=True,
-        description="Distribute live viewport tiles dynamically across all ready cluster nodes",
+        name="Cluster Tile Partitioning", default=True,
+        description="Distribute live viewport tiles across ready cluster nodes (turn off for single-node full-frame progressive rendering)",
+    )
+    tile_cols: IntProperty(
+        name="Tile Columns (0=Auto)", default=0, min=0, max=16,
+        description="Override live tile grid columns (0 = automatic based on cluster size)",
+    )
+    tile_rows: IntProperty(
+        name="Tile Rows (0=Auto)", default=0, min=0, max=16,
+        description="Override live tile grid rows (0 = automatic based on cluster size)",
+    )
+    progressive_live: BoolProperty(
+        name="Progressive Sample Streaming", default=True,
+        description="Stream samples progressively from 0 to target inside every tile or frame",
+    )
+    interactive_scale: FloatProperty(
+        name="Orbit Preview Scale", default=0.5, min=0.25, max=1.0, subtype="FACTOR",
+        description="Low-resolution scale factor for fast blurry preview while actively rotating the 3D Viewport",
     )
     show_tile_overlay: BoolProperty(
         name="Cinebench Tile Overlay", default=True,
         description="Draw color-coded worker brackets and node labels over active tiles in the 3D Viewport",
     )
     live_preview_samples: IntProperty(
-        name="Live Preview Samples", default=16, min=1, max=256,
+        name="Live Preview Samples", default=16, min=1, max=512,
         description="Target samples when the 3D Viewport settles after camera movement",
     )
     eevee_tile_overscan: IntProperty(
@@ -85,6 +101,12 @@ class RayFlockPreferences(bpy.types.AddonPreferences):
         layout.prop(self, "follow_viewport")
         layout.prop(self, "hijack_rendered_viewport")
         layout.prop(self, "tiled_live")
+        if self.tiled_live:
+            row = layout.row(align=True)
+            row.prop(self, "tile_cols")
+            row.prop(self, "tile_rows")
+        layout.prop(self, "progressive_live")
+        layout.prop(self, "interactive_scale")
         layout.prop(self, "show_tile_overlay")
         layout.prop(self, "live_preview_samples")
         layout.prop(self, "eevee_tile_overscan")

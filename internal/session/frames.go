@@ -123,11 +123,10 @@ func (c *Coordinator) SubscribeFrames(ctx context.Context, id string) (<-chan []
 	st := h.streams[id]
 	frameCap, ctrlCap := 1, 8
 	if t := c.tiled[id]; t != nil {
-		// A revision can publish each tile once. Reserve a whole grid so
-		// concurrent completions never evict a different part of the image.
+		// Reserve room for progressive sample waves plus final tiles across the grid.
 		grid := t.session.TileGrid
-		frameCap = max(32, grid.Cols*grid.Rows)
-		ctrlCap = 2*frameCap + len(grid.Workers) + 8
+		frameCap = max(64, grid.Cols*grid.Rows*6)
+		ctrlCap = 2*frameCap + len(grid.Workers) + 16
 	}
 	sub := &subscription{frames: make(chan []byte, frameCap), ctrl: make(chan protocol.SessionEvent, ctrlCap)}
 	if t := c.tiled[id]; t != nil {

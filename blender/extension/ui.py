@@ -107,7 +107,13 @@ class RAYFLOCK_PT_view(bpy.types.Panel):
         col.enabled = not runtime.live
         col.prop(prefs, "live_mode", text="")
         col.prop(prefs, "tiled_live")
+        if prefs.tiled_live:
+            row = col.row(align=True)
+            row.prop(prefs, "tile_cols", text="Cols")
+            row.prop(prefs, "tile_rows", text="Rows")
         col.prop(prefs, "hijack_rendered_viewport")
+        layout.prop(prefs, "progressive_live")
+        layout.prop(prefs, "interactive_scale")
         layout.prop(prefs, "follow_viewport")
         layout.prop(prefs, "show_tile_overlay")
         layout.prop(prefs, "live_preview_samples")

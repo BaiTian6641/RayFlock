@@ -37,6 +37,21 @@ def vector(value, length):
     return tuple(number(x) for x in value)
 
 
+def _viewport_camera(scene, template):
+    """Dedicated unanimated camera so Follow Viewport never snaps back to animated keyframes."""
+    name = "_RayFlockViewportCam"
+    cam = scene.objects.get(name)
+    if cam is None or cam.type != "CAMERA":
+        data = template.data.copy()
+        data.animation_data_clear()
+        cam = bpy.data.objects.new(name, data)
+        scene.collection.objects.link(cam)
+    cam.animation_data_clear()
+    cam.data.animation_data_clear()
+    cam.constraints.clear()
+    return cam
+
+
 def camera_patch(scene, patch):
     fields(patch, {"name", "matrix_world", "is_ortho", "follow_view3d", "sensor_width",
                    "lens_mm", "clip_start", "clip_end", "ortho_scale", "shift_x", "shift_y"})
@@ -132,11 +147,13 @@ def tile_patch(patch):
 def apply_diff(scene, diff, root):
     """Validate and resolve all targets before mutating the scene. No RPC-supplied RNA paths."""
     fields(diff, {"session_id", "epoch", "rev", "class", "camera", "lights", "objects",
-                  "shader_inputs", "world", "frame", "samples", "resolution_x", "resolution_y",
-                  "denoise", "manifest_hash", "tile"})
+                  "shader_inputs", "world", "frame", "samples", "progressive", "resolution_x",
+                  "resolution_y", "denoise", "manifest_hash", "tile"})
     if diff.get("class", "HOT") not in ("HOT", "WARM"):
         raise ValueError("use resync or restart for structural changes")
     tile = tile_patch(diff["tile"]) if diff.get("tile") is not None else None
+    if "progressive" in diff and diff["progressive"] is not None:
+        boolean(diff["progressive"])
     changes = []
     camera = camera_patch(scene, diff["camera"]) if "camera" in diff else None
     for light in diff.get("lights", []):
@@ -179,8 +196,9 @@ def apply_diff(scene, diff, root):
     if "frame" in diff:
         scene.frame_set(integer(diff["frame"], -1048574, 1048574))
     if camera:
-        scene.camera = camera
-        compat.set_camera_projection_from_patch(camera, diff["camera"])
+        target_cam = _viewport_camera(scene, camera) if diff["camera"].get("follow_view3d") else camera
+        scene.camera = target_cam
+        compat.set_camera_projection_from_patch(target_cam, diff["camera"])
     for target, attr, value in changes:
         setattr(target, attr, value)
     return tile

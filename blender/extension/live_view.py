@@ -43,18 +43,26 @@ def _decode_tile_rgba(tile, folder):
     suffix = {rfvf.WEBP: ".webp", rfvf.PNG: ".png"}.get(codec, ".exr")
     path = Path(folder) / f"tile_{tile['tile_id']}{suffix}"
     path.write_bytes(raw)
+    try:
+        import OpenImageIO as oiio
+        inp = oiio.ImageInput.open(str(path))
+        if inp is not None:
+            try:
+                spec = inp.spec()
+                if (spec.width, spec.height) != (w, h):
+                    raise ValueError(f"Tile header {(w, h)} disagrees with encoded {(spec.width, spec.height)}")
+            finally:
+                inp.close()
+    except ImportError:
+        pass
     img = bpy.data.images.load(str(path), check_existing=False)
     try:
         iw, ih = img.size
+        if (iw, ih) != (w, h):
+            raise ValueError(f"Tile header {(w, h)} disagrees with decoded {(iw, ih)}")
         buf = np.empty(iw * ih * 4, dtype=np.float32)
         img.pixels.foreach_get(buf)
-        arr = buf.reshape((ih, iw, 4))
-        if (iw, ih) == (w, h):
-            return arr
-        out = np.zeros((h, w, 4), dtype=np.float32)
-        ch, cw = min(h, ih), min(w, iw)
-        out[:ch, :cw] = arr[:ch, :cw]
-        return out
+        return buf.reshape((ih, iw, 4))
     finally:
         bpy.data.images.remove(img)
 
@@ -235,8 +243,14 @@ class LiveView:
         self.total_tiles = int(batch.get("total_tiles") or 0)
 
         if cw >= 4 and ch >= 4 and (cw != self.canvas_w or ch != self.canvas_h or self.canvas_buf is None):
+            if self.canvas_buf is not None and self.canvas_w > 0 and self.canvas_h > 0:
+                # Preserve previous blurry orbit frame while sharp progressive tiles paint over it.
+                ys = np.clip(np.linspace(0, self.canvas_h - 1, ch).astype(np.int32), 0, self.canvas_h - 1)
+                xs = np.clip(np.linspace(0, self.canvas_w - 1, cw).astype(np.int32), 0, self.canvas_w - 1)
+                self.canvas_buf = np.ascontiguousarray(self.canvas_buf[np.ix_(ys, xs)])
+            else:
+                self.canvas_buf = np.zeros((ch, cw, 4), dtype=np.float32)
             self.canvas_w, self.canvas_h = cw, ch
-            self.canvas_buf = np.zeros((ch, cw, 4), dtype=np.float32)
 
         tiles = batch.get("tiles") or []
         if tiles and self.canvas_buf is not None:
@@ -253,10 +267,14 @@ class LiveView:
                 by0 = H - (ty + th)
                 by1 = H - ty
                 self.canvas_buf[by0:by1, tx:tx + tw, :] = patch
-                self.recent_tiles[int(tile["tile_id"])] = (now + _FLASH_DURATION, {
-                    "x": tx, "y": ty, "width": tw, "height": th,
-                    "color_hex": tile.get("color_hex", "#38bdf8"),
-                })
+                flags = int(tile.get("flags") or 0)
+                sd = int(tile.get("samples_done") or 0)
+                st = int(tile.get("samples_target") or 0)
+                if (flags & rfvf.FINAL) or (st > 0 and sd >= st):
+                    self.recent_tiles[int(tile["tile_id"])] = (now + _FLASH_DURATION, {
+                        "x": tx, "y": ty, "width": tw, "height": th,
+                        "color_hex": tile.get("color_hex", "#38bdf8"),
+                    })
 
             flat = np.ascontiguousarray(self.canvas_buf).reshape(-1)
             if self.image is None or self.image.source != "GENERATED":
@@ -354,22 +372,36 @@ class LiveView:
                     self.color_shader.uniform_float("color", _hex_rgba(col_hex, 0.98))
                     batch_for_shader(self.color_shader, "LINES", {"pos": brackets}).draw(self.color_shader)
 
-                    # Node label badge inside top-left corner when tile is wide enough
+                    # Node label + progressive sample readout inside top-left corner
                     wid = t.get("worker_id") or ""
                     label = t.get("label") or next(
                         (w.get("label") for w in self.workers if w.get("worker_id") == wid and w.get("label")),
                         wid,
                     )
-                    if label and (x1 - x0) >= 68 and (y1 - y0) >= 26:
+                    sd = int(t.get("samples_done") or 0)
+                    st = int(t.get("samples_target") or 0)
+                    badge = f"{label} · {sd}/{st}" if st > 1 else label
+                    if badge and (x1 - x0) >= 68 and (y1 - y0) >= 26:
                         font_id = 0
                         blf.size(font_id, 11.0)
                         blf.position(font_id, x0 + 7.0, y1 - 17.0, 0)
                         blf.color(font_id, 0.0, 0.0, 0.0, 0.85)
-                        blf.draw(font_id, label)
+                        blf.draw(font_id, badge)
                         blf.position(font_id, x0 + 6.0, y1 - 16.0, 0)
                         r, g, b, _ = _hex_rgba(col_hex, 1.0)
                         blf.color(font_id, r, g, b, 1.0)
-                        blf.draw(font_id, label)
+                        blf.draw(font_id, badge)
+
+                    # Thin progressive sample bar along bottom edge of active tile
+                    if st > 1 and (x1 - x0) >= 32:
+                        frac = max(0.0, min(1.0, sd / float(st)))
+                        bar_x1 = x0 + 4.0 + (x1 - x0 - 8.0) * frac
+                        gpu.state.line_width_set(2.5)
+                        self.color_shader.bind()
+                        self.color_shader.uniform_float("color", _hex_rgba(col_hex, 0.92))
+                        batch_for_shader(self.color_shader, "LINES", {
+                            "pos": [(x0 + 4.0, y0 + 4.0), (bar_x1, y0 + 4.0)]
+                        }).draw(self.color_shader)
 
                 # 3. Compact cluster node color legend (bottom-left of viewport while tiles active)
                 if self.workers and self.active_tiles:

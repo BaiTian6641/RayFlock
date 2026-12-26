@@ -369,6 +369,7 @@ func (s *Service) VerifyBearer(ctx context.Context, rawToken string, requiredSco
 		Role:      rec.Role,
 		SubjectID: rec.SubjectID,
 		Scopes:    scopesCopy,
+		ExpiresAt: rec.ExpiresAt,
 	}, nil
 }
 

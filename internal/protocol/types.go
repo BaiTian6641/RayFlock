@@ -162,10 +162,11 @@ const (
 
 // Auth & Principal types.
 type Principal struct {
-	TokenID   string   `json:"token_id"`
-	Role      Role     `json:"role"`
-	SubjectID string   `json:"subject_id"`
-	Scopes    []string `json:"scopes"`
+	TokenID   string     `json:"token_id"`
+	Role      Role       `json:"role"`
+	SubjectID string     `json:"subject_id"`
+	Scopes    []string   `json:"scopes"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 }
 
 type AuthTokenRecord struct {
@@ -502,6 +503,7 @@ type Task struct {
 
 type TaskClaimRequest struct {
 	WorkerID             string         `json:"worker_id"`
+	JobID                string         `json:"job_id,omitempty"`
 	AdmissionBudgetMB    int64          `json:"admission_budget_mb"`
 	SupportedVersions    []string       `json:"supported_versions"`
 	SupportedEngines     []RenderEngine `json:"supported_engines"`
@@ -683,6 +685,7 @@ type SessionDiff struct {
 	World        *WorldPatch            `json:"world,omitempty"`
 	Frame        *int                   `json:"frame,omitempty"`
 	Samples      *int                   `json:"samples,omitempty"`
+	Progressive  *bool                  `json:"progressive,omitempty"`
 	ResolutionX  *int                   `json:"resolution_x,omitempty"`
 	ResolutionY  *int                   `json:"resolution_y,omitempty"`
 	Denoise      *bool                  `json:"denoise,omitempty"`
@@ -691,18 +694,20 @@ type SessionDiff struct {
 
 type SessionEvent struct {
 	SessionID string       `json:"session_id"`
-	Type      string       `json:"type"` // state_changed, ack_rev, resync_started, resync_done, tile_assigned, tile_completed, worker_disconnected, error, closed
+	Type      string       `json:"type"` // state_changed, ack_rev, resync_started, resync_done, tile_assigned, tile_progress, tile_completed, worker_disconnected, error, closed
 	State     SessionState `json:"state,omitempty"`
 	Epoch     uint64       `json:"epoch,omitempty"`
 	Rev       uint64       `json:"rev,omitempty"`
 	Message   string       `json:"message,omitempty"`
 	Timestamp time.Time    `json:"timestamp"`
 
-	WorkerID  string              `json:"worker_id,omitempty"`
-	ColorHex  string              `json:"color_hex,omitempty"`
-	Tile      *TileRegion         `json:"tile,omitempty"`
-	ElapsedMS uint32              `json:"elapsed_ms,omitempty"`
-	Workers   []SessionWorkerInfo `json:"workers,omitempty"`
+	WorkerID      string              `json:"worker_id,omitempty"`
+	ColorHex      string              `json:"color_hex,omitempty"`
+	Tile          *TileRegion         `json:"tile,omitempty"`
+	SamplesDone   uint32              `json:"samples_done,omitempty"`
+	SamplesTarget uint32              `json:"samples_target,omitempty"`
+	ElapsedMS     uint32              `json:"elapsed_ms,omitempty"`
+	Workers       []SessionWorkerInfo `json:"workers,omitempty"`
 }
 
 // Artifacts & Audit events.

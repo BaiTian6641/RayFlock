@@ -61,10 +61,17 @@ type SessionBridge struct {
 	tileSeq        uint64
 	tiles          tileState
 
-	latest atomic.Pointer[CachedFrame]
+	latest       atomic.Pointer[CachedFrame]
+	lastActivity atomic.Int64
+	idleTimeout  time.Duration
+	onIdle       func()
 
 	closeOnce sync.Once
 	wg        sync.WaitGroup
+}
+
+func (b *SessionBridge) touch() {
+	b.lastActivity.Store(time.Now().UnixNano())
 }
 
 // NewSessionBridge dials Manager WS /api/v1/ws/sessions/{sessionID} and launches
@@ -77,12 +84,15 @@ func NewSessionBridge(
 	sess protocol.WarmSession,
 	frameDir string,
 ) (*SessionBridge, error) {
-	return newSessionBridge(parentCtx, wsURL, bearerToken, httpClient, sess, frameDir, 0)
+	return newSessionBridge(parentCtx, wsURL, bearerToken, httpClient, sess, frameDir, 0, 0, nil)
 }
 
-func newSessionBridge(parentCtx context.Context, wsURL, bearerToken string, httpClient *http.Client, sess protocol.WarmSession, frameDir string, interval time.Duration) (*SessionBridge, error) {
+func newSessionBridge(parentCtx context.Context, wsURL, bearerToken string, httpClient *http.Client, sess protocol.WarmSession, frameDir string, interval, idleTimeout time.Duration, onIdle func()) (*SessionBridge, error) {
 	if interval <= 0 {
 		interval = 15 * time.Second
+	}
+	if idleTimeout <= 0 {
+		idleTimeout = 90 * time.Second
 	}
 	hdr := http.Header{}
 	if bearerToken != "" {
@@ -127,7 +137,10 @@ func newSessionBridge(parentCtx context.Context, wsURL, bearerToken string, http
 		highWaterEpoch: epoch,
 		highWaterRev:   sess.LatestRev,
 		sessionState:   state,
+		idleTimeout:    idleTimeout,
+		onIdle:         onIdle,
 	}
+	b.touch()
 	if sess.TileGrid != nil {
 		b.workers = sess.TileGrid.Workers
 	}
@@ -143,6 +156,7 @@ func newSessionBridge(parentCtx context.Context, wsURL, bearerToken string, http
 // It also advances the monotonic (epoch, rev) high-water mark immediately so any
 // in-flight stale frames from earlier revisions are dropped on arrival.
 func (b *SessionBridge) PushDiff(diff protocol.SessionDiff) (uint64, uint64, error) {
+	b.touch()
 	if b.ctx.Err() != nil {
 		return 0, 0, errors.New("session bridge closed")
 	}
@@ -191,6 +205,7 @@ func (b *SessionBridge) PushDiff(diff protocol.SessionDiff) (uint64, uint64, err
 
 // LatestFrame atomically returns the newest accepted RFVF frame (or nil if none received yet).
 func (b *SessionBridge) LatestFrame() *CachedFrame {
+	b.touch()
 	b.filterMu.Lock()
 	defer b.filterMu.Unlock()
 	f := b.latest.Load()
@@ -202,6 +217,7 @@ func (b *SessionBridge) LatestFrame() *CachedFrame {
 
 // StatusSnapshot returns monotonic counters and latest control event for non-blocking pollers.
 func (b *SessionBridge) StatusSnapshot() (state protocol.SessionState, droppedStale uint64, lastEvent *protocol.SessionEvent) {
+	b.touch()
 	b.filterMu.Lock()
 	defer b.filterMu.Unlock()
 	var evCopy *protocol.SessionEvent
@@ -243,6 +259,10 @@ func (b *SessionBridge) writeLoop(interval time.Duration) {
 		case <-b.ctx.Done():
 			return
 		case <-idle.C:
+			if b.onIdle != nil && b.idleTimeout > 0 && time.Since(time.Unix(0, b.lastActivity.Load())) > b.idleTimeout {
+				go b.onIdle()
+				return
+			}
 			if !b.writeText([]byte("{\"type\":\"keepalive\"}")) {
 				return
 			}
@@ -295,7 +315,7 @@ func (b *SessionBridge) acceptEvent(ev protocol.SessionEvent) {
 	b.filterMu.Lock()
 	defer b.filterMu.Unlock()
 	switch ev.Type {
-	case "ack_rev", "state_changed", "resync_started", "resync_done", "tile_assigned", "tile_completed", "worker_disconnected":
+	case "ack_rev", "state_changed", "resync_started", "resync_done", "tile_assigned", "tile_progress", "tile_completed", "worker_disconnected":
 		// A legacy whole-frame worker can report warm at its launch revision
 		// after the client has already sent an edit.
 		if !b.acceptRevisionLocked(ev.Epoch, ev.Rev) && (ev.Tile != nil || b.workers != nil || b.tiles.total != 0) {

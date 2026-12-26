@@ -94,7 +94,7 @@ blender-integration: extension blender-smoke
 	python3 blender/tests/test_stream_e.py
 	python3 blender/asset_tracer/test_tracer.py
 	python3 blender/live_session/test_warm_worker.py
-	python3 tests/golden/run_golden.py --blender "$(BLENDER)" --device CPU
+	python3 tests/golden/run_golden.py --blender "$(BLENDER)" --device CPU --gates "$(or $(GOLDEN_GATES),4a,4b,4c,4d)"
 
 qualify: license-check web-qa
 	$(MAKE) test-race test-pure lint vuln blender-integration

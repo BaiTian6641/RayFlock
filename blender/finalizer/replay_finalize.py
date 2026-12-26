@@ -86,6 +86,9 @@ def ensure_compositor(scene):
             tree.nodes.clear()
             output = tree.nodes.new("CompositorNodeComposite")
         source = tree.nodes.new("CompositorNodeRLayers")
+        default_layer = next((layer.name for layer in scene.view_layers if layer.use), "")
+        if default_layer:
+            source.layer = default_layer
         tree.links.new(source.outputs["Image"], output.inputs["Image"])
     return compat.get_compositor_trees(scene)
 
@@ -179,6 +182,7 @@ def main():
     parts = exr.inspect_exr(path)
     passes = render_passes(parts)
     scene = common.load_scene(spec)
+    scene.render.use_sequencer = False
     r = scene.render
     r.resolution_x, r.resolution_y = parts[0].width, parts[0].height
     r.resolution_percentage = 100

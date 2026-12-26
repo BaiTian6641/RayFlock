@@ -201,11 +201,18 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
   }, []);
 
   const drawFrameToCanvas = useCallback(async (frame: RFVFFrame) => {
-    const drawSeq = ++drawSeqRef.current;
+    const revEpoch = frame.epoch;
+    const revNum = frame.rev;
+    const drawSeq = frame.tile ? drawSeqRef.current : ++drawSeqRef.current;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+
+    const targetW = frame.tile ? frame.tile.canvasW : frame.width;
+    const targetH = frame.tile ? frame.tile.canvasH : frame.height;
+    const dstX = frame.tile ? frame.tile.x : 0;
+    const dstY = frame.tile ? frame.tile.y : 0;
 
     if (frame.codec === RFVFCodec.RGBA8_RAW) {
       const expectedBytes = frame.width * frame.height * 4;
@@ -216,13 +223,13 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
         }));
         return;
       }
-      if (canvas.width !== frame.width || canvas.height !== frame.height) {
-        canvas.width = frame.width;
-        canvas.height = frame.height;
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
       }
       const clamped = new Uint8ClampedArray(expectedBytes);
       clamped.set(frame.payload.subarray(0, expectedBytes));
-      ctx.putImageData(new ImageData(clamped, frame.width, frame.height), 0, 0);
+      ctx.putImageData(new ImageData(clamped, frame.width, frame.height), dstX, dstY);
       return;
     }
 
@@ -234,16 +241,18 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
       if (typeof createImageBitmap === 'function') {
         const bitmap = await createImageBitmap(blob);
         try {
-          // Drop stale async bitmap decode if a newer frame has already arrived
-          if (drawSeq !== drawSeqRef.current) {
+          const cur = monotonicRef.current;
+          if (frame.tile ? (revEpoch < cur.epoch || (revEpoch === cur.epoch && revNum < cur.rev)) : drawSeq !== drawSeqRef.current) {
             return;
           }
-          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-            canvas.width = bitmap.width;
-            canvas.height = bitmap.height;
+          if (canvas.width !== targetW || canvas.height !== targetH) {
+            canvas.width = targetW;
+            canvas.height = targetH;
           }
-          ctx.clearRect(0, 0, canvas.width, canvas.height);
-          ctx.drawImage(bitmap, 0, 0);
+          if (!frame.tile) {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+          }
+          ctx.drawImage(bitmap, dstX, dstY);
         } finally {
           bitmap.close();
         }
@@ -256,12 +265,17 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
             img.onerror = () => reject(new Error('Image decode failed'));
             img.src = url;
           });
-          if (drawSeq !== drawSeqRef.current) {
+          const cur = monotonicRef.current;
+          if (frame.tile ? (revEpoch < cur.epoch || (revEpoch === cur.epoch && revNum < cur.rev)) : drawSeq !== drawSeqRef.current) {
             return;
           }
-          canvas.width = img.naturalWidth || frame.width;
-          canvas.height = img.naturalHeight || frame.height;
-          ctx.drawImage(img, 0, 0);
+          const finalW = frame.tile ? targetW : (img.naturalWidth || frame.width);
+          const finalH = frame.tile ? targetH : (img.naturalHeight || frame.height);
+          if (canvas.width !== finalW || canvas.height !== finalH) {
+            canvas.width = finalW;
+            canvas.height = finalH;
+          }
+          ctx.drawImage(img, dstX, dstY);
         } finally {
           URL.revokeObjectURL(url);
         }
@@ -296,7 +310,9 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
       }
 
       const cur = monotonicRef.current;
-      const accepted = shouldAcceptFrame(cur.epoch, cur.rev, frame, cur.samplesDone);
+      const accepted = frame.tile
+        ? frame.epoch > cur.epoch || (frame.epoch === cur.epoch && frame.rev >= cur.rev)
+        : shouldAcceptFrame(cur.epoch, cur.rev, frame, cur.samplesDone);
       if (!accepted) {
         setHud((prev) => ({
           ...prev,
@@ -309,11 +325,15 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
         return;
       }
 
+      if (frame.epoch > cur.epoch || (frame.epoch === cur.epoch && frame.rev > cur.rev)) {
+        drawSeqRef.current += 1;
+      }
       monotonicRef.current = {
         epoch: frame.epoch,
         rev: frame.rev,
-        samplesDone: frame.samplesDone,
+        samplesDone: frame.tile ? 0 : frame.samplesDone,
       };
+      nextSendRevRef.current = Math.max(nextSendRevRef.current, Number(frame.rev) + 1);
 
       setHud((prev) => ({
         ...prev,
@@ -321,8 +341,8 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
         rev: frame.rev,
         samplesDone: frame.samplesDone,
         samplesTarget: frame.samplesTarget,
-        width: frame.width,
-        height: frame.height,
+        width: frame.tile ? frame.tile.canvasW : frame.width,
+        height: frame.tile ? frame.tile.canvasH : frame.height,
         elapsedMs: frame.elapsedMs,
         codecName: frame.codecName,
         isFinal: frame.flags.isFinal,
@@ -442,6 +462,15 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
       },
       onBinaryFrame: handleIncomingBinaryFrame,
       onSessionEvent: (ev: SessionEvent) => {
+        if (ev.epoch !== undefined && ev.rev !== undefined) {
+          const evRev = BigInt(ev.rev);
+          const cur = monotonicRef.current;
+          if (ev.epoch > cur.epoch || (ev.epoch === cur.epoch && evRev > cur.rev)) {
+            monotonicRef.current = { epoch: ev.epoch, rev: evRev, samplesDone: 0 };
+            drawSeqRef.current += 1;
+          }
+          nextSendRevRef.current = Math.max(nextSendRevRef.current, ev.rev + 1);
+        }
         pushLog(
           'RX',
           `Event ${ev.type}${ev.rev !== undefined ? ` R${ev.rev}` : ''}${ev.message ? ` · ${ev.message}` : ''}`,
@@ -468,16 +497,19 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
       const lens = overrides?.lens ?? lensMm;
       const samples = overrides?.samples ?? targetSamples;
       const [w, h] = resPreset.split('x').map(Number);
-      const epoch = selectedSession.epoch || 1;
-      const rev = nextSendRevRef.current++;
+      const epoch = Math.max(selectedSession.epoch || 1, monotonicRef.current.epoch || 1);
+      const rev = Math.max(nextSendRevRef.current, Number(monotonicRef.current.rev) + 1);
+      nextSendRevRef.current = rev + 1;
+      monotonicRef.current = { epoch, rev: BigInt(rev), samplesDone: 0 };
+      drawSeqRef.current += 1;
 
+      const isCycles = selectedSession.engine === 'CYCLES';
       const diff: SessionDiff = {
         session_id: selectedSession.session_id,
         epoch,
         rev,
         class: 'HOT',
         camera: {
-          name: 'ViewportCamera',
           matrix_world: buildOrbitMatrixWorld(yaw, pitch, dist),
           lens_mm: lens,
           sensor_width: sensorWidth,
@@ -486,12 +518,12 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
           is_ortho: false,
           follow_view3d: sensorWidth === 72,
         },
-        lights: [{ name: 'KeyLight', energy: keyEnergy }],
         world: { strength: worldStrength },
         samples,
+        progressive: samples > 1,
         resolution_x: w,
         resolution_y: h,
-        denoise,
+        ...(isCycles ? { denoise } : {}),
       };
 
       pushLog('TX', `HOT Diff E${epoch}·R${rev} (yaw=${yaw}° lens=${lens}mm ${samples}spp)`);

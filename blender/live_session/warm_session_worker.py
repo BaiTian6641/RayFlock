@@ -119,6 +119,7 @@ class Session:
         self.seen_tiles = set()
         self.pending = None
         self.tile_queue = deque()
+        self.progressive = bool(config.get("progressive", False))
         self.closing = False
         self.scene = load_snapshot(config)
         self.check_resolution({})
@@ -185,6 +186,8 @@ class Session:
             # light update preserves both, while rendering the newest state once.
             self.check_resolution(diff)
             tile = patches.apply_diff(self.scene, diff, self.root)
+            if "progressive" in diff and diff["progressive"] is not None:
+                self.progressive = bool(diff["progressive"])
             if key > self.latest:
                 if self.pending:
                     self.event("dropped", self.pending, reason="superseded")
@@ -213,6 +216,83 @@ class Session:
                     AttributeError, OverflowError) as error:
                 self.event("error", message=str(error))
 
+    def _render_progressive_cycles(self, queue, stream, folder, key, tile, crop_box, start):
+        scene = self.scene
+        target = max(1, int(scene.cycles.samples))
+        orig_adapt = scene.cycles.use_adaptive_sampling
+        orig_denoise = scene.cycles.use_denoising
+        scene.cycles.use_sample_subset = True
+        scene.cycles.samples = target
+        scene.cycles.use_adaptive_sampling = False
+        scene.cycles.use_denoising = False
+        accum = None
+        done = 0
+        try:
+            for step in frames.progressive_chunks(target):
+                if not queue.empty():
+                    return False, "preempted", 0
+                scene.cycles.sample_offset = done
+                scene.cycles.sample_subset_length = step
+                common.render(scene)
+                if not queue.empty():
+                    return False, "preempted", 0
+                chunk = frames.read_linear_crop(scene, crop_box, folder)
+                if accum is None:
+                    accum = chunk * float(step)
+                else:
+                    accum += chunk * float(step)
+                done += step
+                is_final = done >= target
+                frame, source = frames.encode_linear_progressive(
+                    scene, accum / float(done), self.codec, key, done, target,
+                    is_final, tile, folder, start,
+                )
+                if not queue.empty():
+                    return False, "preempted", 0
+                stream.write(struct.pack(">I", len(frame)) + frame)
+                stream.flush()
+            return True, source, len(frame)
+        finally:
+            scene.cycles.use_sample_subset = False
+            scene.cycles.sample_offset = 0
+            scene.cycles.sample_subset_length = 0
+            scene.cycles.use_adaptive_sampling = orig_adapt
+            scene.cycles.use_denoising = orig_denoise
+
+    def _render_progressive_eevee(self, queue, stream, folder, key, tile, crop_box, start):
+        scene = self.scene
+        target = max(1, int(scene.eevee.taa_render_samples))
+        steps = [min(2, target), target] if target > 4 else [target]
+        last_source = ""
+        last_bytes = 0
+        try:
+            for s_count in steps:
+                if not queue.empty():
+                    return False, "preempted", 0
+                scene.eevee.taa_render_samples = s_count
+                common.render(scene)
+                if not queue.empty():
+                    return False, "preempted", 0
+                is_final = s_count >= target
+                if tile is not None:
+                    frame, last_source = frames.encode_tile(
+                        scene, self.codec, key, tile, crop_box, folder, start,
+                        samples_done=s_count, samples_target=target, is_final=is_final,
+                    )
+                else:
+                    frame, last_source = frames.encode(
+                        scene, self.codec, key, folder, start,
+                        samples_done=s_count, samples_target=target, is_final=is_final,
+                    )
+                if not queue.empty():
+                    return False, "preempted", 0
+                stream.write(struct.pack(">I", len(frame)) + frame)
+                stream.flush()
+                last_bytes = len(frame)
+            return True, last_source, last_bytes
+        finally:
+            scene.eevee.taa_render_samples = target
+
     def run(self, queue, stream, folder):
         render = self.scene.render
         self.event("ready", state="WARM", codec=self.codec,
@@ -232,28 +312,38 @@ class Session:
                     self.scene.render.use_border = False
                     self.scene.render.use_crop_to_border = False
                     crop_box = None
-                common.render(self.scene)
-                # Blender's blocking render cannot be interrupted from the
-                # reader thread. Discard obsolete results before readback/send.
-                self.drain(queue)
-                if self.pending != key:
-                    continue
-                if tile is not None:
-                    frame, source = frames.encode_tile(self.scene, self.codec, key, tile, crop_box, folder, start)
+                is_cycles = self.scene.render.engine == "CYCLES"
+                target_spp = int(self.scene.cycles.samples if is_cycles else self.scene.eevee.taa_render_samples)
+                if self.progressive and target_spp > 1 and is_cycles and bpy.app.version >= (4, 4, 0):
+                    ok, source, frame_bytes = self._render_progressive_cycles(queue, stream, folder, key, tile, crop_box, start)
+                    if not ok:
+                        continue
+                elif self.progressive and target_spp > 4 and not is_cycles:
+                    ok, source, frame_bytes = self._render_progressive_eevee(queue, stream, folder, key, tile, crop_box, start)
+                    if not ok:
+                        continue
                 else:
-                    frame, source = frames.encode(self.scene, self.codec, key, folder, start)
-                self.drain(queue)
-                if self.pending != key:
-                    continue
+                    common.render(self.scene)
+                    self.drain(queue)
+                    if self.pending != key:
+                        continue
+                    if tile is not None:
+                        frame, source = frames.encode_tile(self.scene, self.codec, key, tile, crop_box, folder, start)
+                    else:
+                        frame, source = frames.encode(self.scene, self.codec, key, folder, start)
+                    self.drain(queue)
+                    if self.pending != key:
+                        continue
+                    stream.write(struct.pack(">I", len(frame)) + frame)
+                    stream.flush()
+                    frame_bytes = len(frame)
             except (ValueError, RuntimeError, OSError, ImportError) as error:
                 self.event("error", key, message=str(error))
                 if not self.tile_queue:
                     self.pending = None
                 continue
-            stream.write(struct.pack(">I", len(frame)) + frame)
-            stream.flush()
             extra = {"tile_id": tile["tile_id"]} if tile is not None else {}
-            self.event("ack_rev", key, readback=source, frame_bytes=len(frame), **extra)
+            self.event("ack_rev", key, readback=source, frame_bytes=frame_bytes, **extra)
             if not self.tile_queue:
                 self.pending = None
         self.event("closed", state="CLOSED")

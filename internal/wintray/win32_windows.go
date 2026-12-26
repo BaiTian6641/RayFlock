@@ -17,6 +17,7 @@ import (
 
 const (
 	wmDestroy       = 0x0002
+	wmClose         = 0x0010
 	wmCommand       = 0x0111
 	wmNull          = 0x0000
 	wmAppTray       = 0x8001
@@ -238,13 +239,13 @@ func (h *TrayHost) ShowNotification(title, body string) {
 	}
 }
 
-// Quit stops the Win32 tray message loop cleanly.
+// Quit stops the Win32 tray message loop cleanly on its owning thread.
 func (h *TrayHost) Quit() {
 	h.mu.Lock()
 	hwnd := h.hwnd
 	h.mu.Unlock()
 	if hwnd != 0 {
-		procDestroyWindow.Call(hwnd)
+		procPostMessageW.Call(hwnd, wmClose, 0, 0)
 	}
 }
 
@@ -350,7 +351,15 @@ func CopyToClipboard(text string) error {
 		return err
 	}
 	byteLen := uintptr(len(utf16) * 2)
-	r, _, _ := procOpenClipboard.Call(0)
+	var owner uintptr
+	activeHostMu.Lock()
+	if activeHost != nil {
+		activeHost.mu.Lock()
+		owner = activeHost.hwnd
+		activeHost.mu.Unlock()
+	}
+	activeHostMu.Unlock()
+	r, _, _ := procOpenClipboard.Call(owner)
 	if r == 0 {
 		return fmt.Errorf("OpenClipboard failed")
 	}
@@ -367,7 +376,9 @@ func CopyToClipboard(text string) error {
 	dst := unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), len(utf16))
 	copy(dst, utf16)
 	procGlobalUnlock.Call(hMem)
-	procSetClipboardData.Call(cfUnicodeText, hMem)
+	if res, _, _ := procSetClipboardData.Call(cfUnicodeText, hMem); res == 0 {
+		return fmt.Errorf("SetClipboardData failed")
+	}
 	return nil
 }
 

@@ -366,6 +366,7 @@ export interface SessionDiff {
   world?: WorldPatch;
   frame?: number;
   samples?: number;
+  progressive?: boolean;
   resolution_x?: number;
   resolution_y?: number;
   denoise?: boolean;

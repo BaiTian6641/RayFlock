@@ -25,8 +25,11 @@ jobs:
       - name: Validate deployment shell scripts
         run: |
           for s in deploy/macos/*.sh deploy/linux/*.sh; do bash -n "$s"; done
-      - name: Run Apache-2.0 Python SDK unit tests
-        run: PYTHONPATH=sdk/python python3 -m unittest discover -s sdk/python/tests -v
+      - name: Run Apache-2.0 Python SDK unit tests & wheel packaging check
+        run: |
+          PYTHONPATH=sdk/python python3 -m unittest discover -s sdk/python/tests -v
+          python3 -m pip install --upgrade "setuptools>=77" wheel
+          python3 -m pip wheel --no-deps --no-build-isolation sdk/python -w /tmp/sdk-wheel
 
   web-monitor:
     name: RayFlock Monitor SPA and live Manager E2E
@@ -79,10 +82,11 @@ jobs:
           key: blender-5.3.1-linux-x64
       - name: Install and verify headless Blender
         run: make ci-blender
-      - name: Validate and build the extension, run Python, Go smoke and CPU golden tests
+      - name: Validate and build the extension, run Python, Go smoke and golden tests
         run: |
           unset DISPLAY WAYLAND_DISPLAY
-          make blender-integration BLENDER="$RUNNER_TEMP/blender/blender"
+          GOLDEN_GATES="${{ vars.RAYFLOCK_BLENDER_RUNNER != '' && '4a,4b,4c,4d' || '4a,4b,4d' }}" \
+            make blender-integration BLENDER="$RUNNER_TEMP/blender/blender"
 
   go-qa:
     name: Go Race Tests, Chaos, Fuzz, Lint & VulnCheck

@@ -57,7 +57,6 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [role, setRole] = useState<'admin' | 'client' | 'join'>('join');
   const [subjectId, setSubjectId] = useState('wrk-blackwell-new');
   const [ttlSeconds, setTtlSeconds] = useState<number>(3600);
-  const [singleUse, setSingleUse] = useState<boolean>(true);
   const [minting, setMinting] = useState(false);
   const [minted, setMinted] = useState<CreateTokenResponse | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -92,7 +91,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
       const res = await api.createToken({
         role,
         subject_id: subjectId.trim() || `${role}-subject`,
-        single_use: role === 'join' ? true : singleUse,
+        single_use: role === 'join',
         ttl_seconds: ttlSeconds,
       });
       setMinted(res.data);
@@ -156,7 +155,6 @@ export const AdminView: React.FC<AdminViewProps> = ({
                     onChange={(e) => {
                       const next = e.target.value as 'admin' | 'client' | 'join';
                       setRole(next);
-                      if (next === 'join') setSingleUse(true);
                     }}
                   >
                     <option value="join">join (Single-Use Worker Pairing)</option>
@@ -195,11 +193,11 @@ export const AdminView: React.FC<AdminViewProps> = ({
                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 12 }}>
                   <input
                     type="checkbox"
-                    checked={role === 'join' ? true : singleUse}
-                    disabled={role === 'join'}
-                    onChange={(e) => setSingleUse(e.target.checked)}
+                    checked={role === 'join'}
+                    disabled
+                    readOnly
                   />
-                  Single-use credential (auto-invalidated after exchange)
+                  Single-use credential (join tokens only; auto-invalidated after exchange)
                 </label>
                 <button type="submit" className="btn btn-primary" disabled={minting}>
                   {minting ? 'Minting…' : `Mint ${role} Token`}

@@ -57,18 +57,34 @@ enum RayFlockPaths {
         return FileManager.default.fileExists(atPath: probe) ? dir : nil
     }
 
+    private static func runtimeFingerprint(at dir: String) -> String {
+        var hasher = SHA256()
+        for rel in ["runtime/probe_node.py", "live_session/patches.py", "live_session/frames.py", "live_session/warm_session_worker.py"] {
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: dir).appendingPathComponent(rel)) {
+                hasher.update(data: data)
+            }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
     static func ensureRuntimeInstalled() -> String {
         let probeTarget = blenderScriptsDir.appendingPathComponent("runtime/probe_node.py").path
-        if FileManager.default.fileExists(atPath: probeTarget) {
-            return blenderScriptsDir.path
-        }
+        let stampURL = blenderScriptsDir.appendingPathComponent(".rayflock_runtime.sha256")
         if let bundled = bundledBlenderRuntimeDir() {
+            let expectedFP = runtimeFingerprint(at: bundled)
+            let installedFP = (try? String(contentsOf: stampURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if FileManager.default.fileExists(atPath: probeTarget), installedFP == expectedFP {
+                return blenderScriptsDir.path
+            }
             try? FileManager.default.createDirectory(at: appSupportUpper, withIntermediateDirectories: true)
             let fm = FileManager.default
-            if fm.fileExists(atPath: blenderScriptsDir.path) {
+            let staging = appSupportUpper.appendingPathComponent("blender.staging.\(ProcessInfo.processInfo.processIdentifier)")
+            try? fm.removeItem(at: staging)
+            if (try? fm.copyItem(atPath: bundled, toPath: staging.path)) != nil {
+                try? expectedFP.write(to: staging.appendingPathComponent(".rayflock_runtime.sha256"), atomically: true, encoding: .utf8)
                 try? fm.removeItem(at: blenderScriptsDir)
+                try? fm.moveItem(at: staging, to: blenderScriptsDir)
             }
-            try? fm.copyItem(atPath: bundled, toPath: blenderScriptsDir.path)
             if fm.fileExists(atPath: probeTarget) {
                 return blenderScriptsDir.path
             }
@@ -232,8 +248,16 @@ final class PinnedWebWindowController: NSWindowController, WKNavigationDelegate,
             let escaped = token
                 .replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "'", with: "\\'")
-            let js = "try { window.localStorage.setItem('rayflock.auth.token', '\(escaped)'); } catch(e) {}"
-            let script = WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+            let js = """
+            try {
+              if (window.location.origin === 'https://127.0.0.1:8443' || window.location.origin === 'https://localhost:8443') {
+                window.localStorage.removeItem('rayflock.api.baseUrl');
+                window.localStorage.removeItem('rayflock.api.base');
+                window.localStorage.setItem('rayflock.auth.token', '\(escaped)');
+              }
+            } catch(e) {}
+            """
+            let script = WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: true)
             config.userContentController.addUserScript(script)
         }
 
@@ -284,9 +308,12 @@ final class PinnedWebWindowController: NSWindowController, WKNavigationDelegate,
         let host = challenge.protectionSpace.host
         if (host == "127.0.0.1" || host == "localhost"),
            let expected = pinnedFPProvider()?.lowercased(),
-           let actual = TLSFingerprint.sha256Hex(of: trust)?.lowercased(),
-           !expected.isEmpty, actual == expected {
-            completionHandler(.useCredential, URLCredential(trust: trust))
+           !expected.isEmpty {
+            if let actual = TLSFingerprint.sha256Hex(of: trust)?.lowercased(), actual == expected {
+                completionHandler(.useCredential, URLCredential(trust: trust))
+            } else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+            }
             return
         }
         completionHandler(.performDefaultHandling, nil)
@@ -312,14 +339,19 @@ final class PinnedURLSessionDelegate: NSObject, URLSessionDelegate {
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-              let trust = challenge.protectionSpace.serverTrust,
-              let expected = fpProvider()?.lowercased(),
-              let actual = TLSFingerprint.sha256Hex(of: trust)?.lowercased(),
-              !expected.isEmpty, actual == expected else {
+              let trust = challenge.protectionSpace.serverTrust else {
             completionHandler(.performDefaultHandling, nil)
             return
         }
-        completionHandler(.useCredential, URLCredential(trust: trust))
+        if let expected = fpProvider()?.lowercased(), !expected.isEmpty {
+            if let actual = TLSFingerprint.sha256Hex(of: trust)?.lowercased(), actual == expected {
+                completionHandler(.useCredential, URLCredential(trust: trust))
+            } else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+            }
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
     }
 }
 

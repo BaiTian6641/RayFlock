@@ -12,6 +12,7 @@ func mergeHot(dst *protocol.SessionDiff, src protocol.SessionDiff) {
 	}
 	update(&dst.Frame, src.Frame)
 	update(&dst.Samples, src.Samples)
+	update(&dst.Progressive, src.Progressive)
 	update(&dst.ResolutionX, src.ResolutionX)
 	update(&dst.ResolutionY, src.ResolutionY)
 	update(&dst.Denoise, src.Denoise)

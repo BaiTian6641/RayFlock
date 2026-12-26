@@ -40,7 +40,8 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 	defer s.wsWG.Done()
 	conn.SetReadLimit(int64(protocol.RFVTHeaderSize + protocol.MaxFramePayloadBytes))
 
-	connCtx, cancelConn := context.WithCancel(r.Context())
+	connCtx, cancelConn := s.bindWSToken(r.Context(), principal)
+	defer cancelConn()
 	wc := &workerConn{
 		push:   make(chan protocol.WorkerServerMsg, workerPushQueueSize),
 		cancel: cancelConn,
@@ -341,7 +342,8 @@ func (s *Server) buildWorkerRecordFromHello(
 // handleEventsWS handles `WS /api/v1/ws/events` for live RayFlock Monitor updates.
 // Supports Bearer auth via `Authorization` header or `?token=` query parameter.
 func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.authenticate(w, r, true, "events:read", protocol.RoleAdmin, protocol.RoleClient); !ok {
+	principal, ok := s.authenticate(w, r, true, "events:read", protocol.RoleAdmin, protocol.RoleClient)
+	if !ok {
 		return
 	}
 
@@ -354,7 +356,7 @@ func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
 	s.wsWG.Add(1)
 	defer s.wsWG.Done()
 
-	connCtx, cancelConn := context.WithCancel(r.Context())
+	connCtx, cancelConn := s.bindWSToken(r.Context(), principal)
 	ch, unsub := s.events.Subscribe(connCtx)
 	defer func() {
 		unsub()
@@ -399,7 +401,8 @@ func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
 // and streams back RFVF or RFVT binary frames (WS BinaryMessage) plus SessionEvent JSON
 // control messages (WS TextMessage).
 func (s *Server) handleSessionWS(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.authenticate(w, r, true, "sessions:write", protocol.RoleAdmin, protocol.RoleClient); !ok {
+	principal, ok := s.authenticate(w, r, true, "sessions:write", protocol.RoleAdmin, protocol.RoleClient)
+	if !ok {
 		return
 	}
 
@@ -409,7 +412,7 @@ func (s *Server) handleSessionWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	connCtx, cancelConn := context.WithCancel(r.Context())
+	connCtx, cancelConn := s.bindWSToken(r.Context(), principal)
 	framesCh, ctrlCh, unsub, err := s.sessions.SubscribeFrames(connCtx, sessionID)
 	if err != nil {
 		cancelConn()

@@ -24,8 +24,10 @@ import struct
 from typing import Tuple, Union
 
 RFVF_MAGIC: bytes = b"RFVF"
+RFVT_MAGIC: bytes = b"RFVT"
 RFVF_VERSION: int = 0x01
 RFVF_HEADER_SIZE: int = 36
+RFVT_HEADER_SIZE: int = 52
 
 FRAME_CODEC_WEBP_SDR8: int = 0x01
 FRAME_CODEC_RGBA8_RAW: int = 0x02
@@ -49,9 +51,11 @@ FRAME_FLAG_DISPLAY_REFERRED: int = 1 << 3
 MAX_PAYLOAD = MAX_FRAME_PAYLOAD_BYTES = 64 << 20
 
 _HEADER_STRUCT = struct.Struct(">4sBBBBIQIIHHI")
+_TILE_TAIL_STRUCT = struct.Struct(">HHHHHHBBBB")
 _REV_STRUCT = struct.Struct(">IQ")
 
 assert _HEADER_STRUCT.size == RFVF_HEADER_SIZE
+assert _HEADER_STRUCT.size + _TILE_TAIL_STRUCT.size == RFVT_HEADER_SIZE
 
 
 class RFVFError(ValueError):
@@ -157,9 +161,12 @@ def decode_rfvf(raw: Union[bytes, bytearray, memoryview]) -> RFVFFrame:
         elapsed_ms,
     ) = _HEADER_STRUCT.unpack_from(view, 0)
 
-    if magic != RFVF_MAGIC:
+    if magic not in (RFVF_MAGIC, RFVT_MAGIC):
         raise RFVFError(f"bad RFVF magic {magic!r}")
-    _validate(version, codec, flags, reserved, len(view) - RFVF_HEADER_SIZE)
+    hdr_size = RFVT_HEADER_SIZE if magic == RFVT_MAGIC else RFVF_HEADER_SIZE
+    if len(view) < hdr_size:
+        raise RFVFError(f"frame too short: {len(view)} < {hdr_size}")
+    _validate(version, codec, flags, reserved, len(view) - hdr_size)
 
     hdr = RFVFHeader(
         version=version,
@@ -174,15 +181,18 @@ def decode_rfvf(raw: Union[bytes, bytearray, memoryview]) -> RFVFFrame:
         height=height,
         elapsed_ms=elapsed_ms,
     )
-    return RFVFFrame(header=hdr, payload=bytes(view[RFVF_HEADER_SIZE:]))
+    return RFVFFrame(header=hdr, payload=bytes(view[hdr_size:]))
 
 
 def peek_rfvf_revision(raw: Union[bytes, bytearray, memoryview]) -> Tuple[int, int]:
-    """Extract (epoch, rev) from a raw RFVF frame without copying payload bytes."""
+    """Extract (epoch, rev) from a raw RFVF or RFVT frame without copying payload bytes."""
     view = memoryview(raw).cast("B")
-    if len(view) < RFVF_HEADER_SIZE or view[:4] != RFVF_MAGIC:
+    if len(view) < RFVF_HEADER_SIZE or bytes(view[:4]) not in (RFVF_MAGIC, RFVT_MAGIC):
         raise RFVFError("invalid RFVF frame header")
-    _validate(view[4], view[5], view[6], view[7], len(view) - RFVF_HEADER_SIZE)
+    hdr_size = RFVT_HEADER_SIZE if bytes(view[:4]) == RFVT_MAGIC else RFVF_HEADER_SIZE
+    if len(view) < hdr_size:
+        raise RFVFError("invalid RFVF frame header")
+    _validate(view[4], view[5], view[6], view[7], len(view) - hdr_size)
     epoch, rev = _REV_STRUCT.unpack_from(view, 8)
     return int(epoch), int(rev)
 
