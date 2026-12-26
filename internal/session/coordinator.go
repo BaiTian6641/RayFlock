@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/BaiTian6641/RayFlock/internal/cas"
 	"github.com/BaiTian6641/RayFlock/internal/contracts"
 	"github.com/BaiTian6641/RayFlock/internal/protocol"
 	"github.com/BaiTian6641/RayFlock/internal/scheduler/admission"
@@ -22,7 +24,18 @@ var _ contracts.SessionCoordinator = (*Coordinator)(nil)
 
 // Push must enqueue without blocking, e.g. scheduler.Scheduler.PushWorker.
 type Push func(workerID string, msg protocol.WorkerServerMsg) error
+
+type Config struct {
+	CAS contracts.BlobStore
+}
+
 type Option func(*Coordinator)
+
+func WithConfig(cfg Config) Option { return WithCAS(cfg.CAS) }
+
+func WithCAS(blobs contracts.BlobStore) Option {
+	return func(c *Coordinator) { c.cas = blobs }
+}
 
 func WithClock(now func() time.Time) Option { return func(c *Coordinator) { c.now = now } }
 func WithLeaseTTL(ttl time.Duration) Option {
@@ -47,6 +60,7 @@ func WithSnapshotHashes(resolve func(context.Context, string) ([]string, error))
 }
 
 type Coordinator struct {
+	cas         contracts.BlobStore
 	store       contracts.Store
 	push        Push
 	now         func() time.Time
@@ -68,11 +82,15 @@ func New(store contracts.Store, push Push, opts ...Option) *Coordinator {
 }
 
 func (c *Coordinator) send(s protocol.WarmSession, kind string, d *protocol.SessionDiff) error {
+	return c.sendMessage(s, protocol.WorkerServerMsg{Type: kind, Diff: d})
+}
+
+func (c *Coordinator) sendMessage(s protocol.WarmSession, msg protocol.WorkerServerMsg) error {
 	if c.push == nil {
 		return protocol.ErrNotFound
 	}
-	msg := protocol.WorkerServerMsg{Type: kind, Session: &s, Diff: d, Timestamp: c.now()}
-	if kind == "cancel_task" {
+	msg.Session, msg.Timestamp = &s, c.now()
+	if msg.Type == "cancel_task" {
 		// Live cancellation uses the session ID in the existing cancel_task
 		// envelope. Session.Epoch and LatestRev identify the obsolete render.
 		msg.CancelTaskID = s.SessionID
@@ -115,7 +133,14 @@ func (c *Coordinator) CreateSession(ctx context.Context, r protocol.CreateSessio
 		r.ResolutionX < 0 || r.ResolutionY < 0 || r.ResolutionX > math.MaxUint16 || r.ResolutionY > math.MaxUint16 {
 		return protocol.WarmSession{}, protocol.ErrInvalidRequest
 	}
-	hashes, err := pins(r.ManifestHash, r.CASHashes)
+	var manifest *protocol.Manifest
+	var hashes []string
+	var err error
+	if c.cas != nil {
+		manifest, hashes, err = cas.ResolveManifest(ctx, c.cas, r.ManifestHash, nil)
+	} else {
+		hashes, err = pins(r.ManifestHash, r.CASHashes)
+	}
 	if err != nil {
 		return protocol.WarmSession{}, err
 	}
@@ -136,25 +161,34 @@ func (c *Coordinator) CreateSession(ctx context.Context, r protocol.CreateSessio
 	admission.Rank(workers, r.Engine)
 	now := c.now()
 	job := protocol.Job{Engine: r.Engine, BlenderVersion: r.BlenderVersion}
-	worker := ""
+	// Try the preferred worker first, preserving rank among the others.
+	if i := slices.IndexFunc(workers, func(w protocol.WorkerRecord) bool { return w.WorkerID == r.PreferredWorker }); i > 0 {
+		preferred := workers[i]
+		copy(workers[1:i+1], workers[:i])
+		workers[0] = preferred
+	}
+	s := protocol.WarmSession{
+		SessionID: rand.Text(), Name: r.Name, ManifestHash: r.ManifestHash,
+		State: protocol.SessionProvisioning, BlenderVersion: r.BlenderVersion, Engine: r.Engine, Epoch: 1,
+		LeaseExpiresAt: now.Add(c.ttl), CreatedBy: actor, CreatedAt: now, UpdatedAt: now,
+	}
 	for _, w := range workers {
 		if busy[w.WorkerID] || w.ActiveTasks != 0 || w.ActiveSessionID != "" || !admission.Eligible(w, job, protocol.TaskRenderFrame, now) {
 			continue
 		}
-		if worker == "" || w.WorkerID == r.PreferredWorker {
-			worker = w.WorkerID
+		s.AssignedWorkerID = w.WorkerID
+		err = c.store.CreateSessionWithPins(ctx, s, hashes)
+		if errors.Is(err, protocol.ErrConflict) {
+			s.AssignedWorkerID = ""
+			continue
 		}
+		if err != nil {
+			return protocol.WarmSession{}, err
+		}
+		break
 	}
-	if worker == "" {
+	if s.AssignedWorkerID == "" {
 		return protocol.WarmSession{}, fmt.Errorf("%w: no idle compatible live worker", protocol.ErrConflict)
-	}
-	s := protocol.WarmSession{
-		SessionID: rand.Text(), Name: r.Name, ManifestHash: r.ManifestHash, AssignedWorkerID: worker,
-		State: protocol.SessionProvisioning, BlenderVersion: r.BlenderVersion, Engine: r.Engine, Epoch: 1,
-		LeaseExpiresAt: now.Add(c.ttl), CreatedBy: actor, CreatedAt: now, UpdatedAt: now,
-	}
-	if err = c.store.CreateSessionWithPins(ctx, s, hashes); err != nil {
-		return protocol.WarmSession{}, err
 	}
 	var settings *protocol.SessionDiff
 	if r.ResolutionX > 0 || r.ResolutionY > 0 {
@@ -166,7 +200,11 @@ func (c *Coordinator) CreateSession(ctx context.Context, r protocol.CreateSessio
 			settings.ResolutionY = &r.ResolutionY
 		}
 	}
-	if err = c.send(s, "start_session", settings); err != nil {
+	// The frozen envelope carries startup settings in Job.Spec. Keep Diff
+	// populated for clients that already consume the initial HOT settings.
+	job.ManifestHash = r.ManifestHash
+	job.Spec = protocol.JobSpec{Manifest: manifest, CASHashes: hashes, ResolutionX: r.ResolutionX, ResolutionY: r.ResolutionY}
+	if err = c.sendMessage(s, protocol.WorkerServerMsg{Type: "start_session", Job: &job, Diff: settings}); err != nil {
 		closed := protocol.SessionClosed
 		cleanup := context.WithoutCancel(ctx)
 		return protocol.WarmSession{}, errors.Join(err, c.store.UpdateSessionState(cleanup, s.SessionID, protocol.SessionPatch{State: &closed}),

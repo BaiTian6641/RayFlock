@@ -46,11 +46,11 @@ func (s *SQLiteStore) RecordBlob(ctx context.Context, b protocol.BlobMeta) error
 			INSERT INTO cas_blobs (`+blobColumns+`)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(sha256) DO UPDATE SET
-				last_accessed_at = CASE
-					WHEN excluded.last_accessed_at > cas_blobs.last_accessed_at
-					THEN excluded.last_accessed_at
-					ELSE cas_blobs.last_accessed_at
-				END`,
+				size_bytes = excluded.size_bytes,
+				compressed_size_bytes = excluded.compressed_size_bytes,
+				codec = excluded.codec,
+				media_type = excluded.media_type,
+				last_accessed_at = MAX(cas_blobs.last_accessed_at, excluded.last_accessed_at)`,
 			b.SHA256, b.SizeBytes, b.CompressedSizeBytes, string(b.Codec), b.MediaType,
 			b.RefPinCount, toUnixNano(b.CreatedAt), toUnixNano(b.LastAccessedAt),
 		)
@@ -240,9 +240,12 @@ func (s *SQLiteStore) ReleasePins(ctx context.Context, ownerType, ownerID string
 func (s *SQLiteStore) SelectEvictableBlobs(ctx context.Context, graceCutoff time.Time, limit int) ([]protocol.BlobMeta, error) {
 	query := `
 		SELECT ` + blobColumns + `
-		FROM cas_blobs
-		WHERE ref_pin_count = 0 AND last_accessed_at <= ?
-		ORDER BY last_accessed_at ASC, sha256 ASC`
+		FROM cas_blobs b
+		WHERE b.ref_pin_count = 0 AND b.last_accessed_at <= ?
+		  AND NOT EXISTS (SELECT 1 FROM cas_pins p WHERE p.sha256 = b.sha256)
+		  AND NOT EXISTS (SELECT 1 FROM sample_contributions sc WHERE sc.exr_blob_sha256 = b.sha256)
+		  AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.blob_sha256 = b.sha256)
+		ORDER BY b.last_accessed_at ASC, b.sha256 ASC`
 	args := []any{toUnixNano(graceCutoff)}
 	if limit > 0 {
 		query += ` LIMIT ?`
@@ -328,7 +331,8 @@ func (s *SQLiteStore) UpsertChunkedUpload(ctx context.Context, u protocol.Chunke
 				total_chunks = excluded.total_chunks,
 				received_chunks_json = excluded.received_chunks_json,
 				codec = excluded.codec,
-				expires_at = excluded.expires_at`,
+				expires_at = excluded.expires_at,
+				created_at = excluded.created_at`,
 			u.UploadID, u.TargetSHA256, u.TotalSize, u.ChunkSize, u.TotalChunks,
 			chunksJSON, string(u.Codec), toUnixNano(u.ExpiresAt), toUnixNano(u.CreatedAt),
 		)
@@ -359,6 +363,25 @@ func (s *SQLiteStore) GetChunkedUpload(ctx context.Context, uploadID string) (pr
 		return protocol.ChunkedUpload{}, fmt.Errorf("unmarshal received_chunks: %w", err)
 	}
 	return u, nil
+}
+
+// ExpiredUploadIDs also finds abandoned rows whose staging directory
+// disappeared. The CAS rechecks expiry under its upload lock before removal.
+func (s *SQLiteStore) ExpiredUploadIDs(ctx context.Context, now time.Time) ([]string, error) {
+	rows, err := s.readDB.QueryContext(ctx, "SELECT upload_id FROM cas_uploads WHERE expires_at <= ?", toUnixNano(now))
+	if err != nil {
+		return nil, mapSQLiteErr(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 func (s *SQLiteStore) DeleteChunkedUpload(ctx context.Context, uploadID string) error {

@@ -48,6 +48,26 @@ func (s *SQLiteStore) CreateSessionWithPins(ctx context.Context, sess protocol.W
 	}
 
 	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		// Closed epoch snapshots are pin owners only. They must never
+		// overwrite the active live reservation during resync.
+		if sess.State != protocol.SessionClosed && sess.State != protocol.SessionExpired {
+			res, err := conn.ExecContext(ctx, `
+				UPDATE workers SET active_session_id = ?, updated_at = ?
+				WHERE worker_id = ? AND status = 'ready' AND active_tasks = 0
+				  AND (active_session_id IS NULL OR active_session_id = '')`,
+				sess.SessionID, toUnixNano(now), sess.AssignedWorkerID)
+			if err != nil {
+				return mapSQLiteErr(err)
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n != 1 {
+				return protocol.ErrConflict
+			}
+		}
+
 		_, err := conn.ExecContext(ctx, `
 			INSERT INTO warm_sessions (`+sessionColumns+`)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -64,14 +84,6 @@ func (s *SQLiteStore) CreateSessionWithPins(ctx context.Context, sess protocol.W
 			return err
 		}
 
-		if _, err := conn.ExecContext(ctx, `
-			UPDATE workers
-			SET active_session_id = ?, updated_at = ?
-			WHERE worker_id = ?`,
-			sess.SessionID, toUnixNano(now), sess.AssignedWorkerID,
-		); err != nil {
-			return mapSQLiteErr(err)
-		}
 		return nil
 	})
 }
@@ -493,16 +505,16 @@ func (s *SQLiteStore) ListAuditEvents(ctx context.Context, entityType, entityID 
 
 func scanSession(sc rowScanner) (protocol.WarmSession, error) {
 	var (
-		sess          protocol.WarmSession
-		stateStr      string
-		engineStr     string
-		epoch         int64
-		latestRev     int64
-		appliedRev    int64
-		completedRev  int64
-		leaseExpNano  int64
-		createdNano   int64
-		updatedNano   int64
+		sess         protocol.WarmSession
+		stateStr     string
+		engineStr    string
+		epoch        int64
+		latestRev    int64
+		appliedRev   int64
+		completedRev int64
+		leaseExpNano int64
+		createdNano  int64
+		updatedNano  int64
 	)
 	err := sc.Scan(
 		&sess.SessionID, &sess.Name, &sess.ManifestHash, &sess.AssignedWorkerID, &stateStr,

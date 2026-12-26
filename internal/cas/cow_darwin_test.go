@@ -55,9 +55,9 @@ func TestDarwinAPFSClonefileCoW(t *testing.T) {
 
 	srcCache := store.cachePath(vdbSHA)
 	cowDst := filepath.Join(sandboxDir, "cow_probe.vdb")
-	method, err := cloneOrLinkFile(srcCache, cowDst)
+	method, err := cloneOrCopyFile(srcCache, cowDst)
 	if err != nil {
-		t.Fatalf("cloneOrLinkFile: %v", err)
+		t.Fatalf("cloneOrCopyFile: %v", err)
 	}
 	if method != CopyMethodClonefile {
 		t.Fatalf("expected CopyMethodClonefile on macOS APFS, got %q", method)

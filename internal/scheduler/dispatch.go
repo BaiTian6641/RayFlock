@@ -13,11 +13,16 @@ import (
 	"github.com/BaiTian6641/RayFlock/internal/scheduler/admission"
 )
 
-func root(t protocol.Task) string {
-	if t.HedgeOfTaskID != "" {
-		return t.HedgeOfTaskID
-	}
-	return t.TaskID
+// Match the Store's logical completion key even for sibling tasks
+// recovered without a hedge_of_task_id link.
+type logicalUnit struct {
+	job                 string
+	kind                protocol.TaskKind
+	frame, start, count int
+}
+
+func unit(t protocol.Task) logicalUnit {
+	return logicalUnit{t.JobID, t.Kind, t.FrameNum, t.SampleStart, t.SampleCount}
 }
 
 type jobView struct {
@@ -25,7 +30,7 @@ type jobView struct {
 	tasks    []protocol.Task
 	slices   []protocol.SampleContribution
 	reported *protocol.SampleContribution
-	won      map[string]bool
+	won      map[logicalUnit]bool
 	scouting bool
 }
 
@@ -33,7 +38,7 @@ type jobView struct {
 // physical completion. Re-running this after a Manager restart is safe.
 func (s *Scheduler) reconcile(ctx context.Context, v *jobView, finalID string, ready bool) error {
 	j := &v.job
-	v.won = map[string]bool{}
+	v.won = map[logicalUnit]bool{}
 	frames := map[int]bool{}
 	state := j.State
 	peak := j.ScoutPeakVRAMMB
@@ -48,7 +53,7 @@ func (s *Scheduler) reconcile(ctx context.Context, v *jobView, finalID string, r
 		if t.State != protocol.TaskCompleted {
 			continue
 		}
-		v.won[root(t)] = true
+		v.won[unit(t)] = true
 		switch t.Kind {
 		case protocol.TaskScoutFrame:
 			peak = max(peak, t.PeakVRAMMB)
@@ -59,7 +64,7 @@ func (s *Scheduler) reconcile(ctx context.Context, v *jobView, finalID string, r
 		}
 	}
 	for _, t := range v.tasks {
-		if t.State == protocol.TaskFailed && !v.won[root(t)] {
+		if t.State == protocol.TaskFailed && !v.won[unit(t)] {
 			failed = true
 		}
 	}
@@ -118,6 +123,10 @@ func (s *Scheduler) reconcile(ctx context.Context, v *jobView, finalID string, r
 		pct = 99 * float64(samples) / float64(max(1, j.TotalSamples))
 	}
 	patch := protocol.JobStatePatch{CompletedFrames: &completed, CompletedSamples: &samples, ProgressPct: &pct, ScoutPeakVRAMMB: &peak}
+	if peak > j.MinVRAMMB {
+		patch.MinVRAMMB = &peak
+		j.MinVRAMMB = peak
+	}
 	if state == protocol.JobCompleted && finalID == "" && j.FinalArtifactID == "" && j.Mode != protocol.JobModeAnimationPool {
 		var err error
 		finalID, err = s.recoverFinal(ctx, v)
@@ -129,7 +138,7 @@ func (s *Scheduler) reconcile(ctx context.Context, v *jobView, finalID string, r
 		patch.FinalArtifactID = &finalID
 	}
 	if j.State != state || j.CompletedFrames != completed || j.CompletedSamples != samples ||
-		j.ProgressPct != pct || j.ScoutPeakVRAMMB != peak || patch.FinalArtifactID != nil {
+		j.ProgressPct != pct || j.ScoutPeakVRAMMB != peak || patch.MinVRAMMB != nil || patch.FinalArtifactID != nil {
 		if err := s.store.UpdateJobState(ctx, j.JobID, state, patch); err != nil {
 			return err
 		}
@@ -143,7 +152,7 @@ func (s *Scheduler) reconcile(ctx context.Context, v *jobView, finalID string, r
 }
 
 func (v *jobView) allowed(t protocol.Task) bool {
-	if v.won[root(t)] {
+	if v.won[unit(t)] {
 		return false
 	}
 	switch v.job.State {

@@ -4,7 +4,7 @@
 
 package cas
 
-// cloneOrLinkFile uses hardlink with copy fallback on platforms without CoW clone syscalls.
-func cloneOrLinkFile(src, dst string) (CopyMethod, error) {
-	return hardlinkOrCopy(src, dst)
+// cloneOrCopyFile uses an independent copy on platforms without CoW clone syscalls.
+func cloneOrCopyFile(src, dst string) (CopyMethod, error) {
+	return copyFileAtomic(src, dst)
 }

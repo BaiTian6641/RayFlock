@@ -8,6 +8,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/BaiTian6641/RayFlock/internal/cas"
 	"github.com/BaiTian6641/RayFlock/internal/protocol"
 )
 
@@ -114,15 +115,20 @@ func (c *Coordinator) ResyncSnapshot(ctx context.Context, id, hash string, epoch
 	if !protocol.IsValidSHA256Hex(hash) {
 		return protocol.ErrInvalidRequest
 	}
-	var assets []string
+	var hashes []string
 	var err error
-	if c.resolve != nil {
-		assets, err = c.resolve(ctx, hash)
-		if err != nil {
-			return err
+	if c.cas != nil {
+		_, hashes, err = cas.ResolveManifest(ctx, c.cas, hash, nil)
+	} else {
+		var assets []string
+		if c.resolve != nil {
+			assets, err = c.resolve(ctx, hash)
+			if err != nil {
+				return err
+			}
 		}
+		hashes, err = pins(hash, assets)
 	}
-	hashes, err := pins(hash, assets)
 	if err != nil {
 		return err
 	}
@@ -221,7 +227,7 @@ func (c *Coordinator) HandleWorkerEvent(ctx context.Context, worker string, ev p
 		return err
 	}
 	c.hub.notify(ev, false)
-	if ev.Type == "resync_done" && (s.Epoch > 2 || (s.Epoch == 2 && c.resolve != nil)) {
+	if ev.Type == "resync_done" && (s.Epoch > 2 || (s.Epoch == 2 && (c.resolve != nil || c.cas != nil))) {
 		return c.store.ReleasePins(ctx, "session", owner(s.SessionID, s.Epoch-1))
 	}
 	return nil

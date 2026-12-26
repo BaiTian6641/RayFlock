@@ -15,7 +15,6 @@ type CopyMethod string
 const (
 	CopyMethodClonefile CopyMethod = "clonefile"
 	CopyMethodFICLONE   CopyMethod = "ficlone"
-	CopyMethodHardlink  CopyMethod = "hardlink"
 	CopyMethodCopy      CopyMethod = "copy"
 )
 
@@ -26,60 +25,42 @@ var copyBufPool = sync.Pool{
 	},
 }
 
-func hardlinkOrCopy(src, dst string) (CopyMethod, error) {
-	if err := os.Link(src, dst); err == nil {
-		return CopyMethodHardlink, nil
+func copyFileAtomic(src, dst string) (CopyMethod, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return "", fmt.Errorf("open source %s: %w", src, err)
 	}
-	if err := copyFile(src, dst); err != nil {
+	defer func() { _ = in.Close() }()
+	err = writeFileAtomic(dst, func(w io.Writer) error {
+		bp := copyBufPool.Get().(*[]byte)
+		defer copyBufPool.Put(bp)
+		_, err := io.CopyBuffer(w, in, *bp)
+		return err
+	})
+	if err != nil {
 		return "", err
 	}
 	return CopyMethodCopy, nil
 }
 
-func copyFile(src, dst string) error {
-	in, err := os.Open(src)
+// Publish only after the copy and any content verification have succeeded.
+func writeFileAtomic(dst string, write func(io.Writer) error) error {
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".rf-copy-*")
 	if err != nil {
-		return fmt.Errorf("open source %s: %w", src, err)
+		return err
 	}
-	defer func() { _ = in.Close() }()
-
-	dstDir := filepath.Dir(dst)
-	tmp, err := os.CreateTemp(dstDir, ".rf-copy-*")
-	if err != nil {
-		return fmt.Errorf("create copy temp in %s: %w", dstDir, err)
-	}
-	tmpPath := tmp.Name()
-	keep := false
-	defer func() {
-		if tmp != nil {
-			_ = tmp.Close()
-		}
-		if !keep {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	bp := copyBufPool.Get().(*[]byte)
-	_, copyErr := io.CopyBuffer(tmp, in, *bp)
-	copyBufPool.Put(bp)
-	if copyErr != nil {
-		return fmt.Errorf("copy %s -> %s: %w", src, dst, copyErr)
+	path := tmp.Name()
+	defer func() { _ = os.Remove(path) }()
+	if err := write(tmp); err != nil {
+		_ = tmp.Close()
+		return err
 	}
 	if err := tmp.Chmod(0o644); err != nil {
-		return fmt.Errorf("chmod copy temp: %w", err)
+		_ = tmp.Close()
+		return err
 	}
 	if err := tmp.Close(); err != nil {
-		tmp = nil
-		return fmt.Errorf("close copy temp: %w", err)
+		return err
 	}
-	tmp = nil
-
-	if err := os.Rename(tmpPath, dst); err != nil {
-		_ = os.Remove(dst)
-		if retryErr := os.Rename(tmpPath, dst); retryErr != nil {
-			return fmt.Errorf("install copied file %s: %w", dst, retryErr)
-		}
-	}
-	keep = true
-	return nil
+	return os.Rename(path, dst)
 }
