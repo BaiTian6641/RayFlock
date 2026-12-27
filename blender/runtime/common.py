@@ -94,9 +94,12 @@ def load_scene(spec):
     compat.version_family()
     if spec.get("blend_path"):
         path = os.path.abspath(spec["blend_path"])
-        use_scripts = bool(spec.get("allow_autoexec", False))
-        if "FINISHED" not in bpy.ops.wm.open_mainfile(filepath=path, load_ui=False, use_scripts=use_scripts):
-            raise RuntimeError(f"could not open {path}")
+        loaded = bpy.data.filepath
+        already_open = bool(loaded) and os.path.exists(loaded) and os.path.exists(path) and os.path.samefile(loaded, path)
+        if not already_open:
+            use_scripts = bool(spec.get("allow_autoexec", False))
+            if "FINISHED" not in bpy.ops.wm.open_mainfile(filepath=path, load_ui=False, use_scripts=use_scripts):
+                raise RuntimeError(f"could not open {path}")
     scene = bpy.data.scenes[spec["scene_name"]] if spec.get("scene_name") else bpy.context.scene
     if scene != bpy.context.scene:
         bpy.context.window.scene = scene

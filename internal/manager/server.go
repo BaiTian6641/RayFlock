@@ -70,6 +70,10 @@ type sessionExpirer interface {
 	ExpireStaleSessions(ctx context.Context) ([]protocol.WarmSession, error)
 }
 
+type orphanSessionCleaner interface {
+	ExpireAllActiveSessions(ctx context.Context, now time.Time) ([]protocol.WarmSession, error)
+}
+
 type workerPusher interface {
 	PushWorker(id string, msg protocol.WorkerServerMsg) error
 }
@@ -616,6 +620,15 @@ func (s *Server) serveLocked(ctx context.Context, rawLn net.Listener) {
 	s.boundAddr = boundAddr
 	s.httpSrv = httpSrv
 	s.runCancel = runCancel
+
+	// Clean up orphaned warm_sessions left over from a prior Manager process.
+	if cleaner, ok := s.store.(orphanSessionCleaner); ok {
+		if expired, err := cleaner.ExpireAllActiveSessions(runCtx, s.now()); err != nil {
+			s.logger.Warn("startup orphan session cleanup failed", "error", err)
+		} else if len(expired) > 0 {
+			s.logger.Info("expired orphaned warm sessions on startup", "count", len(expired))
+		}
+	}
 
 	// Optional mDNS service announcement.
 	if s.cfg.EnableMDNS && s.advertiser != nil {

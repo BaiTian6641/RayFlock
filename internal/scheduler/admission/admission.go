@@ -114,7 +114,7 @@ func Eligible(w protocol.WorkerRecord, j protocol.Job, kind protocol.TaskKind, n
 		}) {
 			continue
 		}
-		if kind == protocol.TaskRenderSampleRange && !rt.SupportsSampleSubset {
+		if kind == protocol.TaskRenderSampleRange && (!rt.SupportsSampleSubset || !rt.HasOpenImageIO) {
 			continue
 		}
 		if kind == protocol.TaskFinalizeMerge && (!rt.HasOpenImageIO ||

@@ -35,7 +35,7 @@ func TestIPCTilePolling(t *testing.T) {
 			t.Error(err)
 			return
 		}
-		defer conn.CloseNow()
+		defer func() { _ = conn.CloseNow() }()
 		connected <- conn
 		for {
 			if _, _, err := conn.Read(r.Context()); err != nil {
@@ -49,7 +49,7 @@ func TestIPCTilePolling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	ipc := s.buildMux()
 	start := httptest.NewRecorder()
 	ipc.ServeHTTP(start, httptest.NewRequest("POST", "/ipc/v1/sessions/start", bytes.NewBufferString(`{"tiled":true,"tile_cols":2,"tile_rows":1,"overscan_px":16}`)))

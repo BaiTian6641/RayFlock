@@ -48,7 +48,7 @@ func (l *pipeListener) dial(ctx context.Context, _, _ string) (net.Conn, error) 
 	case <-l.done:
 	case <-ctx.Done():
 	}
-	client.Close()
-	server.Close()
+	_ = client.Close()
+	_ = server.Close()
 	return nil, net.ErrClosed
 }

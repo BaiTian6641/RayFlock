@@ -87,6 +87,9 @@ func TestTaskSpecificCapabilities(t *testing.T) {
 	}
 	rt := &w.BlenderRuntimes[0]
 	rt.SupportsSampleSubset = true
+	if Eligible(w, j, p.TaskRenderSampleRange, now) {
+		t.Fatal("sample range requires OpenImageIO")
+	}
 	rt.HasOpenImageIO = true
 	if !Eligible(w, j, p.TaskRenderSampleRange, now) || !Eligible(w, j, p.TaskFinalizeMerge, now) {
 		t.Fatal("capable worker excluded")

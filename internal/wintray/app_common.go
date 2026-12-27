@@ -139,12 +139,32 @@ func QueryManagerHealth(ctx context.Context, certPath string) HealthSummary {
 	}
 }
 
+// ReadTrayToken reads the per-user 0600 loopback tray API token from dataDir.
+func ReadTrayToken(dataDir string) string {
+	raw, err := os.ReadFile(filepath.Join(dataDir, "tray.token"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+// TrayDashboardURL builds the loopback Worker Tray Control UI URL with token when present.
+func TrayDashboardURL(dataDir string) string {
+	if tok := ReadTrayToken(dataDir); tok != "" {
+		return "http://127.0.0.1:8445/?token=" + tok
+	}
+	return "http://127.0.0.1:8445"
+}
+
 // QueryWorkerTrayState fetches local Worker Tray state on 127.0.0.1:8445.
-func QueryWorkerTrayState(ctx context.Context) WorkerStateSummary {
+func QueryWorkerTrayState(ctx context.Context, token ...string) WorkerStateSummary {
 	hc := &http.Client{Timeout: 2 * time.Second}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:8445/tray/api/state", nil)
 	if err != nil {
 		return WorkerStateSummary{}
+	}
+	if len(token) > 0 && strings.TrimSpace(token[0]) != "" {
+		req.Header.Set("X-RayFlock-Tray-Token", strings.TrimSpace(token[0]))
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
@@ -171,13 +191,16 @@ func QueryWorkerTrayState(ctx context.Context) WorkerStateSummary {
 }
 
 // SetWorkerTrayMode posts a policy mode update to the local Worker Tray server.
-func SetWorkerTrayMode(ctx context.Context, mode string) error {
+func SetWorkerTrayMode(ctx context.Context, mode string, token ...string) error {
 	body, _ := json.Marshal(map[string]string{"mode": mode})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:8445/tray/api/policy", bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if len(token) > 0 && strings.TrimSpace(token[0]) != "" {
+		req.Header.Set("X-RayFlock-Tray-Token", strings.TrimSpace(token[0]))
+	}
 	hc := &http.Client{Timeout: 3 * time.Second}
 	resp, err := hc.Do(req)
 	if err != nil {

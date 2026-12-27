@@ -127,6 +127,32 @@ fi
 
 mkdir -p "${LAUNCH_AGENTS_DIR}" "${DATA_DIR}" "${LOG_DIR}"
 
+POLICY_FILE="${DATA_DIR}/tray_policy.json"
+if [[ ! -f "${POLICY_FILE}" && -n "${VRAM_RESERVE_MB}" ]]; then
+  INIT_MODE="active"
+  [[ "${IDLE_ONLY}" -eq 1 ]] && INIT_MODE="idle_only"
+  python3 - "${POLICY_FILE}" "${INIT_MODE}" "${VRAM_RESERVE_MB}" <<'PY'
+import json, os, sys
+path, mode, vram = sys.argv[1], sys.argv[2], int(sys.argv[3])
+days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+pol = {
+    "schema_version": 1,
+    "mode": mode,
+    "idle_threshold_sec": 120,
+    "schedule_grid": {d: [True] * 48 for d in days},
+    "gpu_enabled": {},
+    "vram_reserved_user_mb": vram,
+    "cpu_thread_limit": 0,
+    "pause_on_battery": True,
+    "thermal_limit_c": 88.0,
+    "allow_autoexec": False,
+}
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(pol, f, indent=2)
+PY
+fi
+
 SCRIPTS_DIR="$(cd "${SCRIPTS_DIR}" && pwd)"
 if [[ ! -f "${SCRIPTS_DIR}/runtime/probe_node.py" ]]; then
   echo "Missing Blender runtime. Pass --blender-scripts-dir." >&2

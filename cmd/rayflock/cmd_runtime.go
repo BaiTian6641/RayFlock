@@ -203,14 +203,20 @@ func newUpCmd() *cobra.Command {
 						}
 
 						if !noTray && trayListen != "" {
-							ts, terr := tray.NewTrayServer(ctrl, tray.TrayServerConfig{ListenAddr: trayListen})
-							if terr != nil {
+							trayTokPath := filepath.Join(dataDir, "tray.token")
+							if policyFile != "" {
+								trayTokPath = filepath.Join(filepath.Dir(policyFile), "tray.token")
+							}
+							trayTok, tokErr := tray.EnsureToken(trayTokPath)
+							if tokErr != nil {
+								_, _ = fmt.Fprintf(errOut, "[up] tray token init error: %v\n", tokErr)
+							} else if ts, terr := tray.NewTrayServer(ctrl, tray.TrayServerConfig{ListenAddr: trayListen, APIToken: trayTok}); terr != nil {
 								_, _ = fmt.Fprintf(errOut, "[up] tray server init error: %v\n", terr)
 							} else if trayURL, serr := ts.Start(subCtx); serr != nil {
 								_, _ = fmt.Fprintf(errOut, "[up] tray server start error: %v\n", serr)
 							} else {
 								traySrv = ts
-								_, _ = fmt.Fprintf(out, "  Worker Tray UI:  %s\n", trayURL)
+								_, _ = fmt.Fprintf(out, "  Worker Tray UI:  %s (token: %s)\n", trayURL, trayTokPath)
 							}
 						}
 
@@ -435,7 +441,12 @@ func newWorkerCmd() *cobra.Command {
 
 			var traySrv *tray.TrayServer
 			if trayListen != "" {
-				traySrv, err = tray.NewTrayServer(ctrl, tray.TrayServerConfig{ListenAddr: trayListen})
+				trayTokPath := filepath.Join(filepath.Dir(policyFile), "tray.token")
+				trayTok, err := tray.EnsureToken(trayTokPath)
+				if err != nil {
+					return err
+				}
+				traySrv, err = tray.NewTrayServer(ctrl, tray.TrayServerConfig{ListenAddr: trayListen, APIToken: trayTok})
 				if err != nil {
 					return err
 				}
@@ -444,7 +455,7 @@ func newWorkerCmd() *cobra.Command {
 					return err
 				}
 				defer func() { _ = traySrv.Close() }()
-				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Worker Tray Control UI: %s\n", trayURL)
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Worker Tray Control UI: %s (token: %s)\n", trayURL, trayTokPath)
 			}
 
 			execImpl, err := buildWorkerExecutor(workerID, blenderBin, scriptsDir, cacheDir, vramReserveMB, mockMode, mockProfile)
@@ -657,6 +668,12 @@ func newTrayCmd() *cobra.Command {
 				return err
 			}
 
+			if apiToken == "" {
+				apiToken, err = tray.EnsureToken(filepath.Join(filepath.Dir(policyFile), "tray.token"))
+				if err != nil {
+					return err
+				}
+			}
 			srv, err := tray.NewTrayServer(ctrl, tray.TrayServerConfig{
 				ListenAddr: listenAddr,
 				APIToken:   apiToken,

@@ -188,7 +188,7 @@ func (a *controllerApp) handleAction(act wintray.MenuAction) {
 	case wintray.ActionOpenMonitor:
 		wintray.OpenWebAppWindow("https://127.0.0.1:8443")
 	case wintray.ActionOpenTray:
-		wintray.OpenWebAppWindow("http://127.0.0.1:8445")
+		wintray.OpenWebAppWindow(wintray.TrayDashboardURL(a.dataDir))
 	case wintray.ActionCopyPIN:
 		a.mintAndCopyPIN()
 	case wintray.ActionInstallBlender:

@@ -147,7 +147,19 @@ def configure_cycles_device(scene, preferred_backend, gpu_uuids=None, cpu_thread
     for device in prefs.devices:
         info = hardware.get(device.id, {})
         ids = {device.id, info.get("uuid", device.id)}
-        device.use = device.type == backend and (gpu_uuids is None or bool(ids & requested))
+        matched = False
+        if gpu_uuids is None or bool(ids & requested):
+            matched = True
+        else:
+            dev_id_lower = device.id.lower()
+            for req in requested:
+                if req.startswith("AMD-DRM-"):
+                    slot = req[len("AMD-DRM-"):].lower()
+                    slot_base = slot.split(".")[0]
+                    if slot in dev_id_lower or (slot_base and slot_base in dev_id_lower):
+                        ids.add(req)
+                        matched = True
+        device.use = device.type == backend and matched
         if device.use:
             blocked = device_block(device, info)
             if blocked:

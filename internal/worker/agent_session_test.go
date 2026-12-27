@@ -147,8 +147,8 @@ func TestWarmTerminalFailuresAndResync(t *testing.T) {
 
 func TestSameRevisionTilesReachWarmSubprocess(t *testing.T) {
 	reader, writer := net.Pipe()
-	defer reader.Close()
-	defer writer.Close()
+	defer func() { _ = reader.Close() }()
+	defer func() { _ = writer.Close() }()
 	if err := reader.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
 		t.Fatal(err)
 	}

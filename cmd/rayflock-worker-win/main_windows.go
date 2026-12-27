@@ -54,7 +54,7 @@ func main() {
 		app.handleAction,
 		func() {
 			if app.isEnrolled() {
-				wintray.OpenWebAppWindow("http://127.0.0.1:8445")
+				wintray.OpenWebAppWindow(wintray.TrayDashboardURL(app.dataDir))
 			} else {
 				app.openPairingWizard()
 			}
@@ -125,6 +125,17 @@ func (a *workerApp) handlePairSubmit(_ context.Context, req wintray.PairRequest)
 	}
 	a.stopChild()
 	a.startChild()
+	a.mu.Lock()
+	stopPair := a.stopPair
+	a.pairURL = ""
+	a.stopPair = nil
+	a.mu.Unlock()
+	if stopPair != nil {
+		go func() {
+			time.Sleep(500 * time.Millisecond)
+			stopPair()
+		}()
+	}
 	a.tray.ShowNotification("RayFlock Worker Paired", "Connected to "+req.ManagerURL)
 	return nil
 }
@@ -186,7 +197,7 @@ func (a *workerApp) pollLoop() {
 			a.tray.SetTooltip("RayFlock Worker (Not Paired)")
 			continue
 		}
-		st := wintray.QueryWorkerTrayState(context.Background())
+		st := wintray.QueryWorkerTrayState(context.Background(), wintray.ReadTrayToken(a.dataDir))
 		a.mu.Lock()
 		a.state = st
 		a.mu.Unlock()
@@ -233,17 +244,17 @@ func (a *workerApp) handleAction(act wintray.MenuAction) {
 	ctx := context.Background()
 	switch act {
 	case wintray.ActionOpenTray:
-		wintray.OpenWebAppWindow("http://127.0.0.1:8445")
+		wintray.OpenWebAppWindow(wintray.TrayDashboardURL(a.dataDir))
 	case wintray.ActionOpenPair:
 		a.openPairingWizard()
 	case wintray.ActionModeActive:
-		_ = wintray.SetWorkerTrayMode(ctx, "active")
+		_ = wintray.SetWorkerTrayMode(ctx, "active", wintray.ReadTrayToken(a.dataDir))
 	case wintray.ActionModeIdleOnly:
-		_ = wintray.SetWorkerTrayMode(ctx, "idle_only")
+		_ = wintray.SetWorkerTrayMode(ctx, "idle_only", wintray.ReadTrayToken(a.dataDir))
 	case wintray.ActionModeDrain:
-		_ = wintray.SetWorkerTrayMode(ctx, "drain")
+		_ = wintray.SetWorkerTrayMode(ctx, "drain", wintray.ReadTrayToken(a.dataDir))
 	case wintray.ActionModePause:
-		_ = wintray.SetWorkerTrayMode(ctx, "paused")
+		_ = wintray.SetWorkerTrayMode(ctx, "paused", wintray.ReadTrayToken(a.dataDir))
 	case wintray.ActionInstallBlender:
 		a.installBlenderExtension()
 	case wintray.ActionToggleAutoStart:

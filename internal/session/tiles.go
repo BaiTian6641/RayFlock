@@ -12,6 +12,10 @@ import (
 	"github.com/BaiTian6641/RayFlock/internal/protocol"
 )
 
+type sessionWorkerReleaser interface {
+	ReleaseSessionWorker(ctx context.Context, workerID, sessionID string) error
+}
+
 // The durable session owns the primary reservation. Extra leases, worker
 // readiness and the current revision's queue live under Coordinator.mu.
 type tileSession struct {
@@ -22,6 +26,7 @@ type tileSession struct {
 	retries    map[int]int
 	retryTimer *time.Timer
 	done       int
+	failed     int
 }
 
 type tileWorker struct {
@@ -113,6 +118,7 @@ func (c *Coordinator) queueTiles(t *tileSession, s protocol.WarmSession, d proto
 	t.queue = centerOut(s.TileGrid, *scene.ResolutionX, *scene.ResolutionY)
 	t.retries = make(map[int]int)
 	t.done = 0
+	t.failed = 0
 	for _, w := range t.workers {
 		w.active, w.sent, w.samplesDone = nil, false, 0
 	}
@@ -160,7 +166,7 @@ func (c *Coordinator) tileError(t *tileSession, worker string, ev protocol.Sessi
 		return nil
 	}
 	failed := *w.active
-	w.active, w.samplesDone = nil, 0
+	w.active, w.sent, w.samplesDone = nil, false, 0
 	c.hub.notify(ev, false)
 	if t.retries == nil {
 		t.retries = make(map[int]int)
@@ -170,7 +176,18 @@ func (c *Coordinator) tileError(t *tileSession, worker string, ev protocol.Sessi
 		t.queue = append([]protocol.TileRegion{failed}, t.queue...)
 		return c.dispatchTiles(t)
 	}
-	return nil
+	t.failed++
+	if t.done+t.failed >= failed.TotalTiles {
+		state := protocol.SessionWarm
+		t.session.State = state
+		_ = c.store.UpdateSessionState(context.Background(), t.session.SessionID, protocol.SessionPatch{State: &state})
+		c.hub.notify(protocol.SessionEvent{
+			Type: "state_changed", SessionID: t.session.SessionID, Epoch: t.session.Epoch, Rev: t.session.LatestRev,
+			State: state, WorkerID: worker, Tile: &failed, Message: "tile retries exhausted", Timestamp: c.now(),
+		}, false)
+		return nil
+	}
+	return c.dispatchTiles(t)
 }
 
 func (c *Coordinator) assignTile(t *tileSession, w *tileWorker) error {
@@ -202,26 +219,29 @@ func (c *Coordinator) handleTile(worker, id string, raw []byte) bool {
 		return false
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	t := c.tiled[id]
 	if t == nil || uint64(h.Epoch) != t.session.Epoch || h.Rev != t.session.LatestRev || !c.now().Before(t.session.LeaseExpiresAt) {
+		c.mu.Unlock()
 		return false
 	}
 	w := t.workers[worker]
 	if w == nil || w.active == nil {
+		c.mu.Unlock()
 		return false
 	}
 	region := h.Region()
 	region.OverscanPx = t.session.TileGrid.OverscanPx
 	if region != *w.active {
+		c.mu.Unlock()
 		return false
 	}
 	isFinal := (h.Flags&protocol.FrameFlagFinal) != 0 || h.SamplesTarget == 0 || h.SamplesDone >= h.SamplesTarget
 	if !isFinal && h.SamplesDone <= w.samplesDone {
+		c.mu.Unlock()
 		return false
 	}
 	buf := bytes.Clone(raw)
-	remainingFinals := region.TotalTiles - t.done
+	remainingFinals := region.TotalTiles - (t.done + t.failed)
 	c.hub.mu.Lock()
 	if st := c.hub.streams[id]; st != nil {
 		for sub := range st.subs {
@@ -243,9 +263,12 @@ func (c *Coordinator) handleTile(worker, id string, raw []byte) bool {
 
 	if !isFinal {
 		w.samplesDone = h.SamplesDone
+		epoch := t.session.Epoch
+		colorHex := w.info.ColorHex
+		c.mu.Unlock()
 		c.hub.notify(protocol.SessionEvent{
-			Type: "tile_progress", SessionID: id, Epoch: t.session.Epoch, Rev: h.Rev,
-			State: protocol.SessionRendering, WorkerID: worker, ColorHex: w.info.ColorHex,
+			Type: "tile_progress", SessionID: id, Epoch: epoch, Rev: h.Rev,
+			State: protocol.SessionRendering, WorkerID: worker, ColorHex: colorHex,
 			Tile: &region, SamplesDone: h.SamplesDone, SamplesTarget: h.SamplesTarget,
 			ElapsedMS: h.ElapsedMS, Timestamp: c.now(),
 		}, false)
@@ -255,27 +278,46 @@ func (c *Coordinator) handleTile(worker, id string, raw []byte) bool {
 	w.active = nil
 	w.samplesDone = 0
 	t.done++
+	epoch := t.session.Epoch
 	ev := protocol.SessionEvent{
-		Type: "tile_completed", SessionID: id, Epoch: t.session.Epoch, Rev: h.Rev,
+		Type: "tile_completed", SessionID: id, Epoch: epoch, Rev: h.Rev,
 		WorkerID: worker, ColorHex: w.info.ColorHex, Tile: &region,
 		SamplesDone: h.SamplesDone, SamplesTarget: h.SamplesTarget,
 		ElapsedMS: h.ElapsedMS, Timestamp: c.now(),
 	}
-	if t.done == region.TotalTiles {
-		state := protocol.SessionWarm
-		err = c.store.UpdateSessionState(context.Background(), id, protocol.SessionPatch{State: &state, AppliedRev: &h.Rev, CompletedRev: &h.Rev})
-		if err == nil {
-			t.session.State, t.session.AppliedRev, t.session.CompletedRev = state, h.Rev, h.Rev
-			ev.State = state
+	revFinished := t.done+t.failed >= region.TotalTiles
+	allSucceeded := revFinished && t.failed == 0
+	if revFinished {
+		t.session.State = protocol.SessionWarm
+		if allSucceeded {
+			t.session.AppliedRev, t.session.CompletedRev = h.Rev, h.Rev
 		}
+		ev.State = protocol.SessionWarm
 	}
-	c.hub.notify(ev, false)
-	if err == nil {
-		err = c.assignTile(t, w)
+	var dispatchErr error
+	if !revFinished {
+		c.hub.notify(ev, false)
+		dispatchErr = c.dispatchTiles(t)
 	}
-	if err != nil {
-		c.hub.notify(protocol.SessionEvent{Type: "error", SessionID: id, Epoch: t.session.Epoch, Rev: h.Rev,
-			WorkerID: worker, Message: err.Error(), Timestamp: c.now()}, false)
+	c.mu.Unlock()
+
+	// Persist terminal state outside Coordinator.mu so SQLite writes never block other sessions.
+	if revFinished {
+		state := protocol.SessionWarm
+		patch := protocol.SessionPatch{State: &state}
+		if allSucceeded {
+			rev := h.Rev
+			patch.AppliedRev, patch.CompletedRev = &rev, &rev
+		}
+		if perr := c.store.UpdateSessionState(context.Background(), id, patch); perr != nil {
+			ev.State = ""
+			dispatchErr = errors.Join(dispatchErr, perr)
+		}
+		c.hub.notify(ev, false)
+	}
+	if dispatchErr != nil {
+		c.hub.notify(protocol.SessionEvent{Type: "error", SessionID: id, Epoch: epoch, Rev: h.Rev,
+			WorkerID: worker, Message: dispatchErr.Error(), Timestamp: c.now()}, false)
 	}
 	return true
 }
@@ -287,6 +329,9 @@ func (c *Coordinator) detachWorker(t *tileSession, id string) error {
 	delete(t.workers, id)
 	c.leased.Delete(id)
 	s := &t.session
+	if rel, ok := c.store.(sessionWorkerReleaser); ok {
+		_ = rel.ReleaseSessionWorker(context.Background(), id, s.SessionID)
+	}
 	grid := *s.TileGrid
 	grid.Workers = slices.DeleteFunc(slices.Clone(grid.Workers), func(info protocol.SessionWorkerInfo) bool { return info.WorkerID == id })
 	s.TileGrid = &grid
@@ -320,7 +365,7 @@ func (c *Coordinator) tileReady(ctx context.Context, t *tileSession, worker stri
 	w.ready = true
 	ev.State, ev.Rev, ev.Workers = state, s.LatestRev, s.TileGrid.Workers
 	c.hub.notify(ev, false)
-	err := c.assignTile(t, w)
+	err := c.dispatchTiles(t)
 	if ev.Type == "resync_done" && (s.Epoch > 2 || (s.Epoch == 2 && (c.resolve != nil || c.cas != nil))) {
 		for _, other := range t.workers {
 			if !other.ready {

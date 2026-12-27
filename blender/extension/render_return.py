@@ -247,6 +247,11 @@ class RenderTracker:
                     t.get("output_blob_sha256") for t in tasks
                     if t.get("state") == "COMPLETED" and t.get("output_blob_sha256")
                 }
+                completed_primary_by_frame = {
+                    int(t.get("frame_num")): (t.get("output_blob_sha256") or "")
+                    for t in tasks
+                    if t.get("state") == "COMPLETED" and t.get("frame_num") is not None
+                }
                 for art in artifacts:
                     kind = art.get("kind") or ""
                     art_id = art.get("artifact_id") or art.get("name") or ""
@@ -255,6 +260,7 @@ class RenderTracker:
                     frame_num = art.get("frame_num")
                     if frame_num is None:
                         frame_num = self.frame_start
+                    fnum = int(frame_num)
                     if not self.is_animation:
                         if kind != "FINAL_OUTPUT":
                             continue
@@ -262,14 +268,20 @@ class RenderTracker:
                             continue
                         if not final_id and primary_shas and art.get("blob_sha256") and art.get("blob_sha256") not in primary_shas:
                             continue
-                        yield from self._download_artifact(art_id, frame_num)
+                        yield from self._download_artifact(art_id, fnum)
                     else:
+                        if self.state != "COMPLETED" and fnum not in completed_primary_by_frame:
+                            continue
                         sha = art.get("blob_sha256") or ""
-                        is_aux = bool(primary_shas and sha and sha not in primary_shas)
-                        if not is_aux and int(frame_num) in self.downloaded_frames:
+                        expected_sha = completed_primary_by_frame.get(fnum, "")
+                        if expected_sha and sha:
+                            is_aux = sha != expected_sha
+                        else:
+                            is_aux = fnum in self.downloaded_frames
+                        if not is_aux and fnum in self.downloaded_frames:
                             is_aux = True
                         yield from self._download_artifact(
-                            art_id, frame_num, aux_name=(art.get("name") or art_id) if is_aux else ""
+                            art_id, fnum, aux_name=(art.get("name") or art_id) if is_aux else ""
                         )
                     self._notify()
 

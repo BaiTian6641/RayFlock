@@ -167,6 +167,7 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
   });
   const nextSendRevRef = useRef<number>(1);
   const drawSeqRef = useRef<number>(0);
+  const tileDecodeSeqRef = useRef<Map<number, { epoch: number; rev: bigint; samplesDone: number; seq: number }>>(new Map());
   const logIdRef = useRef<number>(1);
   const loopbackTimersRef = useRef<number[]>([]);
 
@@ -203,7 +204,35 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
   const drawFrameToCanvas = useCallback(async (frame: RFVFFrame) => {
     const revEpoch = frame.epoch;
     const revNum = frame.rev;
-    const drawSeq = frame.tile ? drawSeqRef.current : ++drawSeqRef.current;
+    const drawSeq = ++drawSeqRef.current;
+    if (frame.tile) {
+      const prevTile = tileDecodeSeqRef.current.get(frame.tile.tileId);
+      if (
+        prevTile &&
+        prevTile.epoch === revEpoch &&
+        prevTile.rev === revNum &&
+        frame.samplesDone < prevTile.samplesDone
+      ) {
+        return;
+      }
+      tileDecodeSeqRef.current.set(frame.tile.tileId, {
+        epoch: revEpoch,
+        rev: revNum,
+        samplesDone: frame.samplesDone,
+        seq: drawSeq,
+      });
+    }
+    const isStaleDraw = () => {
+      const cur = monotonicRef.current;
+      if (frame.tile) {
+        if (revEpoch < cur.epoch || (revEpoch === cur.epoch && revNum < cur.rev)) {
+          return true;
+        }
+        const latest = tileDecodeSeqRef.current.get(frame.tile.tileId);
+        return !latest || latest.seq !== drawSeq;
+      }
+      return drawSeq !== drawSeqRef.current;
+    };
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -241,8 +270,7 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
       if (typeof createImageBitmap === 'function') {
         const bitmap = await createImageBitmap(blob);
         try {
-          const cur = monotonicRef.current;
-          if (frame.tile ? (revEpoch < cur.epoch || (revEpoch === cur.epoch && revNum < cur.rev)) : drawSeq !== drawSeqRef.current) {
+          if (isStaleDraw()) {
             return;
           }
           if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -265,8 +293,7 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
             img.onerror = () => reject(new Error('Image decode failed'));
             img.src = url;
           });
-          const cur = monotonicRef.current;
-          if (frame.tile ? (revEpoch < cur.epoch || (revEpoch === cur.epoch && revNum < cur.rev)) : drawSeq !== drawSeqRef.current) {
+          if (isStaleDraw()) {
             return;
           }
           const finalW = frame.tile ? targetW : (img.naturalWidth || frame.width);
@@ -327,6 +354,7 @@ export const LiveViewportView: React.FC<LiveViewportViewProps> = ({
 
       if (frame.epoch > cur.epoch || (frame.epoch === cur.epoch && frame.rev > cur.rev)) {
         drawSeqRef.current += 1;
+        tileDecodeSeqRef.current.clear();
       }
       monotonicRef.current = {
         epoch: frame.epoch,

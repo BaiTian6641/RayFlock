@@ -27,7 +27,7 @@ func TestManagerTiledSessionIPC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	blend, _ := testutil.WriteTempFile(t, t.TempDir(), "main.blend", []byte("BLENDER-v503"))
 	upload, err := c.UploadManifest(t.Context(), companion.UploadManifestRequest{MainBlendPath: "main.blend", BlenderVersion: "5.3.1",
 		Files: []companion.LocalAssetFile{{VirtualPath: "main.blend", LocalPath: blend, Category: "blend"}}})

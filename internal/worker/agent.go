@@ -1070,12 +1070,27 @@ func (a *WorkerAgent) currentCapabilities(policy OwnerPolicyConfig) protocol.Nod
 }
 
 func selectedUUIDs(caps protocol.NodeCapabilities, backend string) []string {
-	var ids []string
+	var ids, synthetic []string
+	anyDisabled := false
 	for _, g := range caps.GPUDevices {
-		// Synthetic Metal and Linux DRM identifiers are not Blender Cycles device IDs.
-		if g.Enabled && g.UUID != "" && g.UUID != "APPLE-METAL-UMA-0" && !strings.HasPrefix(g.UUID, "AMD-DRM-") && strings.EqualFold(g.Backend, backend) {
-			ids = append(ids, g.UUID)
+		if !strings.EqualFold(g.Backend, backend) {
+			continue
 		}
+		if !g.Enabled {
+			anyDisabled = true
+			continue
+		}
+		if g.UUID == "" || g.UUID == "APPLE-METAL-UMA-0" {
+			continue
+		}
+		if strings.HasPrefix(g.UUID, "AMD-DRM-") {
+			synthetic = append(synthetic, g.UUID)
+			continue
+		}
+		ids = append(ids, g.UUID)
+	}
+	if anyDisabled && len(synthetic) > 0 {
+		ids = append(ids, synthetic...)
 	}
 	return ids
 }
@@ -1357,7 +1372,7 @@ func (a *WorkerAgent) fetchBlobToFile(ctx context.Context, sha, dstPath string) 
 		reader = dec
 	}
 
-	return installVerified(ctx, reader, dstPath, sha)
+	return installVerified(ctx, reader, dstPath, sha, nil)
 }
 
 func copyVerified(ctx context.Context, src, dst, sha string) error {
@@ -1365,8 +1380,16 @@ func copyVerified(ctx context.Context, src, dst, sha string) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = in.Close() }()
-	return installVerified(ctx, in, dst, sha)
+	closed := false
+	defer func() {
+		if !closed {
+			_ = in.Close()
+		}
+	}()
+	return installVerified(ctx, in, dst, sha, func() {
+		closed = true
+		_ = in.Close()
+	})
 }
 
 type contextReader struct {
@@ -1381,7 +1404,7 @@ func (r contextReader) Read(p []byte) (int, error) {
 	return r.reader.Read(p)
 }
 
-func installVerified(ctx context.Context, reader io.Reader, dstPath, sha string) error {
+func installVerified(ctx context.Context, reader io.Reader, dstPath, sha string, beforeRename func()) error {
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
 		return err
 	}
@@ -1408,6 +1431,9 @@ func installVerified(ctx context.Context, reader io.Reader, dstPath, sha string)
 	got := hex.EncodeToString(h.Sum(nil))
 	if got != sha {
 		return fmt.Errorf("%w: expected %s got %s", protocol.ErrChecksumMismatch, sha, got)
+	}
+	if beforeRename != nil {
+		beforeRename()
 	}
 	if err := os.Rename(tmpPath, dstPath); err != nil {
 		return err
@@ -1613,7 +1639,7 @@ func copySharedMount(ctx context.Context, mounts map[string]string, hint, dst, s
 	if !info.Mode().IsRegular() {
 		return protocol.ErrInvalidPath
 	}
-	return installVerified(ctx, in, dst, sha)
+	return installVerified(ctx, in, dst, sha, nil)
 }
 
 func sanitizeFileToken(s string) string {

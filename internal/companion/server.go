@@ -704,9 +704,14 @@ func (s *CompanionServer) proxyManagerJSON(w http.ResponseWriter, ctx context.Co
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	const maxProxyResp = 16 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxProxyResp+1))
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, "MANAGER_READ_ERROR", err.Error())
+		return
+	}
+	if len(raw) > maxProxyResp {
+		writeJSONError(w, http.StatusBadGateway, "RESPONSE_TOO_LARGE", "manager response exceeds 16 MiB companion proxy limit")
 		return
 	}
 	ct := resp.Header.Get("Content-Type")

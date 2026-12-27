@@ -370,7 +370,8 @@ func TestHotMerge(t *testing.T) {
 		color := [3]float64{1, 0, 0}
 		next.Lights = []p.LightPatch{{Name: "key", Color: &color}, {Name: "fill", Energy: &energy}}
 		next.World = &p.WorldPatch{Color: &color}
-		next.Objects = []p.ObjectTransformPatch{{Name: "A", MatrixWorld: [16]float64{1}}}
+		mat := [16]float64{1}
+		next.Objects = []p.ObjectTransformPatch{{Name: "A", MatrixWorld: &mat}}
 		next.ShaderInputs = []p.ShaderInputPatch{{MaterialName: "m", NodeName: "a", InputName: "in", Value: 0.8}}
 		must(t, c.ApplyDiff(t.Context(), id, next))
 		time.Sleep(20 * time.Millisecond)
@@ -380,7 +381,7 @@ func TestHotMerge(t *testing.T) {
 		}
 		d := receive(t, ch).Diff
 		if d.Rev != 2 || d.Camera.LensMM != 2 || len(d.Lights) != 2 || *d.Lights[0].Energy != 120 || *d.Lights[0].Color != color ||
-			*d.World.Strength != 3 || *d.World.Color != color || !*d.Objects[0].HideRender || d.Objects[0].MatrixWorld[0] != 1 ||
+			*d.World.Strength != 3 || *d.World.Color != color || !*d.Objects[0].HideRender || d.Objects[0].MatrixWorld == nil || d.Objects[0].MatrixWorld[0] != 1 ||
 			len(d.ShaderInputs) != 1 || d.ShaderInputs[0].Value != 0.8 {
 			t.Fatal(d)
 		}

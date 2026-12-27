@@ -27,14 +27,14 @@ func TestHotMergeTargetsAndRevisionFence(t *testing.T) {
 	first := protocol.SessionDiff{
 		Class: protocol.DiffHot, Rev: 1, Camera: &protocol.CameraPatch{LensMM: 35, MatrixWorld: matrix},
 		Lights:       []protocol.LightPatch{{Name: "key", Energy: &energy}},
-		Objects:      []protocol.ObjectTransformPatch{{Name: "cube", MatrixWorld: matrix}},
+		Objects:      []protocol.ObjectTransformPatch{{Name: "cube", MatrixWorld: &matrix}},
 		ShaderInputs: []protocol.ShaderInputPatch{{MaterialName: "m", NodeName: "n", InputName: "x", Value: 1}},
 		World:        &protocol.WorldPatch{Strength: &strength}, Frame: &frame, ResolutionX: &width,
 	}
 	second := protocol.SessionDiff{
 		Class: protocol.DiffHot, Rev: 2,
 		Lights:       []protocol.LightPatch{{Name: "fill", Energy: &energy}, {Name: "key", Color: &color}},
-		Objects:      []protocol.ObjectTransformPatch{{Name: "cube", HideRender: &hide}, {Name: "plane", MatrixWorld: matrix}},
+		Objects:      []protocol.ObjectTransformPatch{{Name: "cube", HideRender: &hide}, {Name: "plane", MatrixWorld: &matrix}},
 		ShaderInputs: []protocol.ShaderInputPatch{{MaterialName: "m", NodeName: "n", InputName: "x", Value: 2}, {MaterialName: "m", NodeName: "n", InputName: "y", Value: 3}},
 		World:        &protocol.WorldPatch{Color: &color}, Samples: &samples, ResolutionY: &height, Denoise: &denoise,
 	}
@@ -66,7 +66,7 @@ func TestHotMergeTargetsAndRevisionFence(t *testing.T) {
 	}
 	d := b.pending[0]
 	if d.Rev != 2 || d.Camera == nil || d.Camera.MatrixWorld != matrix || len(d.Lights) != 2 || d.Lights[0].Color == nil || d.Lights[0].Energy == nil ||
-		len(d.Objects) != 2 || d.Objects[0].HideRender == nil || d.Objects[0].MatrixWorld != matrix ||
+		len(d.Objects) != 2 || d.Objects[0].HideRender == nil || d.Objects[0].MatrixWorld == nil || *d.Objects[0].MatrixWorld != matrix ||
 		len(d.ShaderInputs) != 2 || d.ShaderInputs[0].Value != 2 || d.World.Color == nil || d.World.Strength == nil ||
 		d.Frame == nil || d.ResolutionX == nil || d.ResolutionY == nil || d.Samples == nil || d.Denoise == nil || *d.Denoise {
 		t.Fatalf("merged diff lost fields: %+v", d)

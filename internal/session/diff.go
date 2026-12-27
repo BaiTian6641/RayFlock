@@ -74,7 +74,7 @@ func checkedDiff(id string, d protocol.SessionDiff) (protocol.SessionDiff, error
 		}
 	}
 	for _, o := range d.Objects {
-		if !validName(o.Name) || (o.MatrixWorld == [16]float64{} && o.HideRender == nil) {
+		if !validName(o.Name) || (o.MatrixWorld == nil && o.HideRender == nil) {
 			return d, invalid
 		}
 	}
@@ -175,9 +175,7 @@ func merge(dst *protocol.SessionDiff, src protocol.SessionDiff) {
 			dst.Objects = append(dst.Objects, o)
 			continue
 		}
-		if o.MatrixWorld != [16]float64{} {
-			dst.Objects[i].MatrixWorld = o.MatrixWorld
-		}
+		replace(&dst.Objects[i].MatrixWorld, o.MatrixWorld)
 		replace(&dst.Objects[i].HideRender, o.HideRender)
 	}
 	inputs := make(map[[3]string]int, len(dst.ShaderInputs))

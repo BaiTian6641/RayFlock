@@ -53,9 +53,7 @@ func mergeHot(dst *protocol.SessionDiff, src protocol.SessionDiff) {
 		update(&d.MatrixWorld, l.MatrixWorld)
 	})
 	mergeTargets(&dst.Objects, src.Objects, func(o protocol.ObjectTransformPatch) string { return o.Name }, func(d *protocol.ObjectTransformPatch, o protocol.ObjectTransformPatch) {
-		if o.MatrixWorld != [16]float64{} {
-			d.MatrixWorld = o.MatrixWorld
-		}
+		update(&d.MatrixWorld, o.MatrixWorld)
 		update(&d.HideRender, o.HideRender)
 	})
 	mergeTargets(&dst.ShaderInputs, src.ShaderInputs,

@@ -31,14 +31,11 @@ jobs:
           python3 -m pip install --upgrade "setuptools>=77" wheel
           python3 -m pip wheel --no-deps --no-build-isolation sdk/python -w /tmp/sdk-wheel
 
-  web-monitor:
-    name: RayFlock Monitor SPA and live Manager E2E
+  web-build:
+    name: Build & Unit-Test RayFlock Monitor SPA
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -51,14 +48,33 @@ jobs:
           npx tsc --noEmit
           npm test
           npm run build
-      - name: Test the built Monitor against the Manager and a mock worker
-        run: node --test web/e2e/monitor.e2e.mjs
       - name: Upload built web/dist artifact
         uses: actions/upload-artifact@v4
         with:
           name: web-dist
           path: web/dist
           if-no-files-found: error
+
+  web-e2e:
+    name: RayFlock Monitor Live Manager E2E
+    needs: [web-build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Download built web/dist
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+      - name: Test the built Monitor against the Manager and a mock worker
+        run: node --test web/e2e/monitor.e2e.mjs
 
   blender-integration:
     name: Blender 5.3.1 extension, live worker and golden renders
@@ -90,7 +106,7 @@ jobs:
 
   go-qa:
     name: Go Race Tests, Chaos, Fuzz, Lint & VulnCheck
-    needs: [web-monitor]
+    needs: [web-build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

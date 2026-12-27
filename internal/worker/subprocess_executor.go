@@ -649,6 +649,7 @@ func (e *SubprocessBlenderExecutor) RunFinalize(ctx context.Context, spec protoc
 			"finalizer_profile": spec.Job.FinalizerProfile,
 			"scene_name":        spec.Job.Spec.SceneName,
 			"view_layer":        spec.Job.Spec.ViewLayer,
+			"camera_name":       spec.Job.Spec.CameraName,
 			"frame_num":         spec.Task.FrameNum,
 		}
 		rb, err := json.MarshalIndent(replayPayload, "", "  ")

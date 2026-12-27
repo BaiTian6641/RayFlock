@@ -171,6 +171,21 @@ func (s *SQLiteStore) UpdateSessionState(ctx context.Context, sessionID string, 
 	})
 }
 
+// ReleaseSessionWorker clears a single worker's session reservation when it detaches
+// from a multi-worker tiled session while the primary session remains open.
+func (s *SQLiteStore) ReleaseSessionWorker(ctx context.Context, workerID, sessionID string) error {
+	nowNano := toUnixNano(s.now())
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, `
+			UPDATE workers
+			SET active_session_id = NULL, updated_at = ?
+			WHERE worker_id = ? AND active_session_id = ?`,
+			nowNano, workerID, sessionID,
+		)
+		return mapSQLiteErr(err)
+	})
+}
+
 func (s *SQLiteStore) GetSession(ctx context.Context, sessionID string) (protocol.WarmSession, error) {
 	return getSessionQuery(ctx, s.readDB, sessionID)
 }
@@ -211,6 +226,15 @@ func (s *SQLiteStore) ListActiveSessions(ctx context.Context) ([]protocol.WarmSe
 }
 
 func (s *SQLiteStore) ExpireStaleSessions(ctx context.Context, now time.Time) ([]protocol.WarmSession, error) {
+	return s.expireSessionsWhere(ctx, now, `state NOT IN ('CLOSED', 'EXPIRED') AND lease_expires_at <= ?`, true)
+}
+
+// ExpireAllActiveSessions expires any warm sessions left open from a previous Manager process.
+func (s *SQLiteStore) ExpireAllActiveSessions(ctx context.Context, now time.Time) ([]protocol.WarmSession, error) {
+	return s.expireSessionsWhere(ctx, now, `state NOT IN ('CLOSED', 'EXPIRED')`, false)
+}
+
+func (s *SQLiteStore) expireSessionsWhere(ctx context.Context, now time.Time, whereClause string, bindNow bool) ([]protocol.WarmSession, error) {
 	if now.IsZero() {
 		now = s.now()
 	}
@@ -218,13 +242,16 @@ func (s *SQLiteStore) ExpireStaleSessions(ctx context.Context, now time.Time) ([
 	var expired []protocol.WarmSession
 
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		var args []any
+		if bindNow {
+			args = append(args, nowNano)
+		}
 		rows, err := conn.QueryContext(ctx, `
 			SELECT `+sessionColumns+`
 			FROM warm_sessions
-			WHERE state NOT IN ('CLOSED', 'EXPIRED')
-			  AND lease_expires_at <= ?
+			WHERE `+whereClause+`
 			ORDER BY lease_expires_at ASC, session_id ASC`,
-			nowNano,
+			args...,
 		)
 		if err != nil {
 			return mapSQLiteErr(err)

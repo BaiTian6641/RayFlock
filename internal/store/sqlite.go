@@ -217,6 +217,19 @@ func (s *SQLiteStore) applyMigrations(ctx context.Context) error {
 			`SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'`,
 		).Scan(&tableName)
 
+		ensureGCIndexes := func() error {
+			for _, ddl := range []string{
+				`CREATE INDEX IF NOT EXISTS idx_sample_contributions_exr_sha ON sample_contributions(exr_blob_sha256)`,
+				`CREATE INDEX IF NOT EXISTS idx_artifacts_blob_sha ON artifacts(blob_sha256)`,
+				`CREATE INDEX IF NOT EXISTS idx_cas_blobs_evict ON cas_blobs(ref_pin_count, last_accessed_at, sha256)`,
+			} {
+				if _, err := conn.ExecContext(ctx, ddl); err != nil {
+					return fmt.Errorf("ensure cas gc index: %w", err)
+				}
+			}
+			return nil
+		}
+
 		if errors.Is(err, sql.ErrNoRows) {
 			if _, err := conn.ExecContext(ctx, migrations.InitSQL); err != nil {
 				return fmt.Errorf("exec 001_init.sql: %w", err)
@@ -229,7 +242,7 @@ func (s *SQLiteStore) applyMigrations(ctx context.Context) error {
 			); err != nil {
 				return fmt.Errorf("record schema migration v1: %w", err)
 			}
-			return nil
+			return ensureGCIndexes()
 		}
 		if err != nil {
 			return fmt.Errorf("check schema_migrations: %w", err)
@@ -253,7 +266,7 @@ func (s *SQLiteStore) applyMigrations(ctx context.Context) error {
 				return fmt.Errorf("backfill schema migration v1: %w", err)
 			}
 		}
-		return nil
+		return ensureGCIndexes()
 	})
 }
 

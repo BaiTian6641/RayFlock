@@ -119,6 +119,7 @@ class Session:
         self.seen_tiles = set()
         self.pending = None
         self.tile_queue = deque()
+        self._stashed = deque()
         self.progressive = bool(config.get("progressive", False))
         self.closing = False
         self.scene = load_snapshot(config)
@@ -196,25 +197,93 @@ class Session:
                 self.tile_queue.clear()
             self.pending = key
             if tile is not None:
-                self.seen_tiles.add(tile["tile_id"])
-                self.tile_queue.append(tile)
+                if not any(t["tile_id"] == tile["tile_id"] for t in self.tile_queue):
+                    self.tile_queue.append(tile)
             else:
                 self.tile_queue.clear()
         else:
             raise ValueError(cmd.get("message", "unknown command"))
 
-    def drain(self, queue, block=False):
-        while not self.closing:
+    def _cmd_error_context(self, cmd):
+        if not isinstance(cmd, dict):
+            return None, {}
+        diff = cmd.get("diff") if isinstance(cmd.get("diff"), dict) else cmd
+        key = None
+        try:
+            if "rev" in diff:
+                key = revision(diff, self.latest[0])
+            elif "epoch" in diff:
+                key = (patches.integer(diff["epoch"], 0, 2**32 - 1), 0)
+        except Exception:
+            key = None
+        extra = {}
+        raw_tile = diff.get("tile")
+        if isinstance(raw_tile, dict) and isinstance(raw_tile.get("tile_id"), int):
+            extra["tile_id"] = raw_tile["tile_id"]
+        return key, extra
+
+    def _check_preempt(self, queue, key):
+        """Inspect queued commands without mutating scene state before finally restores chunk settings."""
+        while True:
             try:
-                cmd = queue.get(block=block)
+                cmd = queue.get_nowait()
             except Empty:
+                return False
+            action = cmd.get("cmd", cmd.get("type")) if isinstance(cmd, dict) else None
+            if action == "ping":
+                self.event("pong")
+                continue
+            if action == "shutdown":
+                self.closing = True
+                continue
+            if action == "cancel":
+                self._stashed.append(cmd)
+                try:
+                    ckey = revision(cmd, self.latest[0]) if "rev" in cmd else self.latest
+                except Exception:
+                    return True
+                if ckey == key:
+                    return True
+                continue
+            if action == "resync":
+                self._stashed.append(cmd)
+                try:
+                    if patches.integer(cmd["epoch"], 0, 2**32 - 1) > key[0]:
+                        return True
+                except Exception:
+                    return True
+                continue
+            if action in ("diff", "apply_diff"):
+                self._stashed.append(cmd)
+                diff = cmd.get("diff", {k: v for k, v in cmd.items() if k not in ("cmd", "type")})
+                try:
+                    dkey = revision(diff, self.latest[0])
+                except Exception:
+                    return True
+                if dkey > key:
+                    return True
+                continue
+            self._stashed.append(cmd)
+
+    def drain(self, queue, block=False):
+        while self._stashed or not self.closing:
+            if self._stashed:
+                cmd = self._stashed.popleft()
+                block = False
+            elif self.closing:
                 return
-            block = False
+            else:
+                try:
+                    cmd = queue.get(block=block)
+                except Empty:
+                    return
+                block = False
             try:
                 self.command(cmd)
             except (ValueError, KeyError, TypeError, IndexError, OSError, RuntimeError,
                     AttributeError, OverflowError) as error:
-                self.event("error", message=str(error))
+                err_key, extra = self._cmd_error_context(cmd)
+                self.event("error", err_key, message=str(error), **extra)
 
     def _render_progressive_cycles(self, queue, stream, folder, key, tile, crop_box, start):
         scene = self.scene
@@ -229,12 +298,12 @@ class Session:
         done = 0
         try:
             for step in frames.progressive_chunks(target):
-                if not queue.empty():
+                if self._check_preempt(queue, key):
                     return False, "preempted", 0
                 scene.cycles.sample_offset = done
                 scene.cycles.sample_subset_length = step
                 common.render(scene)
-                if not queue.empty():
+                if self._check_preempt(queue, key):
                     return False, "preempted", 0
                 chunk = frames.read_linear_crop(scene, crop_box, folder)
                 if accum is None:
@@ -247,7 +316,7 @@ class Session:
                     scene, accum / float(done), self.codec, key, done, target,
                     is_final, tile, folder, start,
                 )
-                if not queue.empty():
+                if self._check_preempt(queue, key):
                     return False, "preempted", 0
                 stream.write(struct.pack(">I", len(frame)) + frame)
                 stream.flush()
@@ -267,11 +336,11 @@ class Session:
         last_bytes = 0
         try:
             for s_count in steps:
-                if not queue.empty():
+                if self._check_preempt(queue, key):
                     return False, "preempted", 0
                 scene.eevee.taa_render_samples = s_count
                 common.render(scene)
-                if not queue.empty():
+                if self._check_preempt(queue, key):
                     return False, "preempted", 0
                 is_final = s_count >= target
                 if tile is not None:
@@ -284,7 +353,7 @@ class Session:
                         scene, self.codec, key, folder, start,
                         samples_done=s_count, samples_target=target, is_final=is_final,
                     )
-                if not queue.empty():
+                if self._check_preempt(queue, key):
                     return False, "preempted", 0
                 stream.write(struct.pack(">I", len(frame)) + frame)
                 stream.flush()
@@ -299,7 +368,7 @@ class Session:
                    codec_name=next(name for name, code in frames.CODECS.items() if code == self.codec),
                    resolution_x=render.resolution_x, resolution_y=render.resolution_y)
         while self.pending or self.tile_queue or not self.closing:
-            self.drain(queue, block=self.pending is None and not self.tile_queue)
+            self.drain(queue, block=self.pending is None and not self.tile_queue and not self._stashed)
             if not self.pending:
                 continue
             key = self.pending
@@ -314,13 +383,17 @@ class Session:
                     crop_box = None
                 is_cycles = self.scene.render.engine == "CYCLES"
                 target_spp = int(self.scene.cycles.samples if is_cycles else self.scene.eevee.taa_render_samples)
-                if self.progressive and target_spp > 1 and is_cycles and bpy.app.version >= (4, 4, 0):
+                if self.progressive and target_spp > 1 and is_cycles and bpy.app.version >= (4, 4, 0) and frames.has_openimageio():
                     ok, source, frame_bytes = self._render_progressive_cycles(queue, stream, folder, key, tile, crop_box, start)
                     if not ok:
+                        if not self.tile_queue:
+                            self.pending = None
                         continue
                 elif self.progressive and target_spp > 4 and not is_cycles:
                     ok, source, frame_bytes = self._render_progressive_eevee(queue, stream, folder, key, tile, crop_box, start)
                     if not ok:
+                        if not self.tile_queue:
+                            self.pending = None
                         continue
                 else:
                     common.render(self.scene)
@@ -338,10 +411,13 @@ class Session:
                     stream.flush()
                     frame_bytes = len(frame)
             except (ValueError, RuntimeError, OSError, ImportError) as error:
-                self.event("error", key, message=str(error))
+                extra = {"tile_id": tile["tile_id"]} if tile is not None else {}
+                self.event("error", key, message=str(error), **extra)
                 if not self.tile_queue:
                     self.pending = None
                 continue
+            if tile is not None:
+                self.seen_tiles.add(tile["tile_id"])
             extra = {"tile_id": tile["tile_id"]} if tile is not None else {}
             self.event("ack_rev", key, readback=source, frame_bytes=frame_bytes, **extra)
             if not self.tile_queue:

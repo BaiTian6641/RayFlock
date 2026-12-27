@@ -64,6 +64,14 @@ func TestQueryLinuxAMDGPUSysfsStrixHalo(t *testing.T) {
 	if ids := selectedUUIDs(caps, "HIP"); len(ids) != 0 {
 		t.Fatalf("selectedUUIDs returned %v for synthetic AMD-DRM UUID, want empty", ids)
 	}
+	// Multi-GPU AMD host with partial disable must preserve the enabled synthetic PCI slot UUID.
+	second := r.Device
+	second.UUID = "AMD-DRM-0000:c4:00.0"
+	second.Enabled = false
+	partialCaps := protocol.NodeCapabilities{GPUDevices: []protocol.GPUDeviceInfo{r.Device, second}}
+	if ids := selectedUUIDs(partialCaps, "HIP"); len(ids) != 1 || ids[0] != r.Device.UUID {
+		t.Fatalf("selectedUUIDs partial disable = %v, want [%s]", ids, r.Device.UUID)
+	}
 	budget := admissionBudget(caps, OwnerPolicyConfig{VRAMReservedUserMB: 4096}, map[string]int64{r.Device.UUID: r.Device.FreeVRAMMB})
 	if budget != 61440 {
 		t.Fatalf("admissionBudget = %d MB, want 61440 MB", budget)

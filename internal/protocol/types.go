@@ -654,9 +654,9 @@ type LightPatch struct {
 }
 
 type ObjectTransformPatch struct {
-	Name        string      `json:"name"`
-	MatrixWorld [16]float64 `json:"matrix_world"`
-	HideRender  *bool       `json:"hide_render,omitempty"`
+	Name        string       `json:"name"`
+	MatrixWorld *[16]float64 `json:"matrix_world,omitempty"`
+	HideRender  *bool        `json:"hide_render,omitempty"`
 }
 
 type ShaderInputPatch struct {
@@ -795,6 +795,7 @@ type FinalizeResult struct {
 	FinalOutputPath   string   `json:"final_output_path"`
 	FileOutputPaths   []string `json:"file_output_paths,omitempty"`
 	FinalizerMethod   string   `json:"finalizer_method"` // REPLAY_ENGINE, COMPOSITOR_IMAGE, LINEAR_OIIO
+	FallbackReason    string   `json:"fallback_reason,omitempty"`
 	DurationMS        int64    `json:"duration_ms"`
 }
 

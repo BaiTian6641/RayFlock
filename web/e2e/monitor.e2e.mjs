@@ -26,10 +26,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
-// --- Exact 36-byte big-endian RFVF parser & monotonic filter mirroring web/src/lib/rfvf.ts ---
+// --- Exact 36-byte RFVF / 52-byte RFVT big-endian parser & monotonic filter ---
 const RFVF_MAGIC_BYTES = [0x52, 0x46, 0x56, 0x46];
+const RFVT_MAGIC_BYTES = [0x52, 0x46, 0x56, 0x54];
 const RFVF_VERSION = 0x01;
 const RFVF_HEADER_SIZE = 36;
+const RFVT_HEADER_SIZE = 52;
 const RFVF_CODEC_NAMES = {
   0x01: 'WebP_SDR8',
   0x02: 'RGBA8_RAW',
@@ -43,9 +45,14 @@ function parseRFVFFrame(input) {
       ? new Uint8Array(input)
       : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
   assert.ok(bytes.byteLength >= RFVF_HEADER_SIZE, `short RFVF frame: ${bytes.byteLength}`);
-  for (let i = 0; i < 4; i++) {
-    assert.equal(bytes[i], RFVF_MAGIC_BYTES[i], `bad RFVF magic byte[${i}]`);
+  const isTile = RFVT_MAGIC_BYTES.every((b, i) => bytes[i] === b);
+  if (!isTile) {
+    for (let i = 0; i < 4; i++) {
+      assert.equal(bytes[i], RFVF_MAGIC_BYTES[i], `bad RFVF magic byte[${i}]`);
+    }
   }
+  const headerSize = isTile ? RFVT_HEADER_SIZE : RFVF_HEADER_SIZE;
+  assert.ok(bytes.byteLength >= headerSize, `short frame header: ${bytes.byteLength} < ${headerSize}`);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const version = view.getUint8(4);
   assert.equal(version, RFVF_VERSION, `unexpected RFVF version ${version}`);
@@ -73,7 +80,7 @@ function parseRFVFFrame(input) {
     width: view.getUint16(28, false),
     height: view.getUint16(30, false),
     elapsedMs: view.getUint32(32, false),
-    payload: bytes.slice(RFVF_HEADER_SIZE),
+    payload: bytes.slice(headerSize),
   };
 }
 
@@ -450,13 +457,14 @@ describe('RayFlock Web Monitor E2E (live Go Manager + Mock Worker)', () => {
     assert.equal(updated.schedule_grid.fri[37], false);
     assert.equal(updated.schedule_grid.sat[20], true);
 
-    // Restore worker to always-active schedule and wait for worker heartbeat to converge back to ready.
+    // Restore worker to its original active mode (--idle-only=false reports force_active on heartbeat).
+    const restoredOverride = wk.local_override_mode || 'force_active';
     const restoreResp = await apiFetch(`/api/v1/nodes/${encodeURIComponent(WORKER_ID)}/policy`, {
       method: 'PUT',
       body: JSON.stringify({
         status: 'ready',
         schedule_grid: makeScheduleGrid('always'),
-        local_override_mode: 'none',
+        local_override_mode: restoredOverride,
         vram_reserved_user_mb: 2048,
       }),
     });
@@ -467,7 +475,7 @@ describe('RayFlock Web Monitor E2E (live Go Manager + Mock Worker)', () => {
         if (r.status !== 200) return false;
         const list = await r.json();
         const cur = list.find((n) => n.worker_id === WORKER_ID);
-        return cur && cur.status === 'ready' && cur.local_override_mode === 'none';
+        return cur && cur.status === 'ready' && cur.local_override_mode === restoredOverride;
       },
       5000,
       'worker restored to ready after policy update',

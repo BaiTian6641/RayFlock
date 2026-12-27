@@ -59,12 +59,47 @@ enum RayFlockPaths {
 
     private static func runtimeFingerprint(at dir: String) -> String {
         var hasher = SHA256()
-        for rel in ["runtime/probe_node.py", "live_session/patches.py", "live_session/frames.py", "live_session/warm_session_worker.py"] {
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: dir).appendingPathComponent(rel)) {
+        let baseURL = URL(fileURLWithPath: dir, isDirectory: true).standardizedFileURL
+        var relPaths: [String] = []
+        if let enumerator = FileManager.default.enumerator(
+            at: baseURL,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for case let fileURL as URL in enumerator {
+                if fileURL.pathExtension == "py" {
+                    let std = fileURL.standardizedFileURL.path
+                    let prefix = baseURL.path.hasSuffix("/") ? baseURL.path : baseURL.path + "/"
+                    if std.hasPrefix(prefix) {
+                        relPaths.append(String(std.dropFirst(prefix.count)))
+                    }
+                }
+            }
+        }
+        relPaths.sort()
+        for rel in relPaths {
+            if let relData = (rel + "\n").data(using: .utf8) {
+                hasher.update(data: relData)
+            }
+            if let data = try? Data(contentsOf: baseURL.appendingPathComponent(rel)) {
                 hasher.update(data: data)
             }
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func readTrayToken(in dir: URL) -> String? {
+        let tokenURL = dir.appendingPathComponent("tray.token")
+        guard let raw = try? String(contentsOf: tokenURL, encoding: .utf8) else { return nil }
+        let tok = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return tok.isEmpty ? nil : tok
+    }
+
+    static func trayDashboardURL(in dir: URL) -> URL? {
+        if let tok = readTrayToken(in: dir) {
+            return URL(string: "http://127.0.0.1:8445/?token=\(tok)")
+        }
+        return URL(string: "http://127.0.0.1:8445")
     }
 
     static func ensureRuntimeInstalled() -> String {

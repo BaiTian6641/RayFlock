@@ -158,6 +158,7 @@ class BlobStage:
         category: str,
         *,
         allowed_suffixes: Optional[set[str]] = None,
+        file_filter: Optional[Any] = None,
     ) -> tuple[Optional[str], int]:
         """Stage regular files contained inside src_dir under `cas/<cas_prefix>/<group_hash>/...`."""
         src_root = src_dir.resolve()
@@ -168,7 +169,11 @@ class BlobStage:
             rp = p.resolve()
             if not rp.is_relative_to(src_root):
                 continue
-            if allowed_suffixes is not None and rp.suffix.lower() not in allowed_suffixes:
+            rel = rp.relative_to(src_root)
+            if file_filter is not None:
+                if not file_filter(rel):
+                    continue
+            elif allowed_suffixes is not None and rp.suffix.lower() not in allowed_suffixes:
                 continue
             all_files.append(rp)
         if not all_files:
@@ -748,17 +753,30 @@ def _trace_category5_bakes_fluid_pointcache(
         for mod in list(obj.modifiers):
             if mod.type == "NODES":
                 gn_exts = {".blob", ".meta", ".bphys", ".vdb"}
+
+                def _allow_gn_bake_file(rel: Path) -> bool:
+                    suf = rel.suffix.lower()
+                    if suf in gn_exts:
+                        return True
+                    if suf == ".json":
+                        return "meta" in (part.lower() for part in rel.parts[:-1]) or rel.stem.isdigit()
+                    return False
+
+                mod_target = getattr(mod, "bake_target", "DISK")
                 bakes = list(getattr(mod, "bakes", ()))
-                has_explicit_disk_bake = any(
-                    getattr(b, "bake_target", "DISK") == "DISK" for b in bakes
-                )
+
+                def _effective_target(bake_obj: Any) -> str:
+                    bt = getattr(bake_obj, "bake_target", "INHERIT")
+                    return mod_target if bt == "INHERIT" else bt
+
+                has_explicit_disk_bake = any(_effective_target(b) == "DISK" for b in bakes)
                 mod_bake_dir = getattr(mod, "bake_directory", "")
                 if mod_bake_dir:
                     abs_dir = resolve_blender_path(mod_bake_dir, base_dir)
                     if abs_dir is not None and abs_dir.is_dir():
                         if has_explicit_disk_bake or abs_dir.resolve().is_relative_to(base_dir.resolve()):
                             vdir, count = stage.stage_directory_tree(
-                                abs_dir, "caches", "cache", allowed_suffixes=gn_exts
+                                abs_dir, "caches", "cache", file_filter=_allow_gn_bake_file
                             )
                             if vdir and count > 0:
                                 mod.bake_directory = blender_relative_path(vdir, from_blend_vpath)
@@ -766,13 +784,13 @@ def _trace_category5_bakes_fluid_pointcache(
                         preflight.add_missing(f"GN_BAKE_DIR:{obj.name}.{mod.name}:{mod_bake_dir}")
 
                 for bake in bakes:
-                    if (getattr(bake, "bake_target", "DISK") != "PACKED"
+                    if (_effective_target(bake) != "PACKED"
                             and getattr(bake, "use_custom_path", False)
                             and getattr(bake, "directory", "")):
                         abs_dir = resolve_blender_path(bake.directory, base_dir)
                         if abs_dir is not None and abs_dir.is_dir():
                             vdir, count = stage.stage_directory_tree(
-                                abs_dir, "caches", "cache", allowed_suffixes=gn_exts
+                                abs_dir, "caches", "cache", file_filter=_allow_gn_bake_file
                             )
                             if vdir and count > 0:
                                 bake.directory = blender_relative_path(vdir, from_blend_vpath)

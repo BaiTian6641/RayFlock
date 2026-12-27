@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Read back a live result and encode the frozen 36-byte RFVF v1 frame."""
 
+import importlib.util
 import struct
 import sys
 
@@ -14,6 +15,10 @@ HEADER = struct.Struct(">4sBBBBIQIIHHI")
 TILE_HEADER = struct.Struct(">4sBBBBIQIIHHIHHHHHHBBBB")
 CODECS = {"WEBP_SDR8": 1, "RGBA8_RAW": 2, "RGBA16F_ZSTD": 3, "PNG_SDR8": 4}
 MAX_PAYLOAD = 64 * 1024 * 1024
+
+
+def has_openimageio():
+    return importlib.util.find_spec("OpenImageIO") is not None
 
 
 def attach_viewer(scene):

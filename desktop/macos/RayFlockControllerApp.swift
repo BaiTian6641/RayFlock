@@ -270,7 +270,7 @@ final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
                 pinnedFPProvider: { nil },
                 onClose: { [weak self] in self?.updateActivationPolicy() }
             )
-            if let url = URL(string: "http://127.0.0.1:8445") {
+            if let url = RayFlockPaths.trayDashboardURL(in: RayFlockPaths.managerDir) {
                 trayWindow?.load(url: url)
             }
         }

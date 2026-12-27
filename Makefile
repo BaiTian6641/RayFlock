@@ -4,6 +4,7 @@ BINARY := rayflock
 VERSION ?= v0.1.0-rc1
 LDFLAGS := -s -w -X github.com/BaiTian6641/RayFlock/cmd/rayflock/version.Version=$(VERSION)
 BLENDER ?= /Applications/Blender.app/Contents/MacOS/Blender
+GOLDEN_GATES ?= 4a,4b,4c,4d
 
 .PHONY: all build test test-race test-pure lint vuln web check-web web-qa extension runtime desktop-macos desktop-windows release clean license-check ci-blender blender-integration blender-smoke qualify
 
@@ -94,7 +95,8 @@ blender-integration: extension blender-smoke
 	python3 blender/tests/test_stream_e.py
 	python3 blender/asset_tracer/test_tracer.py
 	python3 blender/live_session/test_warm_worker.py
-	python3 tests/golden/run_golden.py --blender "$(BLENDER)" --device CPU --gates "$(or $(GOLDEN_GATES),4a,4b,4c,4d)"
+	"$(BLENDER)" --background --factory-startup --disable-autoexec --python-exit-code 1 -P blender/extension/tests/test_extension.py
+	python3 tests/golden/run_golden.py --blender "$(BLENDER)" --device CPU --gates "$(GOLDEN_GATES)"
 
 qualify: license-check web-qa
 	$(MAKE) test-race test-pure lint vuln blender-integration

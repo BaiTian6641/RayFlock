@@ -333,9 +333,19 @@ final class WorkerAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func trayRequest(path: String, method: String = "GET") -> URLRequest? {
+        guard let url = URL(string: "http://127.0.0.1:8445" + path) else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        if let tok = RayFlockPaths.readTrayToken(in: RayFlockPaths.workerDir) {
+            req.setValue(tok, forHTTPHeaderField: "X-RayFlock-Tray-Token")
+        }
+        return req
+    }
+
     private func ensureWorkerStarted() {
-        guard let url = URL(string: "http://127.0.0.1:8445/tray/api/state") else { return }
-        URLSession.shared.dataTask(with: url) { [weak self] _, resp, _ in
+        guard let req = trayRequest(path: "/tray/api/state") else { return }
+        URLSession.shared.dataTask(with: req) { [weak self] _, resp, _ in
             if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
                 return
             }
@@ -351,8 +361,8 @@ final class WorkerAppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
-        guard let url = URL(string: "http://127.0.0.1:8445/tray/api/state") else { return }
-        URLSession.shared.dataTask(with: url) { [weak self] data, resp, _ in
+        guard let req = trayRequest(path: "/tray/api/state") else { return }
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
             guard let self = self else { return }
             if let http = resp as? HTTPURLResponse, http.statusCode == 200,
                let data = data,
@@ -388,7 +398,7 @@ final class WorkerAppDelegate: NSObject, NSApplicationDelegate {
                 pinnedFPProvider: { nil },
                 onClose: { [weak self] in self?.updateActivationPolicy() }
             )
-            if let url = URL(string: "http://127.0.0.1:8445") {
+            if let url = RayFlockPaths.trayDashboardURL(in: RayFlockPaths.workerDir) {
                 trayWindow?.load(url: url)
             }
         }
@@ -414,9 +424,7 @@ final class WorkerAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func setWorkerMode(_ sender: NSMenuItem) {
         guard let mode = sender.representedObject as? String,
-              let url = URL(string: "http://127.0.0.1:8445/tray/api/policy") else { return }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
+              var req = trayRequest(path: "/tray/api/policy", method: "POST") else { return }
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["mode": mode])
         URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in

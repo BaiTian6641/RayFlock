@@ -149,6 +149,39 @@ class WarmControl(unittest.TestCase):
             # 8 samples -> waves 1, 2, 4, 8 (only last has FrameFlagFinal set!)
             self.assertEqual(waves, [(1, False), (2, False), (4, False), (8, True)])
 
+    def test_progressive_not_preempted_by_ping_or_same_rev_tile(self):
+        tile0 = {"tile_id": 0, "total_tiles": 4, "x": 0, "y": 0, "width": 64, "height": 48,
+                 "canvas_w": 128, "canvas_h": 96, "overscan_px": 0, "worker_slot": 1}
+        tile1 = {"tile_id": 1, "total_tiles": 4, "x": 64, "y": 0, "width": 64, "height": 48,
+                 "canvas_w": 128, "canvas_h": 96, "overscan_px": 0, "worker_slot": 1}
+        commands = [
+            {"type": "diff", "diff": {"session_id": "sp2", "epoch": 1, "rev": 2, "class": "HOT",
+                                      "samples": 4, "progressive": True, "tile": tile0}},
+            {"type": "ping"},
+            {"type": "diff", "diff": {"session_id": "sp2", "epoch": 1, "rev": 2, "class": "HOT",
+                                      "samples": 4, "progressive": True, "tile": tile1}},
+            {"type": "shutdown"},
+        ]
+        wire = "".join(json.dumps(cmd) + "\n" for cmd in commands).encode()
+        with tempfile.TemporaryDirectory() as folder:
+            env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+            env.update(HOME=folder, TMPDIR=folder)
+            spec = {
+                "session": {"session_id": "sp2", "engine": "CYCLES", "epoch": 1,
+                            "codec": "PNG_SDR8", "resolution_x": 128, "resolution_y": 96},
+                "sandbox_dir": folder, "samples": 4, "device_backend": "CPU", "gpu_uuids": [],
+            }
+            path = Path(folder) / "spec.json"
+            path.write_text(json.dumps(spec))
+            args = [BLENDER, "--background", "--factory-startup", "--disable-autoexec",
+                    "--python-exit-code", "1", "--python", str(WORKER), "--", "--spec", str(path)]
+            proc = subprocess.run(args, env=env, input=wire, capture_output=True, timeout=90)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            events = [json.loads(line) for line in proc.stdout.splitlines() if line.startswith(b"{")]
+            self.assertTrue(any(e["type"] == "pong" for e in events), events)
+            acks = [e.get("tile_id") for e in events if e["type"] == "ack_rev"]
+            self.assertEqual(acks, [0, 1], events)
+
 
 if __name__ == "__main__":
     unittest.main()

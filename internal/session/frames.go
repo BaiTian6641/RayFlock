@@ -164,17 +164,37 @@ func (c *Coordinator) handleFrame(workerID, id string, raw []byte) bool {
 	}
 	h := &c.hub
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	st := h.streams[id]
 	// Reject unsolicited future revisions as well as stale ones. Only a
 	// committed diff or snapshot can move the viewport forward.
 	if st == nil || st.tiled || !st.ready || (workerID != "" && st.workerID != workerID) ||
 		uint64(epoch) != st.epoch || rev != st.rev || !c.now().Before(st.expiry) || len(st.subs) == 0 {
+		h.mu.Unlock()
 		return false
 	}
+	isFinal := raw[6]&protocol.FrameFlagFinal != 0
 	buf := bytes.Clone(raw)
 	for sub := range st.subs {
 		offer(sub.frames, buf)
 	}
+	h.mu.Unlock()
+	if isFinal {
+		c.completeWholeFrame(id, uint64(epoch), rev)
+	}
 	return true
+}
+
+func (c *Coordinator) completeWholeFrame(id string, epoch, rev uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, err := c.store.GetSession(context.Background(), id)
+	if err != nil || s.Epoch != epoch || s.LatestRev != rev || s.State != protocol.SessionRendering {
+		return
+	}
+	state := protocol.SessionWarm
+	r := rev
+	if err := c.store.UpdateSessionState(context.Background(), id, protocol.SessionPatch{State: &state, AppliedRev: &r, CompletedRev: &r}); err == nil {
+		s.State, s.AppliedRev, s.CompletedRev = state, rev, rev
+		c.hub.track(s)
+	}
 }

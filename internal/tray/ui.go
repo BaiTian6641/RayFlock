@@ -270,7 +270,16 @@ const trayDashboardHTML = `<!DOCTYPE html>
 
 <script>
 const DAYS = ["mon","tue","wed","thu","fri","sat","sun"];
-const TOKEN = new URLSearchParams(window.location.search).get("token") || "";
+const TOKEN = (() => {
+  const params = new URLSearchParams(window.location.search);
+  const tok = params.get("token") || "";
+  if (tok && window.history && window.history.replaceState) {
+    params.delete("token");
+    const clean = window.location.pathname + (params.toString() ? "?" + params.toString() : "") + window.location.hash;
+    window.history.replaceState(null, "", clean);
+  }
+  return tok;
+})();
 let currentState = null;
 
 function authHeaders() {

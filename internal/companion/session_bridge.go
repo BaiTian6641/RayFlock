@@ -61,13 +61,22 @@ type SessionBridge struct {
 	tileSeq        uint64
 	tiles          tileState
 
-	latest       atomic.Pointer[CachedFrame]
-	lastActivity atomic.Int64
-	idleTimeout  time.Duration
-	onIdle       func()
+	latest          atomic.Pointer[CachedFrame]
+	lastActivity    atomic.Int64
+	idleTimeout     time.Duration
+	onIdle          func()
+	notifyCloseOnce sync.Once
 
 	closeOnce sync.Once
 	wg        sync.WaitGroup
+}
+
+func (b *SessionBridge) notifyDisconnected() {
+	if b.onIdle != nil {
+		b.notifyCloseOnce.Do(func() {
+			go b.onIdle()
+		})
+	}
 }
 
 func (b *SessionBridge) touch() {
@@ -260,10 +269,11 @@ func (b *SessionBridge) writeLoop(interval time.Duration) {
 			return
 		case <-idle.C:
 			if b.onIdle != nil && b.idleTimeout > 0 && time.Since(time.Unix(0, b.lastActivity.Load())) > b.idleTimeout {
-				go b.onIdle()
+				b.notifyDisconnected()
 				return
 			}
 			if !b.writeText([]byte("{\"type\":\"keepalive\"}")) {
+				b.notifyDisconnected()
 				return
 			}
 		case <-b.diffSignal:
@@ -273,6 +283,7 @@ func (b *SessionBridge) writeLoop(interval time.Duration) {
 			for _, d := range batch {
 				raw, err := json.Marshal(d)
 				if err == nil && !b.writeText(raw) {
+					b.notifyDisconnected()
 					return
 				}
 			}
@@ -297,6 +308,7 @@ func (b *SessionBridge) readLoop() {
 		msgType, data, err := b.conn.Read(b.ctx)
 		if err != nil {
 			b.cancel()
+			b.notifyDisconnected()
 			return
 		}
 		switch msgType {

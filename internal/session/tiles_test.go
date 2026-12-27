@@ -357,3 +357,44 @@ func TestProgressiveTileSampleStreaming(t *testing.T) {
 		t.Fatal("same tile re-assigned")
 	}
 }
+
+func TestTiledRetryExhaustionAndVisibilityOnlyObjectPatch(t *testing.T) {
+	ctx := t.Context()
+	c, m, ch := setup()
+	r := request()
+	r.Tiled, r.Engine = true, p.EngineCycles
+	s, err := c.CreateSession(ctx, r, "artist")
+	must(t, err)
+	id := s.SessionID
+	receive(t, ch) // start_session
+	must(t, c.HandleWorkerEvent(ctx, "w", p.SessionEvent{SessionID: id, Epoch: 1, Type: "state_changed", State: p.SessionWarm}))
+
+	// Apply visibility-only object patch (MatrixWorld nil) and verify it is preserved without zero matrix.
+	d1 := p.SessionDiff{
+		Epoch: 1, Rev: 1, Class: p.DiffHot,
+		Objects: []p.ObjectTransformPatch{{Name: "AreaLight", HideRender: new(true)}},
+	}
+	must(t, c.ApplyDiff(ctx, id, d1))
+	first := receive(t, ch).Diff
+	if len(first.Objects) != 1 || first.Objects[0].MatrixWorld != nil || first.Objects[0].HideRender == nil || !*first.Objects[0].HideRender {
+		t.Fatalf("unexpected object patch: %+v", first.Objects)
+	}
+
+	// Exhaust retries on every tile and confirm session settles back to WARM instead of stalling in RENDERING.
+	cur := first
+	for {
+		must(t, c.HandleWorkerEvent(ctx, "w", p.SessionEvent{
+			SessionID: id, Epoch: 1, Rev: 1, Type: "error", Tile: cur.Tile, Message: "simulated tile error",
+		}))
+		select {
+		case msg := <-ch:
+			cur = msg.Diff
+		default:
+			got := m.sessions[id]
+			if got.State != p.SessionWarm {
+				t.Fatalf("expected session state WARM after retry exhaustion, got %s", got.State)
+			}
+			return
+		}
+	}
+}
