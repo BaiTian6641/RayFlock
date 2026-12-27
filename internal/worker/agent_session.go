@@ -86,11 +86,19 @@ func (a *WorkerAgent) startWarmSession(parent context.Context, msg protocol.Work
 		job = *msg.Job
 	}
 	a.mu.Lock()
+	var drainingTasks []<-chan struct{}
 	if !resync && len(a.activeTasks) > 0 {
-		a.mu.Unlock()
-		cancel(nil)
-		a.sendSessionEvent(parent, s.session.SessionID, "closed", protocol.SessionClosed, s.session.Epoch, s.session.LatestRev, "worker busy with batch task")
-		return
+		for _, rt := range a.activeTasks {
+			if !rt.stopping.Load() {
+				a.mu.Unlock()
+				cancel(nil)
+				a.sendSessionEvent(parent, s.session.SessionID, "closed", protocol.SessionClosed, s.session.Epoch, s.session.LatestRev, "worker busy with batch task")
+				return
+			}
+			if rt.done != nil {
+				drainingTasks = append(drainingTasks, rt.done)
+			}
+		}
 	}
 	prev := a.activeSession
 	if prev != nil {
@@ -103,6 +111,14 @@ func (a *WorkerAgent) startWarmSession(parent context.Context, msg protocol.Work
 		prev.cancel(nil)
 	}
 	a.mu.Unlock()
+	for _, ch := range drainingTasks {
+		select {
+		case <-ch:
+		case <-parent.Done():
+			cancel(nil)
+			return
+		}
+	}
 	if prev != nil {
 		// Neither frame format carries a session ID. Join the pump, handle and terminal
 		// event write before even advertising the next session in a heartbeat.

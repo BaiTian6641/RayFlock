@@ -61,6 +61,8 @@ type runningTask struct {
 	leaseGen    int64
 	leaseToken  string
 	cancel      context.CancelCauseFunc
+	done        chan struct{}
+	stopping    atomic.Bool
 	yieldReason atomic.Pointer[yieldInfo]
 }
 
@@ -481,7 +483,7 @@ func (a *WorkerAgent) handleServerMessage(ctx context.Context, msg protocol.Work
 // Register synchronously so a following cancel cannot overtake its assignment.
 func (a *WorkerAgent) assignTask(parent context.Context, task protocol.Task, job protocol.Job, contributions []protocol.SampleContribution) {
 	ctx, cancel := context.WithCancelCause(parent)
-	rt := &runningTask{taskID: task.TaskID, leaseGen: task.LeaseGeneration, leaseToken: task.LeaseToken, cancel: cancel}
+	rt := &runningTask{taskID: task.TaskID, leaseGen: task.LeaseGeneration, leaseToken: task.LeaseToken, cancel: cancel, done: make(chan struct{})}
 	a.mu.Lock()
 	if old := a.activeTasks[task.TaskID]; old != nil {
 		if old.leaseGen >= rt.leaseGen {
@@ -489,18 +491,16 @@ func (a *WorkerAgent) assignTask(parent context.Context, task protocol.Task, job
 			cancel(nil)
 			return
 		}
+		old.stopping.Store(true)
 		old.cancel(nil)
 	}
 	a.activeTasks[rt.taskID] = rt
 	a.mu.Unlock()
 	a.execWG.Go(func() {
+		defer close(rt.done)
 		defer func() {
 			cancel(nil)
-			a.mu.Lock()
-			if a.activeTasks[rt.taskID] == rt {
-				delete(a.activeTasks, rt.taskID)
-			}
-			a.mu.Unlock()
+			a.clearActiveTask(rt)
 		}()
 		a.executeAssignedTask(parent, ctx, rt, task, job, contributions)
 	})
@@ -544,6 +544,7 @@ func (a *WorkerAgent) executeAssignedTask(
 	// Gate task admission against probe readiness and local owner policy.
 	_, decision := a.buildHeartbeat(parentCtx)
 	if !decision.CanAcceptTasks {
+		a.clearActiveTask(rt)
 		_ = a.sendJSON(parentCtx, protocol.WorkerClientMsg{
 			Type:       "task_failed",
 			TaskID:     task.TaskID,
@@ -651,6 +652,7 @@ func (a *WorkerAgent) executeAssignedTask(
 		a.handleTaskError(parentCtx, rt, taskCtx.Err())
 		return
 	}
+	a.clearActiveTask(rt)
 	_ = a.sendJSON(parentCtx, protocol.WorkerClientMsg{
 		Type:       "task_complete",
 		TaskID:     task.TaskID,
@@ -722,6 +724,7 @@ func (a *WorkerAgent) executeFinalizeTask(
 		a.handleTaskError(parentCtx, rt, taskCtx.Err())
 		return
 	}
+	a.clearActiveTask(rt)
 	_ = a.sendJSON(parentCtx, protocol.WorkerClientMsg{
 		Type:       "task_complete",
 		TaskID:     task.TaskID,
@@ -801,6 +804,15 @@ func (a *WorkerAgent) handleTaskError(parentCtx context.Context, rt *runningTask
 	a.reportTaskFailure(parentCtx, rt, protocol.ErrClassTransient, err.Error(), 0, false)
 }
 
+func (a *WorkerAgent) clearActiveTask(rt *runningTask) {
+	rt.stopping.Store(true)
+	a.mu.Lock()
+	if a.activeTasks[rt.taskID] == rt {
+		delete(a.activeTasks, rt.taskID)
+	}
+	a.mu.Unlock()
+}
+
 func (a *WorkerAgent) reportTaskFailure(
 	ctx context.Context,
 	rt *runningTask,
@@ -809,6 +821,7 @@ func (a *WorkerAgent) reportTaskFailure(
 	obsVRAM int64,
 	noStrike bool,
 ) {
+	a.clearActiveTask(rt)
 	_ = a.sendJSON(ctx, protocol.WorkerClientMsg{
 		Type:       "task_failed",
 		TaskID:     rt.taskID,
@@ -853,6 +866,7 @@ func (a *WorkerAgent) yieldAllActiveTasks(cls protocol.ErrorClass, noStrike bool
 }
 
 func (rt *runningTask) stop(cls protocol.ErrorClass, noStrike bool, detail string) {
+	rt.stopping.Store(true)
 	if !rt.yieldReason.CompareAndSwap(nil, &yieldInfo{class: cls, noStrike: noStrike, detail: detail}) {
 		return
 	}
