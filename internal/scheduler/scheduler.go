@@ -65,17 +65,24 @@ type Scheduler struct {
 
 	// Serialize multi-call Store transitions, including winner selection.
 	// No network writes or user callbacks run under this lock.
-	mu      sync.Mutex
-	strikes map[string]map[string]int
-	linksMu sync.RWMutex
-	links   map[string]chan<- protocol.WorkerServerMsg
+	mu             sync.Mutex
+	strikes        map[string]map[string]int
+	pendingCancels map[string][]pendingCancel
+	linksMu        sync.RWMutex
+	links          map[string]chan<- protocol.WorkerServerMsg
+}
+
+type pendingCancel struct {
+	workerID string
+	msg      protocol.WorkerServerMsg
 }
 
 func New(store contracts.Store, auth contracts.Authenticator, opts ...Option) *Scheduler {
 	s := &Scheduler{
 		store: store, auth: auth, now: time.Now, interval: time.Second, ttl: 60 * time.Second,
 		links: make(map[string]chan<- protocol.WorkerServerMsg), wake: make(chan struct{}, 1),
-		strikes: make(map[string]map[string]int),
+		strikes:        make(map[string]map[string]int),
+		pendingCancels: make(map[string][]pendingCancel),
 		scout: func(j protocol.Job) bool {
 			return j.Mode == protocol.JobModeStillClusterCycles || j.TotalFrames > 1 || j.TotalSamples >= 256 ||
 				(j.Spec.ResolutionY > 0 && j.Spec.ResolutionX > (3840*2160-1)/j.Spec.ResolutionY)
@@ -171,6 +178,7 @@ func (s *Scheduler) disconnect(ctx context.Context, id string, push chan<- proto
 	}
 	delete(s.links, id)
 	s.linksMu.Unlock()
+	s.dropWorkerCancelsLocked(id)
 	// Preserve outstanding leases for reconnect until their actual expiry.
 	if err := s.store.SetWorkerPolicy(ctx, id, protocol.WorkerPolicy{Status: protocol.WorkerOffline}); err != nil {
 		slog.Warn("mark disconnected worker offline", "id", id, "error", err)
@@ -187,6 +195,62 @@ func active(t protocol.Task) bool {
 
 func (s *Scheduler) cancel(t protocol.Task) error {
 	return s.PushWorker(t.AssignedWorkerID, protocol.WorkerServerMsg{Type: "cancel_task", CancelTaskID: t.TaskID})
+}
+
+func (s *Scheduler) pushOrQueueCancelLocked(jobID, workerID string, msg protocol.WorkerServerMsg) error {
+	err := s.PushWorker(workerID, msg)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, protocol.ErrNotFound) {
+		s.pendingCancels[jobID] = append(s.pendingCancels[jobID], pendingCancel{workerID: workerID, msg: msg})
+	}
+	return err
+}
+
+func (s *Scheduler) flushJobCancelsLocked(jobID string) error {
+	items := s.pendingCancels[jobID]
+	if len(items) == 0 {
+		return nil
+	}
+	var remaining []pendingCancel
+	var err error
+	for _, item := range items {
+		pushErr := s.PushWorker(item.workerID, item.msg)
+		if pushErr == nil || errors.Is(pushErr, protocol.ErrNotFound) {
+			continue
+		}
+		remaining = append(remaining, item)
+		err = errors.Join(err, pushErr)
+	}
+	if len(remaining) == 0 {
+		delete(s.pendingCancels, jobID)
+	} else {
+		s.pendingCancels[jobID] = remaining
+	}
+	return err
+}
+
+func (s *Scheduler) flushAllCancelsLocked() {
+	for jobID := range s.pendingCancels {
+		_ = s.flushJobCancelsLocked(jobID)
+	}
+}
+
+func (s *Scheduler) dropWorkerCancelsLocked(workerID string) {
+	for jobID, items := range s.pendingCancels {
+		kept := items[:0]
+		for _, item := range items {
+			if item.workerID != workerID {
+				kept = append(kept, item)
+			}
+		}
+		if len(kept) == 0 {
+			delete(s.pendingCancels, jobID)
+		} else {
+			s.pendingCancels[jobID] = kept
+		}
+	}
 }
 
 func (s *Scheduler) release(ctx context.Context, t protocol.Task) error {
@@ -264,7 +328,7 @@ func (s *Scheduler) cancelJob(ctx context.Context, id string) error {
 		return err
 	}
 	if j.State == protocol.JobCanceled {
-		return s.store.ReleasePins(ctx, "job", id)
+		return errors.Join(s.flushJobCancelsLocked(id), s.store.ReleasePins(ctx, "job", id))
 	}
 	if terminal(j.State) {
 		return protocol.ErrConflict
@@ -280,13 +344,15 @@ func (s *Scheduler) cancelJob(ctx context.Context, id string) error {
 	sent := map[string]bool{}
 	for _, t := range tasks {
 		if active(t) {
-			err = errors.Join(err, s.cancel(t))
+			msg := protocol.WorkerServerMsg{Type: "cancel_task", CancelTaskID: t.TaskID}
+			err = errors.Join(err, s.pushOrQueueCancelLocked(id, t.AssignedWorkerID, msg))
 			sent[t.AssignedWorkerID] = true
 		}
 	}
 	for _, w := range workers {
 		if !sent[w] {
-			err = errors.Join(err, s.PushWorker(w, protocol.WorkerServerMsg{Type: "cancel_task", Job: &j}))
+			msg := protocol.WorkerServerMsg{Type: "cancel_task", Job: &j}
+			err = errors.Join(err, s.pushOrQueueCancelLocked(id, w, msg))
 		}
 	}
 	delete(s.strikes, id)

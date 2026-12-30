@@ -234,6 +234,14 @@ def adapters(root):
     with patch.object(compat.subprocess, "run", return_value=smi):
         device = compat.nvidia_devices([cuda])[cuda.id]
         assert device["uuid"] == "GPU-one" and "ECC" in compat.device_block(cuda, device)
+    intel_pci = SimpleNamespace(id="ONEAPI_Intel_Arc_Pro_B50_0000:05:00", type="ONEAPI", name="Intel Arc Pro B50")
+    ok_pci, ids_pci = compat.match_requested_device(intel_pci, {}, {"INTEL-DRM-0000:05:00.0"}, 2)
+    assert ok_pci and "INTEL-DRM-0000:05:00.0" in ids_pci
+    intel_idx = SimpleNamespace(id="ONEAPI_Intel_Arc_Pro_B50_0", type="ONEAPI", name="Intel Arc Pro B50")
+    ok_idx, ids_idx = compat.match_requested_device(intel_idx, {}, {"INTEL-DRM-0000:05:00.0"}, 1)
+    assert ok_idx and "INTEL-DRM-0000:05:00.0" in ids_idx
+    ok_multi, _ = compat.match_requested_device(intel_idx, {}, {"INTEL-DRM-0000:05:00.0"}, 2)
+    assert not ok_multi
     legacy = SimpleNamespace(inputs={}, use_hdr=False, prefilter="FAST", quality="FAST")
     compat.configure_denoise_node(legacy)
     assert legacy.use_hdr and legacy.prefilter == "ACCURATE" and legacy.quality == "HIGH"

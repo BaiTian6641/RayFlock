@@ -228,8 +228,8 @@ func runDoctor(ctx context.Context, opts doctorOptions) (DoctorReport, error) {
 			Name:        "gpu_discovery",
 			Category:    "gpu",
 			Status:      "WARN",
-			Summary:     "No NVIDIA (nvidia-smi) or Apple Silicon Metal GPU detected on host",
-			Remediation: "Install NVIDIA R580+ drivers (Blackwell) or run on an Apple Silicon / discrete GPU host",
+			Summary:     "No NVIDIA (nvidia-smi), AMD (ROCm/DRM), Intel Arc (Xe/DRM), or Apple Silicon Metal GPU detected on host",
+			Remediation: "Install NVIDIA R580+ drivers (Blackwell), AMD ROCm/amdgpu, Intel Xe + oneapi-level-zero, or run on Apple Silicon",
 		})
 	}
 	for i, gr := range gpuReports {

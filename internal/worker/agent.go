@@ -1097,7 +1097,7 @@ func selectedUUIDs(caps protocol.NodeCapabilities, backend string) []string {
 		if g.UUID == "" || g.UUID == "APPLE-METAL-UMA-0" {
 			continue
 		}
-		if strings.HasPrefix(g.UUID, "AMD-DRM-") {
+		if strings.HasPrefix(g.UUID, "AMD-DRM-") || strings.HasPrefix(g.UUID, "INTEL-DRM-") {
 			synthetic = append(synthetic, g.UUID)
 			continue
 		}
@@ -1606,6 +1606,8 @@ func primaryBackend(caps protocol.NodeCapabilities) string {
 				return "METAL"
 			case "AMD":
 				return "HIP"
+			case "INTEL":
+				return "ONEAPI"
 			}
 		}
 	}

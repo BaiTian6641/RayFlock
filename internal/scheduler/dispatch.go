@@ -167,26 +167,59 @@ func (s *Scheduler) qualified(w protocol.WorkerRecord, j protocol.Job, k protoco
 	return s.strikes[j.JobID][w.WorkerID] < 3 && admission.Eligible(w, j, k, now)
 }
 
+type pendingEvent struct {
+	jobID   string
+	kind    string
+	payload any
+}
+
+type pendingAutoexec struct {
+	workerID string
+	job      protocol.Job
+	task     protocol.Task
+	slices   []protocol.SampleContribution
+	now      time.Time
+}
+
 // Tick performs one lease sweep and dispatch pass. It is also useful with
 // WithClock for deterministic simulation without real sleeps.
 func (s *Scheduler) Tick(ctx context.Context) error {
 	s.mu.Lock()
-	assigned, err := s.tick(ctx)
+	assigned, deferredAutoexec, err := s.tick(ctx)
 	s.mu.Unlock()
+
+	events := make([]pendingEvent, 0, len(assigned)+len(deferredAutoexec))
 	for _, t := range assigned {
-		s.emit(t.JobID, "task_dispatched", map[string]string{"task_id": t.TaskID, "worker_id": t.AssignedWorkerID})
+		events = append(events, pendingEvent{
+			jobID:   t.JobID,
+			kind:    "task_dispatched",
+			payload: map[string]string{"task_id": t.TaskID, "worker_id": t.AssignedWorkerID},
+		})
+	}
+	for _, item := range deferredAutoexec {
+		ev, verr := s.verifyAndDispatchAutoexec(ctx, item)
+		if verr != nil {
+			err = errors.Join(err, verr)
+		}
+		if ev != nil {
+			events = append(events, *ev)
+		}
+	}
+	for _, ev := range events {
+		s.emit(ev.jobID, ev.kind, ev.payload)
 	}
 	return err
 }
 
-func (s *Scheduler) tick(ctx context.Context) ([]protocol.Task, error) {
+func (s *Scheduler) tick(ctx context.Context) ([]protocol.Task, []pendingAutoexec, error) {
+	s.flushAllCancelsLocked()
 	now := s.now()
 	if _, err := s.store.RequeueExpiredLeases(ctx, now); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	jobs, err := s.store.ListJobs(ctx, protocol.JobFilter{States: []protocol.JobState{protocol.JobQueued, protocol.JobRunning, protocol.JobMerging, protocol.JobPaused}})
 	if err != nil || len(jobs) == 0 {
-		return nil, err
+		return nil, nil, err
 	}
 	slices.SortStableFunc(jobs, func(a, b protocol.Job) int {
 		return cmp.Or(cmp.Compare(b.Priority, a.Priority), a.CreatedAt.Compare(b.CreatedAt))
@@ -194,7 +227,7 @@ func (s *Scheduler) tick(ctx context.Context) ([]protocol.Task, error) {
 	busy := map[string]bool{}
 	sessions, err := s.store.ListActiveSessions(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, live := range sessions {
 		busy[live.AssignedWorkerID] = true
@@ -206,7 +239,7 @@ func (s *Scheduler) tick(ctx context.Context) ([]protocol.Task, error) {
 		}
 		tasks, e := s.store.ListTasksByJob(ctx, j.JobID)
 		if e != nil {
-			return nil, e
+			return nil, nil, e
 		}
 		for _, t := range tasks {
 			if active(t) {
@@ -227,7 +260,7 @@ func (s *Scheduler) tick(ctx context.Context) ([]protocol.Task, error) {
 	}
 	workers, e := s.store.ListWorkers(ctx, protocol.WorkerFilter{OnlyReady: true})
 	if e != nil {
-		return nil, errors.Join(err, e)
+		return nil, nil, errors.Join(err, e)
 	}
 	idle := make([]protocol.WorkerRecord, 0, len(workers))
 	for _, w := range workers {
@@ -240,6 +273,7 @@ func (s *Scheduler) tick(ctx context.Context) ([]protocol.Task, error) {
 		}
 	}
 	var assigned []protocol.Task
+	var deferredAutoexec []pendingAutoexec
 	for _, j := range jobs {
 		v := views[j.JobID]
 		if v == nil {
@@ -267,20 +301,23 @@ func (s *Scheduler) tick(ctx context.Context) ([]protocol.Task, error) {
 			if kind == "" {
 				continue
 			}
-			t, e := s.claim(ctx, w, v.job, kind, views, now)
+			t, auto, e := s.claim(ctx, w, v.job, kind, views, now)
 			if e != nil {
 				err = errors.Join(err, e)
 			}
 			if t != nil {
 				busy[w.WorkerID] = true
 				assigned = append(assigned, *t)
+			} else if auto != nil {
+				busy[w.WorkerID] = true
+				deferredAutoexec = append(deferredAutoexec, *auto)
 			}
 		}
 	}
-	return assigned, err
+	return assigned, deferredAutoexec, err
 }
 
-func (s *Scheduler) claim(ctx context.Context, w protocol.WorkerRecord, j protocol.Job, kind protocol.TaskKind, views map[string]*jobView, now time.Time) (*protocol.Task, error) {
+func (s *Scheduler) claim(ctx context.Context, w protocol.WorkerRecord, j protocol.Job, kind protocol.TaskKind, views map[string]*jobView, now time.Time) (*protocol.Task, *pendingAutoexec, error) {
 	// ClaimNextTask may select a different job with the same version/engine.
 	// Recheck its complete admission policy and scout barrier before sending.
 	req := protocol.TaskClaimRequest{
@@ -291,46 +328,36 @@ func (s *Scheduler) claim(ctx context.Context, w protocol.WorkerRecord, j protoc
 	}
 	t, err := s.store.ClaimNextTask(ctx, req)
 	if errors.Is(err, protocol.ErrNotFound) || errors.Is(err, protocol.ErrWorkerQuarantined) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil || t == nil {
-		return nil, err
+		return nil, nil, err
 	}
 	v := views[t.JobID]
 	if v == nil || t.AssignedWorkerID != w.WorkerID || !active(*t) || t.LeaseToken == "" || t.LeaseGeneration <= 0 ||
 		!v.allowed(*t) || !s.qualified(w, v.job, t.Kind, now) {
-		return nil, s.release(ctx, *t)
+		return nil, nil, s.release(ctx, *t)
 	}
-	// Revalidate autoexec signer authorization right before dispatch so a grant
-	// whose Admin signer expired or was revoked while queued can never run.
+	// Defer autoexec signer verification and dispatch until after s.mu is released
+	// so external authenticator checks and audit callbacks never run under s.mu.
 	if v.job.AllowAutoexec {
-		signerID := v.job.Spec.Tags["_autoexec_signer_id"]
-		var authErr error
-		if s.auth == nil || len(v.job.AutoexecGrantSig) == 0 || signerID == "" {
-			authErr = protocol.ErrForbidden
-		} else {
-			authErr = s.auth.VerifyAutoexecGrant(ctx, v.job.ManifestHash, v.job.AutoexecGrantSig, signerID)
-		}
-		if authErr != nil {
-			if errors.Is(authErr, protocol.ErrForbidden) || errors.Is(authErr, protocol.ErrUnauthorized) || errors.Is(authErr, protocol.ErrNotFound) {
-				// Authorization explicitly rejected: fail job transactionally (UpdateJobState
-				// releases pins atomically only when the terminal-state commit succeeds).
-				releaseErr := s.release(ctx, *t)
-				stateErr := s.store.UpdateJobState(ctx, t.JobID, protocol.JobFailed, protocol.JobStatePatch{})
-				if stateErr == nil {
-					v.job.State = protocol.JobFailed
-					delete(s.strikes, t.JobID)
-					s.emit(t.JobID, "autoexec_grant_expired", map[string]string{"signer_id": signerID})
-				}
-				return nil, errors.Join(releaseErr, stateErr)
+		for i := range v.tasks {
+			if v.tasks[i].TaskID == t.TaskID {
+				v.tasks[i] = *t
+				break
 			}
-			// Transient infrastructure/store error: release lease without failing the job.
-			return nil, errors.Join(authErr, s.release(ctx, *t))
 		}
+		return nil, &pendingAutoexec{
+			workerID: w.WorkerID,
+			job:      v.job,
+			task:     *t,
+			slices:   slices.Clone(v.slices),
+			now:      now,
+		}, nil
 	}
 	if v.job.State == protocol.JobQueued {
 		if err := s.store.UpdateJobState(ctx, t.JobID, protocol.JobRunning, protocol.JobStatePatch{}); err != nil {
-			return nil, errors.Join(err, s.release(ctx, *t))
+			return nil, nil, errors.Join(err, s.release(ctx, *t))
 		}
 		v.job.State = protocol.JobRunning
 	}
@@ -340,7 +367,7 @@ func (s *Scheduler) claim(ctx context.Context, w protocol.WorkerRecord, j protoc
 		msg.Slices = v.slices
 	}
 	if err := s.PushWorker(w.WorkerID, msg); err != nil {
-		return nil, errors.Join(err, s.release(ctx, *t))
+		return nil, nil, errors.Join(err, s.release(ctx, *t))
 	}
 	for i := range v.tasks {
 		if v.tasks[i].TaskID == t.TaskID {
@@ -348,7 +375,72 @@ func (s *Scheduler) claim(ctx context.Context, w protocol.WorkerRecord, j protoc
 			break
 		}
 	}
-	return t, nil
+	return t, nil, nil
+}
+
+func (s *Scheduler) verifyAndDispatchAutoexec(ctx context.Context, item pendingAutoexec) (*pendingEvent, error) {
+	signerID := item.job.Spec.Tags["_autoexec_signer_id"]
+	var authErr error
+	if s.auth == nil || len(item.job.AutoexecGrantSig) == 0 || signerID == "" {
+		authErr = protocol.ErrForbidden
+	} else {
+		authErr = s.auth.VerifyAutoexecGrant(ctx, item.job.ManifestHash, item.job.AutoexecGrantSig, signerID)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	curTask, err := s.store.GetTask(ctx, item.task.TaskID)
+	if err != nil {
+		return nil, err
+	}
+	if !active(curTask) || curTask.LeaseToken != item.task.LeaseToken || curTask.LeaseGeneration != item.task.LeaseGeneration {
+		return nil, nil
+	}
+	curJob, err := s.store.GetJob(ctx, item.task.JobID)
+	if err != nil {
+		return nil, errors.Join(err, s.release(ctx, item.task))
+	}
+	if terminal(curJob.State) || curJob.State == protocol.JobPaused {
+		return nil, s.release(ctx, item.task)
+	}
+
+	if authErr != nil {
+		if errors.Is(authErr, protocol.ErrForbidden) || errors.Is(authErr, protocol.ErrUnauthorized) || errors.Is(authErr, protocol.ErrNotFound) {
+			releaseErr := s.release(ctx, item.task)
+			stateErr := s.store.UpdateJobState(ctx, item.task.JobID, protocol.JobFailed, protocol.JobStatePatch{})
+			if stateErr == nil {
+				delete(s.strikes, item.task.JobID)
+				return &pendingEvent{
+					jobID:   item.task.JobID,
+					kind:    "autoexec_grant_expired",
+					payload: map[string]string{"signer_id": signerID},
+				}, releaseErr
+			}
+			return nil, errors.Join(releaseErr, stateErr)
+		}
+		return nil, errors.Join(authErr, s.release(ctx, item.task))
+	}
+
+	if curJob.State == protocol.JobQueued {
+		if err := s.store.UpdateJobState(ctx, item.task.JobID, protocol.JobRunning, protocol.JobStatePatch{}); err != nil {
+			return nil, errors.Join(err, s.release(ctx, item.task))
+		}
+		curJob.State = protocol.JobRunning
+	}
+	taskCopy := item.task
+	msg := protocol.WorkerServerMsg{Type: "assign_task", Job: &curJob, Task: &taskCopy, Timestamp: item.now}
+	if taskCopy.Kind == protocol.TaskFinalizeMerge {
+		msg.Slices = item.slices
+	}
+	if err := s.PushWorker(item.workerID, msg); err != nil {
+		return nil, errors.Join(err, s.release(ctx, item.task))
+	}
+	return &pendingEvent{
+		jobID:   item.task.JobID,
+		kind:    "task_dispatched",
+		payload: map[string]string{"task_id": item.task.TaskID, "worker_id": item.task.AssignedWorkerID},
+	}, nil
 }
 
 func (s *Scheduler) hedge(ctx context.Context, v *jobView, idle protocol.WorkerRecord, workers []protocol.WorkerRecord, now time.Time) (protocol.TaskKind, error) {

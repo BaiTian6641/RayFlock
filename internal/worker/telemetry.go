@@ -3,7 +3,9 @@ package worker
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -185,19 +187,21 @@ var nvidiaMinimalFields = []string{
 	"temperature.gpu",
 }
 
-// QueryGPUs probes NVIDIA GPUs via nvidia-smi (zero CGO, cross-OS) and falls back
-// to Apple Silicon Metal synthesis on darwin/arm64 when NVIDIA GPUs are not present.
+// QueryGPUs probes NVIDIA GPUs via nvidia-smi (zero CGO, cross-OS), aggregates
+// Linux AMD ROCm/HIP and Intel Arc/Battlemage oneAPI DRM devices on multi-GPU
+// hosts, and falls back to Apple Silicon Metal synthesis on darwin/arm64.
 func (t *TelemetryCollector) QueryGPUs(ctx context.Context) ([]GPUHealthReport, error) {
 	qctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
+	var combined []GPUHealthReport
 	reports, err := t.queryNvidiaSMI(qctx)
 	if err == nil && len(reports) > 0 {
-		return reports, nil
+		combined = append(combined, reports...)
 	}
 
 	// Apple Silicon UMA Metal device synthesis on macOS arm64.
-	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
+	if len(combined) == 0 && runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
 		host := DetectHostSystemInfo(ctx, 0)
 		dev := protocol.GPUDeviceInfo{
 			UUID:        "APPLE-METAL-UMA-0",
@@ -215,13 +219,15 @@ func (t *TelemetryCollector) QueryGPUs(ctx context.Context) ([]GPUHealthReport, 
 		}}, nil
 	}
 
-	// Linux AMD ROCm/HIP GPU telemetry via amdgpu DRM sysfs (zero CGO).
+	// Linux AMD ROCm/HIP and Intel Arc/Battlemage oneAPI GPU telemetry via DRM (zero CGO).
 	if runtime.GOOS == "linux" {
-		if amdReports := queryLinuxAMDGPU("/sys/class/drm", "/dev/kfd"); len(amdReports) > 0 {
-			return amdReports, nil
-		}
+		combined = append(combined, queryLinuxAMDGPU("/sys/class/drm", "/dev/kfd")...)
+		combined = append(combined, queryLinuxIntelGPU("/sys/class/drm", "/dev/dri")...)
 	}
 
+	if len(combined) > 0 {
+		return combined, nil
+	}
 	return nil, err
 }
 
@@ -328,6 +334,246 @@ func readSysfsInt64(path string) (int64, bool) {
 		return 0, false
 	}
 	return v, true
+}
+
+const (
+	drmXeMemRegionClassVRAM = 1
+	drmXeMemRegionSize      = 88
+)
+
+// parseXeMemRegions decodes a Linux DRM_XE_DEVICE_QUERY_MEM_REGIONS payload
+// (struct drm_xe_query_mem_regions) and aggregates discrete VRAM regions.
+func parseXeMemRegions(raw []byte) (totalBytes, usedBytes int64, ok bool) {
+	if len(raw) < 8 {
+		return 0, 0, false
+	}
+	numRegions := binary.LittleEndian.Uint32(raw[0:4])
+	if numRegions == 0 || uint64(len(raw)) < 8+uint64(numRegions)*drmXeMemRegionSize {
+		return 0, 0, false
+	}
+	var totalU, usedU uint64
+	for i := uint32(0); i < numRegions; i++ {
+		off := 8 + int(i)*drmXeMemRegionSize
+		memClass := binary.LittleEndian.Uint16(raw[off : off+2])
+		if memClass != drmXeMemRegionClassVRAM {
+			continue
+		}
+		regionTotal := binary.LittleEndian.Uint64(raw[off+8 : off+16])
+		regionUsed := binary.LittleEndian.Uint64(raw[off+16 : off+24])
+		if regionUsed > regionTotal {
+			regionUsed = regionTotal
+		}
+		totalU += regionTotal
+		usedU += regionUsed
+	}
+	if totalU == 0 || totalU > math.MaxInt64 {
+		return 0, 0, false
+	}
+	if usedU > totalU {
+		usedU = totalU
+	}
+	return int64(totalU), int64(usedU), true
+}
+
+var intelArcPCINames = map[string]string{
+	"0xe212": "Intel Arc Pro B50",
+	"0xe211": "Intel Arc Pro B60",
+	"0xe20b": "Intel Arc B580",
+	"0xe20c": "Intel Arc B570",
+	"0x56a0": "Intel Arc A770",
+	"0x56a1": "Intel Arc A750",
+	"0x56a5": "Intel Arc A580",
+	"0x56b1": "Intel Arc Pro A60",
+	"0x56b0": "Intel Arc Pro A40",
+}
+
+func queryLinuxIntelGPU(drmRoot, driRoot string) []GPUHealthReport {
+	return queryLinuxIntelGPUWith(drmRoot, driRoot, queryXeVRAM)
+}
+
+func queryLinuxIntelGPUWith(drmRoot, driRoot string, xeQuery func(renderNode string) (int64, int64, bool)) []GPUHealthReport {
+	cards, err := filepath.Glob(filepath.Join(drmRoot, "card*"))
+	if err != nil {
+		return nil
+	}
+	var reports []GPUHealthReport
+	for _, cardDir := range cards {
+		base := filepath.Base(cardDir)
+		if !drmCardNameRe.MatchString(base) {
+			continue
+		}
+		devDir := filepath.Join(cardDir, "device")
+		vendorBytes, err := os.ReadFile(filepath.Join(devDir, "vendor"))
+		if err != nil || !strings.EqualFold(strings.TrimSpace(string(vendorBytes)), "0x8086") {
+			continue
+		}
+
+		driver := ""
+		slot := base
+		if ueventBytes, err := os.ReadFile(filepath.Join(devDir, "uevent")); err == nil {
+			for _, line := range strings.Split(string(ueventBytes), "\n") {
+				line = strings.TrimSpace(line)
+				if val, found := strings.CutPrefix(line, "DRIVER="); found && val != "" {
+					driver = val
+				} else if val, found := strings.CutPrefix(line, "PCI_SLOT_NAME="); found && val != "" {
+					slot = val
+				}
+			}
+		}
+		if driver != "xe" && driver != "i915" {
+			continue
+		}
+
+		var totalBytes, usedBytes int64
+		var freeMeasured bool
+		if driver == "xe" && xeQuery != nil {
+			if renderNode := findLinuxDRMRenderNode(drmRoot, driRoot, slot); renderNode != "" {
+				if tb, ub, ok := xeQuery(renderNode); ok && tb > 0 {
+					totalBytes, usedBytes, freeMeasured = tb, max(int64(0), ub), true
+				}
+			}
+		}
+		if totalBytes <= 0 {
+			for _, pair := range [][2]string{
+				{"lmem_total_bytes", "lmem_used_bytes"},
+				{"mem_info_vram_total", "mem_info_vram_used"},
+			} {
+				if tb, ok := readSysfsInt64(filepath.Join(devDir, pair[0])); ok && tb > 0 {
+					totalBytes = tb
+					if ub, uok := readSysfsInt64(filepath.Join(devDir, pair[1])); uok && ub >= 0 {
+						usedBytes = ub
+						freeMeasured = true
+					}
+					break
+				}
+			}
+		}
+		// Skip integrated GPUs without dedicated discrete VRAM.
+		if totalBytes <= 0 {
+			continue
+		}
+
+		totalMB := totalBytes / (1024 * 1024)
+		freeMB := totalMB
+		if freeMeasured {
+			freeBytes := max(int64(0), totalBytes-usedBytes)
+			freeMB = freeBytes / (1024 * 1024)
+		}
+
+		name := "Intel Arc Graphics (" + slot + ")"
+		if prodBytes, err := os.ReadFile(filepath.Join(devDir, "product_name")); err == nil {
+			if p := strings.TrimSpace(string(prodBytes)); p != "" {
+				name = p
+			}
+		} else if devIDBytes, err := os.ReadFile(filepath.Join(devDir, "device")); err == nil {
+			if known, ok := intelArcPCINames[strings.ToLower(strings.TrimSpace(string(devIDBytes)))]; ok {
+				name = known
+			}
+		}
+
+		tempC, powerDrawW, powerLimitW := readIntelHwmon(devDir)
+		status := GPUHealthHealthy
+		var advisories []string
+		if tempC >= 95.0 {
+			status = GPUHealthThermalWarning
+			advisories = append(advisories, fmt.Sprintf("Intel GPU temperature elevated (%.1f°C)", tempC))
+		}
+		dev := protocol.GPUDeviceInfo{
+			UUID:          "INTEL-DRM-" + slot,
+			Name:          name,
+			Vendor:        "INTEL",
+			Backend:       "ONEAPI",
+			DriverVersion: driver,
+			TotalVRAMMB:   totalMB,
+			FreeVRAMMB:    freeMB,
+			TemperatureC:  tempC,
+			PowerDrawW:    powerDrawW,
+			PowerLimitW:   powerLimitW,
+			Enabled:       true,
+		}
+		reports = append(reports, GPUHealthReport{
+			Device:           dev,
+			Status:           status,
+			FreeVRAMMeasured: freeMeasured,
+			Advisories:       advisories,
+		})
+	}
+	return reports
+}
+
+func findLinuxDRMRenderNode(drmRoot, driRoot, slot string) string {
+	if slot != "" && driRoot != "" {
+		byPath := filepath.Join(driRoot, "by-path", "pci-"+slot+"-render")
+		if _, err := os.Stat(byPath); err == nil {
+			return byPath
+		}
+	}
+	renders, err := filepath.Glob(filepath.Join(drmRoot, "renderD*"))
+	if err != nil {
+		return ""
+	}
+	for _, rdir := range renders {
+		ueventBytes, err := os.ReadFile(filepath.Join(rdir, "device", "uevent"))
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(ueventBytes), "\n") {
+			if val, found := strings.CutPrefix(strings.TrimSpace(line), "PCI_SLOT_NAME="); found && val == slot {
+				return filepath.Join(driRoot, filepath.Base(rdir))
+			}
+		}
+	}
+	return ""
+}
+
+func readIntelHwmon(devDir string) (tempC, powerDrawW, powerLimitW float64) {
+	hwmons, err := filepath.Glob(filepath.Join(devDir, "hwmon", "hwmon*"))
+	if err != nil || len(hwmons) == 0 {
+		return 0, 0, 0
+	}
+	hw := hwmons[0]
+	var fallbackTempC, maxTempC float64
+	if inputs, err := filepath.Glob(filepath.Join(hw, "temp*_input")); err == nil {
+		for _, inp := range inputs {
+			milliC, ok := readSysfsInt64(inp)
+			if !ok || milliC <= 0 {
+				continue
+			}
+			c := float64(milliC) / 1000.0
+			if c > maxTempC {
+				maxTempC = c
+			}
+			base := filepath.Base(inp)
+			if base == "temp1_input" {
+				fallbackTempC = c
+			}
+			labelPath := strings.TrimSuffix(inp, "_input") + "_label"
+			if lb, lerr := os.ReadFile(labelPath); lerr == nil {
+				label := strings.ToLower(strings.TrimSpace(string(lb)))
+				if label == "pkg" || label == "gpu" || label == "die" {
+					tempC = c
+				}
+			}
+		}
+	}
+	if tempC == 0 {
+		if fallbackTempC > 0 {
+			tempC = fallbackTempC
+		} else {
+			tempC = maxTempC
+		}
+	}
+	if microW, ok := readSysfsInt64(filepath.Join(hw, "power1_average")); ok && microW >= 0 {
+		powerDrawW = float64(microW) / 1e6
+	} else if microW, ok := readSysfsInt64(filepath.Join(hw, "power1_input")); ok && microW >= 0 {
+		powerDrawW = float64(microW) / 1e6
+	}
+	if microCap, ok := readSysfsInt64(filepath.Join(hw, "power1_cap")); ok && microCap > 0 {
+		powerLimitW = float64(microCap) / 1e6
+	} else if microMax, ok := readSysfsInt64(filepath.Join(hw, "power1_rated_max")); ok && microMax > 0 {
+		powerLimitW = float64(microMax) / 1e6
+	}
+	return tempC, powerDrawW, powerLimitW
 }
 
 func (t *TelemetryCollector) queryNvidiaSMI(ctx context.Context) ([]GPUHealthReport, error) {

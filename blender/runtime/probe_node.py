@@ -96,13 +96,19 @@ def probe(args):
     if args.gpu_uuids is not None:
         requested = {item.strip() for item in args.gpu_uuids.split(",") if item.strip()}
     hardware = compat.nvidia_devices(prefs.devices)
+    default_vendors = {"CUDA": "NVIDIA", "OPTIX": "NVIDIA", "HIP": "AMD", "ONEAPI": "INTEL", "METAL": "APPLE"}
+    backend_counts = {}
+    for d in prefs.devices:
+        backend_counts[d.type] = backend_counts.get(d.type, 0) + 1
     devices = []
     blocked = []
     for d in prefs.devices:
-        info = hardware.get(d.id, {})
+        info = dict(hardware.get(d.id, {}))
+        if "vendor" not in info and d.type in default_vendors:
+            info["vendor"] = default_vendors[d.type]
         reason = compat.device_block(d, info)
-        selected = requested is None or (d.type == backend and
-                                          bool({d.id, info.get("uuid")} & requested))
+        matched, _ = compat.match_requested_device(d, info, requested, backend_counts.get(d.type, 0))
+        selected = requested is None or (d.type == backend and matched)
         if reason and selected:
             blocked.append(reason)
         devices.append({"uuid": d.id, "name": d.name, "backend": d.type,

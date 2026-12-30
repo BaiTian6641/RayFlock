@@ -128,6 +128,26 @@ def device_block(device, info):
     return blackwell_block(bpy.app.version, device.name, info.get("driver_version", ""))
 
 
+def match_requested_device(device, info, requested, same_backend_count=0):
+    ids = {device.id, info.get("uuid", device.id)}
+    if requested is None or bool(ids & requested):
+        return True, ids
+    dev_id_lower = device.id.lower()
+    matched = False
+    for req in requested:
+        if req.startswith(("AMD-DRM-", "INTEL-DRM-")):
+            slot = req.split("-DRM-", 1)[1].lower()
+            slot_base = slot.split(".")[0]
+            if slot in dev_id_lower or (slot_base and slot_base in dev_id_lower):
+                ids.add(req)
+                matched = True
+            elif (req.startswith("INTEL-DRM-") and device.type == "ONEAPI"
+                  and same_backend_count == 1 and len(requested) == 1):
+                ids.add(req)
+                matched = True
+    return matched, ids
+
+
 def configure_cycles_device(scene, preferred_backend, gpu_uuids=None, cpu_threads=0):
     """None allows the preferred backend. An explicit empty allowlist selects CPU."""
     backend = (preferred_backend or "CPU").upper()
@@ -143,22 +163,12 @@ def configure_cycles_device(scene, preferred_backend, gpu_uuids=None, cpu_thread
     prefs.refresh_devices()
     requested = set() if gpu_uuids is None else set(gpu_uuids)
     hardware = nvidia_devices(prefs.devices)
+    same_backend_count = sum(1 for d in prefs.devices if d.type == backend)
     selected = set()
     for device in prefs.devices:
         info = hardware.get(device.id, {})
-        ids = {device.id, info.get("uuid", device.id)}
-        matched = False
-        if gpu_uuids is None or bool(ids & requested):
-            matched = True
-        else:
-            dev_id_lower = device.id.lower()
-            for req in requested:
-                if req.startswith("AMD-DRM-"):
-                    slot = req[len("AMD-DRM-"):].lower()
-                    slot_base = slot.split(".")[0]
-                    if slot in dev_id_lower or (slot_base and slot_base in dev_id_lower):
-                        ids.add(req)
-                        matched = True
+        matched, ids = match_requested_device(
+            device, info, None if gpu_uuids is None else requested, same_backend_count)
         device.use = device.type == backend and matched
         if device.use:
             blocked = device_block(device, info)

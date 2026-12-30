@@ -3,6 +3,7 @@ package scheduler
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -200,5 +201,127 @@ func TestDispatchRejectsExpiredAutoexecAndRespectsWorkerBusy(t *testing.T) {
 	must(t, err)
 	if got.State != p.JobFailed {
 		t.Fatalf("expected expired autoexec job to fail, got %s", got.State)
+	}
+}
+
+type callbackCheckingAuth struct {
+	*auth.Service
+	onVerify func()
+}
+
+func (a callbackCheckingAuth) VerifyAutoexecGrant(ctx context.Context, manifestHash string, grantSig []byte, signerID string) error {
+	if a.onVerify != nil {
+		a.onVerify()
+	}
+	return a.Service.VerifyAutoexecGrant(ctx, manifestHash, grantSig, signerID)
+}
+
+func TestAutoexecVerifyAndExpiredEventRunOutsideSchedulerLock(t *testing.T) {
+	ctx := t.Context()
+	clock := testutil.NewFakeClock(time.Time{})
+	db, err := store.Open(filepath.Join(t.TempDir(), "autoexec-lock.db"), store.WithClock(clock.Now))
+	must(t, err)
+	defer func() { _ = db.Close() }()
+	baseAuth := auth.NewService(db, auth.WithClock(clock.Now))
+	pub, priv, err := auth.GenerateEd25519Keypair()
+	must(t, err)
+	_, _, err = baseAuth.MintTokenWithPubKey(ctx, p.RoleAdmin, "expiring-admin", []string{"*"}, time.Minute, false, pub)
+	must(t, err)
+
+	var s *Scheduler
+	verifyLockFree := false
+	eventLockFree := false
+	seenExpired := false
+
+	authn := callbackCheckingAuth{
+		Service: baseAuth,
+		onVerify: func() {
+			if s.mu.TryLock() {
+				verifyLockFree = true
+				s.mu.Unlock()
+			}
+		},
+	}
+	s = New(db, authn, WithClock(clock.Now), WithEvents(func(ev p.AuditEvent) {
+		if ev.EventType == "autoexec_grant_expired" {
+			seenExpired = true
+			if s.mu.TryLock() {
+				eventLockFree = true
+				s.mu.Unlock()
+			}
+		}
+	}))
+
+	w := worker("w", 24000, 10)
+	w.AllowAutoexec = true
+	connect(t, s, w)
+	r := request()
+	r.Spec.CASHashes = nil
+	r.AllowAutoexec = true
+	r.AutoexecSignerID = "expiring-admin"
+	r.AutoexecGrantSig = auth.SignAutoexecGrant(priv, r.ManifestHash)
+	must(t, db.RecordBlob(ctx, p.BlobMeta{SHA256: r.ManifestHash, Codec: p.CodecIdentity}))
+	submit(t, s, r)
+
+	clock.Advance(2 * time.Minute)
+	must(t, s.Tick(ctx))
+	if !verifyLockFree {
+		t.Fatal("VerifyAutoexecGrant ran while Scheduler.mu was held")
+	}
+	if !seenExpired || !eventLockFree {
+		t.Fatalf("autoexec_grant_expired callback failed lock invariant: seen=%v lockFree=%v", seenExpired, eventLockFree)
+	}
+}
+
+func TestCancelJobRetriesFullWorkerQueue(t *testing.T) {
+	ctx := t.Context()
+	s, m := setup(t)
+	w := worker("w", 24000, 8)
+	ch := make(chan p.WorkerServerMsg, 1)
+	s.OnWorkerConnected(ctx, w, ch)
+
+	j := submit(t, s, request())
+	must(t, s.Tick(ctx))
+	task := recv(t, ch, "assign_task").Task
+
+	// Fill the worker's 1-slot outbound queue so CancelJob hits ErrConflict.
+	must(t, s.PushWorker("w", p.WorkerServerMsg{Type: "ping"}))
+
+	if err := s.CancelJob(ctx, j.JobID); !errors.Is(err, p.ErrConflict) {
+		t.Fatalf("first CancelJob with full queue = %v, want ErrConflict", err)
+	}
+	if m.jobs[j.JobID].State != p.JobCanceled {
+		t.Fatalf("job state = %s, want CANCELED", m.jobs[j.JobID].State)
+	}
+
+	// Drain the blocking ping, then retry CancelJob: cancel_task must be delivered!
+	recv(t, ch, "ping")
+	must(t, s.CancelJob(ctx, j.JobID))
+	msg := recv(t, ch, "cancel_task")
+	if msg.CancelTaskID != task.TaskID {
+		t.Fatalf("cancel_task target = %q, want %q", msg.CancelTaskID, task.TaskID)
+	}
+
+	// A second retry after delivery must be idempotent and emit no duplicate cancel.
+	must(t, s.CancelJob(ctx, j.JobID))
+	select {
+	case extra := <-ch:
+		t.Fatalf("unexpected duplicate message after cancel drained: %+v", extra)
+	default:
+	}
+
+	// Also verify Tick() opportunistically flushes pending cancels even without CancelJob retry.
+	j2 := submit(t, s, request())
+	must(t, s.Tick(ctx))
+	task2 := recv(t, ch, "assign_task").Task
+	must(t, s.PushWorker("w", p.WorkerServerMsg{Type: "ping"}))
+	if err := s.CancelJob(ctx, j2.JobID); !errors.Is(err, p.ErrConflict) {
+		t.Fatalf("second job CancelJob with full queue = %v, want ErrConflict", err)
+	}
+	recv(t, ch, "ping")
+	must(t, s.Tick(ctx))
+	msg2 := recv(t, ch, "cancel_task")
+	if msg2.CancelTaskID != task2.TaskID {
+		t.Fatalf("Tick flush cancel_task target = %q, want %q", msg2.CancelTaskID, task2.TaskID)
 	}
 }
